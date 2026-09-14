@@ -1,0 +1,24 @@
+[package]
+name = "kasane-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["migemo"]
+migemo = ["dep:rustmigemo"]
+
+[dependencies]
+crossbeam-channel = "0.5.15"
+rustmigemo = { git = "https://github.com/oguna/rustmigemo.git", rev = "121101dfcfd9465c998ba53fabe43773b14bf868", default-features = false, optional = true }
+thiserror = "2.0.16"
+unicode-normalization = "0.1.24"
+unicode-segmentation = "1.12.0"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "runtime"
+harness = false

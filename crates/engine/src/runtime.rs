@@ -1,0 +1,1828 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{
+    Receiver, RecvTimeoutError, SendTimeoutError, Sender, TryRecvError, TrySendError, bounded,
+    select_biased,
+};
+use thiserror::Error;
+
+use crate::align::{Cancellation, ScoreScratch};
+use crate::japanese::JapaneseExpander;
+use crate::model::{
+    ApplyAck, Batch, Coverage, EngineConfig, Item, ItemId, ItemRevision, Limitation, ProducerEpoch,
+    QueryRevision, ReplaceMode, Score, SearchProfile, SearchResult, SessionId, Snapshot,
+    SnapshotData, SnapshotSequence, SourceId, SourceState, StoreRevision,
+};
+use crate::query::{CompileError, QueryCompiler, QueryProgram};
+use crate::rank::{RankError, highlights, score_item_cancellable};
+use crate::store::{PreparedItem, Store, StoreChange, StoreError};
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum EngineError {
+    #[error("engine is shut down")]
+    Closed,
+    #[error("engine command queue is disconnected")]
+    Disconnected,
+    #[error("engine state lock is poisoned")]
+    Poisoned,
+    #[error("engine did not shut down before the timeout")]
+    ShutdownTimeout,
+    #[error(transparent)]
+    Compile(#[from] CompileError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("search worker failed: {0}")]
+    Worker(String),
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    inner: Arc<EngineInner>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine").finish_non_exhaustive()
+    }
+}
+
+struct EngineInner {
+    commands: Sender<Command>,
+    controls: Sender<Control>,
+    latest: Arc<RwLock<Arc<SnapshotData>>>,
+    query_requests: Arc<AtomicU64>,
+    closed: AtomicBool,
+    coordinator: Mutex<Option<JoinHandle<()>>>,
+    shutdown_timeout: Duration,
+}
+
+impl std::fmt::Debug for EngineInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineInner")
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for EngineInner {
+    fn drop(&mut self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.controls.try_send(Control::Shutdown { reply: None });
+        }
+        // Never join in Drop: a full command queue cannot accept Shutdown until
+        // this sender is dropped. Explicit `shutdown` performs the bounded join.
+    }
+}
+
+impl Engine {
+    pub fn new<E>(config: EngineConfig, expander: E) -> Result<Self, EngineError>
+    where
+        E: JapaneseExpander,
+    {
+        let initial = Arc::new(SnapshotData {
+            session_id: SessionId::new(1),
+            query_revision: QueryRevision::new(0),
+            store_revision: StoreRevision::new(0),
+            sequence: SnapshotSequence::new(0),
+            results: Vec::new(),
+            known_items: 0,
+            evaluated_items: 0,
+            matched_items: 0,
+            coverage: Coverage::Complete,
+            source_states: Vec::new(),
+            limitations: Vec::new(),
+        });
+        let latest = Arc::new(RwLock::new(initial));
+        let query_requests = Arc::new(AtomicU64::new(0));
+        let (commands_tx, commands_rx) = bounded(config.command_capacity.get());
+        let (controls_tx, controls_rx) = bounded(1);
+        let compiler = QueryCompiler::new(expander)
+            .normalization(config.normalization)
+            .costs(config.profile.costs())
+            .limits(config.query_limits);
+        let coordinator_latest = Arc::clone(&latest);
+        let coordinator_query_requests = Arc::clone(&query_requests);
+        let shutdown_timeout = config.shutdown_timeout;
+        let coordinator = thread::Builder::new()
+            .name("kasane-coordinator".to_owned())
+            .spawn(move || {
+                Coordinator::new(
+                    commands_rx,
+                    controls_rx,
+                    coordinator_latest,
+                    coordinator_query_requests,
+                    compiler,
+                    config,
+                )
+                .run();
+            })
+            .map_err(|error| EngineError::Worker(error.to_string()))?;
+        Ok(Self {
+            inner: Arc::new(EngineInner {
+                commands: commands_tx,
+                controls: controls_tx,
+                latest,
+                query_requests,
+                closed: AtomicBool::new(false),
+                coordinator: Mutex::new(Some(coordinator)),
+                shutdown_timeout,
+            }),
+        })
+    }
+
+    pub fn create_source(&self, id: impl Into<Arc<str>>) -> Result<Source, EngineError> {
+        let id = SourceId::new(id);
+        let epoch = self.request(|reply| Command::CreateSource {
+            id: id.clone(),
+            reply,
+        })?;
+        Ok(Source {
+            engine: self.clone(),
+            id,
+            epoch: Arc::new(AtomicU64::new(epoch.get())),
+        })
+    }
+
+    pub fn set_query(&self, query: impl Into<String>) -> Result<QueryRevision, EngineError> {
+        self.submit_query(query)?.wait()
+    }
+
+    /// Enqueues a query in caller order without waiting for compilation.
+    ///
+    /// Submitting a newer query immediately marks older compilation and search
+    /// work as superseded. [`PendingQuery::wait`] can be moved to a blocking
+    /// task or a dedicated response thread.
+    pub fn submit_query(&self, query: impl Into<String>) -> Result<PendingQuery, EngineError> {
+        self.submit_query_inner(query.into(), false)
+    }
+
+    pub fn set_single_term(&self, query: impl Into<String>) -> Result<QueryRevision, EngineError> {
+        self.submit_single_term(query)?.wait()
+    }
+
+    /// Enqueues one structured term without splitting it on whitespace.
+    pub fn submit_single_term(
+        &self,
+        query: impl Into<String>,
+    ) -> Result<PendingQuery, EngineError> {
+        self.submit_query_inner(query.into(), true)
+    }
+
+    fn submit_query_inner(
+        &self,
+        query: String,
+        single_term: bool,
+    ) -> Result<PendingQuery, EngineError> {
+        let request = self
+            .inner
+            .query_requests
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let reply = self.submit(|reply| Command::SetQuery {
+            query,
+            single_term,
+            request,
+            reply,
+        })?;
+        Ok(PendingQuery { reply })
+    }
+
+    /// Replaces the Japanese expansion backend and recompiles the active
+    /// query before committing the new dictionary generation.
+    pub fn replace_japanese_expander<E>(
+        &self,
+        expander: E,
+    ) -> Result<Option<QueryRevision>, EngineError>
+    where
+        E: JapaneseExpander,
+    {
+        let request = self
+            .inner
+            .query_requests
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.request(|reply| Command::ReplaceJapaneseExpander {
+            expander: Arc::new(expander),
+            request,
+            reply,
+        })
+    }
+
+    pub fn latest_snapshot(&self) -> Result<Snapshot, EngineError> {
+        let snapshot = self
+            .inner
+            .latest
+            .read()
+            .map_err(|_| EngineError::Poisoned)?;
+        Ok(Snapshot(Arc::clone(&snapshot)))
+    }
+
+    pub fn subscribe(&self) -> Result<Subscription, EngineError> {
+        let (notifications_tx, notifications_rx) = bounded(1);
+        self.request(|reply| Command::Subscribe {
+            notifications: notifications_tx,
+            reply,
+        })?;
+        Ok(Subscription {
+            engine: self.clone(),
+            notifications: notifications_rx,
+        })
+    }
+
+    pub fn validate_item(&self, id: &ItemId, revision: ItemRevision) -> Result<bool, EngineError> {
+        let id = id.clone();
+        self.request(|reply| Command::Validate {
+            id,
+            revision,
+            reply,
+        })
+    }
+
+    pub fn shutdown(&self) -> Result<(), EngineError> {
+        if self.inner.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let (reply_tx, reply_rx) = bounded(1);
+        let started = Instant::now();
+        match self.inner.controls.send_timeout(
+            Control::Shutdown {
+                reply: Some(reply_tx),
+            },
+            self.inner.shutdown_timeout,
+        ) {
+            Ok(()) => {}
+            Err(SendTimeoutError::Timeout(_)) => return Err(EngineError::ShutdownTimeout),
+            Err(SendTimeoutError::Disconnected(_)) => return Err(EngineError::Disconnected),
+        }
+        let remaining = self
+            .inner
+            .shutdown_timeout
+            .saturating_sub(started.elapsed());
+        match reply_rx.recv_timeout(remaining) {
+            Ok(result) => result?,
+            Err(RecvTimeoutError::Timeout) => return Err(EngineError::ShutdownTimeout),
+            Err(RecvTimeoutError::Disconnected) => return Err(EngineError::Disconnected),
+        }
+        let mut coordinator = self
+            .inner
+            .coordinator
+            .lock()
+            .map_err(|_| EngineError::Poisoned)?;
+        if let Some(handle) = coordinator.take() {
+            handle
+                .join()
+                .map_err(|_| EngineError::Worker("coordinator panicked".to_owned()))?;
+        }
+        Ok(())
+    }
+
+    fn request<T>(
+        &self,
+        make: impl FnOnce(Sender<Result<T, EngineError>>) -> Command,
+    ) -> Result<T, EngineError> {
+        self.submit(make)?
+            .recv()
+            .map_err(|_| EngineError::Disconnected)?
+    }
+
+    fn submit<T>(
+        &self,
+        make: impl FnOnce(Sender<Result<T, EngineError>>) -> Command,
+    ) -> Result<Receiver<Result<T, EngineError>>, EngineError> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(EngineError::Closed);
+        }
+        let (reply_tx, reply_rx) = bounded(1);
+        self.inner
+            .commands
+            .send(make(reply_tx))
+            .map_err(|_| EngineError::Disconnected)?;
+        Ok(reply_rx)
+    }
+}
+
+#[derive(Debug)]
+pub struct PendingQuery {
+    reply: Receiver<Result<QueryRevision, EngineError>>,
+}
+
+impl PendingQuery {
+    /// Waits for compilation and publication of the query's initial Snapshot.
+    /// Dropping this handle only discards the reply; submitting a newer query
+    /// is the operation that supersedes work already accepted by the Engine.
+    pub fn wait(self) -> Result<QueryRevision, EngineError> {
+        self.reply.recv().map_err(|_| EngineError::Disconnected)?
+    }
+
+    pub fn try_recv(&self) -> Result<Option<QueryRevision>, EngineError> {
+        match self.reply.try_recv() {
+            Ok(result) => result.map(Some),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(EngineError::Disconnected),
+        }
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<QueryRevision>, EngineError> {
+        match self.reply.recv_timeout(timeout) {
+            Ok(result) => result.map(Some),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(EngineError::Disconnected),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Source {
+    engine: Engine,
+    id: SourceId,
+    epoch: Arc<AtomicU64>,
+}
+
+impl Source {
+    #[must_use]
+    pub fn id(&self) -> &SourceId {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn producer(&self) -> Producer {
+        Producer {
+            engine: self.engine.clone(),
+            source: self.id.clone(),
+            epoch: ProducerEpoch::new(self.epoch.load(Ordering::Acquire)),
+        }
+    }
+
+    pub fn advance_epoch(&self) -> Result<Producer, EngineError> {
+        let source = self.id.clone();
+        let epoch = self
+            .engine
+            .request(|reply| Command::AdvanceEpoch { source, reply })?;
+        self.epoch.fetch_max(epoch.get(), Ordering::AcqRel);
+        Ok(Producer {
+            engine: self.engine.clone(),
+            source: self.id.clone(),
+            epoch,
+        })
+    }
+
+    pub fn upsert(&self, item: Item) -> Result<ApplyAck, EngineError> {
+        self.apply_batch(Batch::new().upsert(item))
+    }
+
+    pub fn remove(&self, key: impl Into<String>) -> Result<ApplyAck, EngineError> {
+        self.apply_batch(Batch::new().remove(key))
+    }
+
+    pub fn apply_batch(&self, batch: Batch) -> Result<ApplyAck, EngineError> {
+        let source = self.id.clone();
+        let epoch = ProducerEpoch::new(self.epoch.load(Ordering::Acquire));
+        self.engine.request(|reply| Command::ApplyBatch {
+            source,
+            epoch,
+            replacement_id: None,
+            batch,
+            reply,
+        })
+    }
+
+    pub fn set_state(&self, state: SourceState) -> Result<StoreRevision, EngineError> {
+        let source = self.id.clone();
+        let epoch = ProducerEpoch::new(self.epoch.load(Ordering::Acquire));
+        self.engine.request(|reply| Command::SetSourceState {
+            source,
+            epoch,
+            state,
+            reply,
+        })
+    }
+
+    pub fn begin_replace(&self, mode: ReplaceMode) -> Result<ReplaceSession, EngineError> {
+        let source = self.id.clone();
+        let epoch = ProducerEpoch::new(self.epoch.load(Ordering::Acquire));
+        let (replacement_id, replacement_epoch) =
+            self.engine.request(|reply| Command::BeginReplace {
+                source: source.clone(),
+                epoch,
+                mode,
+                reply,
+            })?;
+        self.epoch
+            .fetch_max(replacement_epoch.get(), Ordering::AcqRel);
+        Ok(ReplaceSession {
+            engine: self.engine.clone(),
+            source,
+            epoch: replacement_epoch,
+            replacement_id,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Producer {
+    engine: Engine,
+    source: SourceId,
+    epoch: ProducerEpoch,
+}
+
+impl Producer {
+    #[must_use]
+    pub const fn epoch(&self) -> ProducerEpoch {
+        self.epoch
+    }
+
+    #[must_use]
+    pub fn source_id(&self) -> &SourceId {
+        &self.source
+    }
+
+    pub fn upsert(&self, item: Item) -> Result<ApplyAck, EngineError> {
+        self.apply_batch(Batch::new().upsert(item))
+    }
+
+    pub fn remove(&self, key: impl Into<String>) -> Result<ApplyAck, EngineError> {
+        self.apply_batch(Batch::new().remove(key))
+    }
+
+    pub fn apply_batch(&self, batch: Batch) -> Result<ApplyAck, EngineError> {
+        let source = self.source.clone();
+        let epoch = self.epoch;
+        self.engine.request(|reply| Command::ApplyBatch {
+            source,
+            epoch,
+            replacement_id: None,
+            batch,
+            reply,
+        })
+    }
+
+    pub fn set_state(&self, state: SourceState) -> Result<StoreRevision, EngineError> {
+        let source = self.source.clone();
+        let epoch = self.epoch;
+        self.engine.request(|reply| Command::SetSourceState {
+            source,
+            epoch,
+            state,
+            reply,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct ReplaceSession {
+    engine: Engine,
+    source: SourceId,
+    epoch: ProducerEpoch,
+    replacement_id: u64,
+}
+
+impl ReplaceSession {
+    pub fn upsert(&self, item: Item) -> Result<ApplyAck, EngineError> {
+        self.apply_batch(Batch::new().upsert(item))
+    }
+
+    pub fn remove(&self, key: impl Into<String>) -> Result<ApplyAck, EngineError> {
+        self.apply_batch(Batch::new().remove(key))
+    }
+
+    pub fn apply_batch(&self, batch: Batch) -> Result<ApplyAck, EngineError> {
+        let source = self.source.clone();
+        let epoch = self.epoch;
+        let replacement_id = self.replacement_id;
+        self.engine.request(|reply| Command::ApplyBatch {
+            source,
+            epoch,
+            replacement_id: Some(replacement_id),
+            batch,
+            reply,
+        })
+    }
+
+    pub fn commit(self) -> Result<ApplyAck, EngineError> {
+        let source = self.source;
+        let epoch = self.epoch;
+        let replacement_id = self.replacement_id;
+        self.engine.request(|reply| Command::CommitReplace {
+            source,
+            epoch,
+            replacement_id,
+            reply,
+        })
+    }
+
+    pub fn abort(self) -> Result<StoreRevision, EngineError> {
+        let source = self.source;
+        let epoch = self.epoch;
+        let replacement_id = self.replacement_id;
+        self.engine.request(|reply| Command::AbortReplace {
+            source,
+            epoch,
+            replacement_id,
+            reply,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Subscription {
+    engine: Engine,
+    notifications: Receiver<()>,
+}
+
+impl Subscription {
+    pub fn recv(&self) -> Result<Snapshot, EngineError> {
+        self.notifications
+            .recv()
+            .map_err(|_| EngineError::Disconnected)?;
+        self.engine.latest_snapshot()
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<Snapshot>, EngineError> {
+        match self.notifications.recv_timeout(timeout) {
+            Ok(()) => self.engine.latest_snapshot().map(Some),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(EngineError::Disconnected),
+        }
+    }
+}
+
+enum Command {
+    CreateSource {
+        id: SourceId,
+        reply: Reply<ProducerEpoch>,
+    },
+    AdvanceEpoch {
+        source: SourceId,
+        reply: Reply<ProducerEpoch>,
+    },
+    ApplyBatch {
+        source: SourceId,
+        epoch: ProducerEpoch,
+        replacement_id: Option<u64>,
+        batch: Batch,
+        reply: Reply<ApplyAck>,
+    },
+    BeginReplace {
+        source: SourceId,
+        epoch: ProducerEpoch,
+        mode: ReplaceMode,
+        reply: Reply<(u64, ProducerEpoch)>,
+    },
+    CommitReplace {
+        source: SourceId,
+        epoch: ProducerEpoch,
+        replacement_id: u64,
+        reply: Reply<ApplyAck>,
+    },
+    AbortReplace {
+        source: SourceId,
+        epoch: ProducerEpoch,
+        replacement_id: u64,
+        reply: Reply<StoreRevision>,
+    },
+    SetSourceState {
+        source: SourceId,
+        epoch: ProducerEpoch,
+        state: SourceState,
+        reply: Reply<StoreRevision>,
+    },
+    SetQuery {
+        query: String,
+        single_term: bool,
+        request: u64,
+        reply: Reply<QueryRevision>,
+    },
+    ReplaceJapaneseExpander {
+        expander: Arc<dyn JapaneseExpander>,
+        request: u64,
+        reply: Reply<Option<QueryRevision>>,
+    },
+    Subscribe {
+        notifications: Sender<()>,
+        reply: Reply<()>,
+    },
+    Validate {
+        id: ItemId,
+        revision: ItemRevision,
+        reply: Reply<bool>,
+    },
+}
+
+enum Control {
+    Shutdown {
+        reply: Option<Sender<Result<(), EngineError>>>,
+    },
+}
+
+type Reply<T> = Sender<Result<T, EngineError>>;
+
+#[derive(Debug)]
+struct SearchToken {
+    cancelled: AtomicBool,
+}
+
+impl Cancellation for SearchToken {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+enum WorkerJob {
+    Search {
+        query_revision: QueryRevision,
+        program: QueryProgram,
+        items: Arc<[Arc<PreparedItem>]>,
+        range: std::ops::Range<usize>,
+        token: Arc<SearchToken>,
+        profile: Arc<SearchProfile>,
+        result_batch: NonZeroUsize,
+    },
+}
+
+struct Evaluation {
+    item_index: usize,
+    result: Result<Option<Score>, RankError>,
+}
+
+enum WorkerEvent {
+    Progress {
+        query_revision: QueryRevision,
+        dictionary_generation: u64,
+        items: Arc<[Arc<PreparedItem>]>,
+        evaluations: Vec<Evaluation>,
+    },
+    Done {
+        query_revision: QueryRevision,
+        dictionary_generation: u64,
+    },
+    Failed {
+        query_revision: QueryRevision,
+        dictionary_generation: u64,
+        detail: String,
+    },
+}
+
+enum CoordinatorEvent {
+    Control(Result<Control, crossbeam_channel::RecvError>),
+    Command(Result<Command, crossbeam_channel::RecvError>),
+    Worker(Result<WorkerEvent, crossbeam_channel::RecvError>),
+}
+
+struct ActiveSearch {
+    revision: QueryRevision,
+    program: QueryProgram,
+    token: Arc<SearchToken>,
+    pending_jobs: usize,
+    query_limitations: Vec<Limitation>,
+    published_progress: bool,
+    next_progress_items: usize,
+}
+
+enum CacheOutcome {
+    Unmatched,
+    Matched(Score),
+    Error(Limitation),
+}
+
+struct CachedEvaluation {
+    item_revision: ItemRevision,
+    outcome: CacheOutcome,
+}
+
+struct Coordinator {
+    commands: Receiver<Command>,
+    controls: Receiver<Control>,
+    latest: Arc<RwLock<Arc<SnapshotData>>>,
+    query_requests: Arc<AtomicU64>,
+    compiler: QueryCompiler,
+    config: EngineConfig,
+    profile: Arc<SearchProfile>,
+    store: Store,
+    session_id: SessionId,
+    query_revision: u64,
+    current_query: Option<(String, bool)>,
+    snapshot_sequence: u64,
+    active: Option<ActiveSearch>,
+    cache: BTreeMap<ItemId, CachedEvaluation>,
+    subscribers: Vec<Sender<()>>,
+    jobs: Sender<WorkerJob>,
+    job_backlog: VecDeque<WorkerJob>,
+    job_capacity: usize,
+    events: Receiver<WorkerEvent>,
+    workers: Vec<JoinHandle<()>>,
+    last_publish: Instant,
+}
+
+impl Coordinator {
+    fn new(
+        commands: Receiver<Command>,
+        controls: Receiver<Control>,
+        latest: Arc<RwLock<Arc<SnapshotData>>>,
+        query_requests: Arc<AtomicU64>,
+        compiler: QueryCompiler,
+        mut config: EngineConfig,
+    ) -> Self {
+        let queue_capacity = config
+            .command_capacity
+            .get()
+            .max(config.worker_count.get().saturating_mul(2));
+        let (jobs_tx, jobs_rx) = bounded(queue_capacity);
+        let (events_tx, events_rx) = bounded(queue_capacity);
+        let workers = (0..config.worker_count.get())
+            .map(|index| {
+                let jobs = jobs_rx.clone();
+                let events = events_tx.clone();
+                thread::Builder::new()
+                    .name(format!("kasane-worker-{index}"))
+                    .spawn(move || worker_loop(&jobs, &events))
+                    .expect("worker thread creation should follow coordinator creation")
+            })
+            .collect();
+        drop(events_tx);
+        let profile = Arc::new(std::mem::take(&mut config.profile));
+        Self {
+            commands,
+            controls,
+            latest,
+            query_requests,
+            compiler,
+            config,
+            profile,
+            store: Store::default(),
+            session_id: SessionId::new(1),
+            query_revision: 0,
+            current_query: None,
+            snapshot_sequence: 0,
+            active: None,
+            cache: BTreeMap::new(),
+            subscribers: Vec::new(),
+            jobs: jobs_tx,
+            job_backlog: VecDeque::with_capacity(queue_capacity),
+            job_capacity: queue_capacity,
+            events: events_rx,
+            workers,
+            last_publish: Instant::now(),
+        }
+    }
+
+    fn run(mut self) {
+        let shutdown_reply = loop {
+            self.flush_jobs();
+            let event = if self.job_backlog.len() >= self.job_capacity {
+                select_biased! {
+                    recv(self.controls) -> control => CoordinatorEvent::Control(control),
+                    recv(self.events) -> event => CoordinatorEvent::Worker(event),
+                }
+            } else {
+                select_biased! {
+                    recv(self.controls) -> control => CoordinatorEvent::Control(control),
+                    recv(self.commands) -> command => CoordinatorEvent::Command(command),
+                    recv(self.events) -> event => CoordinatorEvent::Worker(event),
+                }
+            };
+            match event {
+                CoordinatorEvent::Control(Ok(Control::Shutdown { reply })) => break reply,
+                CoordinatorEvent::Control(Err(_)) | CoordinatorEvent::Command(Err(_)) => {
+                    break None;
+                }
+                CoordinatorEvent::Command(Ok(command)) => self.handle_command(command),
+                CoordinatorEvent::Worker(Ok(event)) => self.handle_event(event),
+                CoordinatorEvent::Worker(Err(_)) => break None,
+            }
+        };
+        if let Some(active) = &self.active {
+            active.token.cancelled.store(true, Ordering::Release);
+        }
+        self.job_backlog.clear();
+        let (unused_jobs, _unused_jobs_rx) = bounded(1);
+        let jobs = std::mem::replace(&mut self.jobs, unused_jobs);
+        drop(jobs);
+        let (_unused_events_tx, unused_events) = bounded(1);
+        let events = std::mem::replace(&mut self.events, unused_events);
+        drop(events);
+        let mut worker_panicked = false;
+        for worker in self.workers.drain(..) {
+            worker_panicked |= worker.join().is_err();
+        }
+        if let Some(reply) = shutdown_reply {
+            let result = if worker_panicked {
+                Err(EngineError::Worker("search worker panicked".to_owned()))
+            } else {
+                Ok(())
+            };
+            let _ = reply.send(result);
+        }
+    }
+
+    fn handle_command(&mut self, command: Command) {
+        match command {
+            Command::CreateSource { id, reply } => {
+                let result = self.store.create_source(id).map_err(EngineError::from);
+                if result.is_ok() {
+                    self.publish();
+                }
+                let _ = reply.send(result);
+            }
+            Command::AdvanceEpoch { source, reply } => {
+                let result = self.store.advance_epoch(&source).map_err(EngineError::from);
+                let _ = reply.send(result);
+            }
+            Command::ApplyBatch {
+                source,
+                epoch,
+                replacement_id,
+                batch,
+                reply,
+            } => {
+                let result = self
+                    .store
+                    .apply_batch_with_limits(
+                        &source,
+                        epoch,
+                        replacement_id,
+                        batch,
+                        self.config.normalization,
+                        self.config.store_limits,
+                    )
+                    .map(|change| {
+                        let revision = change.revision;
+                        self.apply_change(change);
+                        ApplyAck {
+                            store_revision: revision,
+                        }
+                    })
+                    .map_err(EngineError::from);
+                let _ = reply.send(result);
+            }
+            Command::BeginReplace {
+                source,
+                epoch,
+                mode,
+                reply,
+            } => {
+                let result = self
+                    .store
+                    .begin_replace(&source, epoch, mode)
+                    .map(|(id, replacement_epoch, change)| {
+                        self.apply_change(change);
+                        (id, replacement_epoch)
+                    })
+                    .map_err(EngineError::from);
+                let _ = reply.send(result);
+            }
+            Command::CommitReplace {
+                source,
+                epoch,
+                replacement_id,
+                reply,
+            } => {
+                let result = self
+                    .store
+                    .commit_replace(&source, epoch, replacement_id)
+                    .map(|change| {
+                        let revision = change.revision;
+                        self.apply_change(change);
+                        ApplyAck {
+                            store_revision: revision,
+                        }
+                    })
+                    .map_err(EngineError::from);
+                let _ = reply.send(result);
+            }
+            Command::AbortReplace {
+                source,
+                epoch,
+                replacement_id,
+                reply,
+            } => {
+                let result = self
+                    .store
+                    .abort_replace(&source, epoch, replacement_id)
+                    .map_err(EngineError::from);
+                let _ = reply.send(result);
+            }
+            Command::SetSourceState {
+                source,
+                epoch,
+                state,
+                reply,
+            } => {
+                let result = self
+                    .store
+                    .set_source_state(&source, epoch, state)
+                    .map_err(EngineError::from);
+                if result.is_ok() {
+                    self.publish();
+                }
+                let _ = reply.send(result);
+            }
+            Command::SetQuery {
+                query,
+                single_term,
+                request,
+                reply,
+            } => {
+                let compiled = self.compiler.compile_cancellable(&query, single_term, &|| {
+                    self.query_requests.load(Ordering::Acquire) != request
+                });
+                let result = match compiled {
+                    Ok(program) => {
+                        self.current_query = Some((query, single_term));
+                        Ok(self.start_query(program))
+                    }
+                    Err(error) => Err(EngineError::from(error)),
+                };
+                let _ = reply.send(result);
+            }
+            Command::ReplaceJapaneseExpander {
+                expander,
+                request,
+                reply,
+            } => {
+                let replacement = self.compiler.with_shared_expander(expander);
+                let superseded = || self.query_requests.load(Ordering::Acquire) != request;
+                let compiled = if superseded() {
+                    Some(Err(CompileError::Cancelled))
+                } else {
+                    self.current_query.as_ref().map(|(query, single_term)| {
+                        replacement.compile_cancellable(query, *single_term, &superseded)
+                    })
+                };
+                let result = match compiled {
+                    Some(Ok(program)) => {
+                        self.compiler = replacement;
+                        Ok(Some(self.start_query(program)))
+                    }
+                    Some(Err(error)) => Err(EngineError::from(error)),
+                    None => {
+                        self.compiler = replacement;
+                        Ok(None)
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            Command::Subscribe {
+                notifications,
+                reply,
+            } => {
+                let _ = notifications.try_send(());
+                self.subscribers.push(notifications);
+                let _ = reply.send(Ok(()));
+            }
+            Command::Validate {
+                id,
+                revision,
+                reply,
+            } => {
+                let _ = reply.send(Ok(self.store.validate(&id, revision)));
+            }
+        }
+    }
+
+    fn start_query(&mut self, program: QueryProgram) -> QueryRevision {
+        if let Some(active) = &self.active {
+            active.token.cancelled.store(true, Ordering::Release);
+        }
+        self.job_backlog.clear();
+        self.query_revision = self.query_revision.wrapping_add(1);
+        let revision = QueryRevision::new(self.query_revision);
+        let token = Arc::new(SearchToken {
+            cancelled: AtomicBool::new(false),
+        });
+        let query_limitations = program.limitations().to_vec();
+        self.active = Some(ActiveSearch {
+            revision,
+            program,
+            token,
+            pending_jobs: 0,
+            query_limitations,
+            published_progress: false,
+            next_progress_items: self.config.snapshot_batch.get(),
+        });
+        self.cache.clear();
+        let items = self.store.items_snapshot();
+        self.schedule(items, 0..self.store.len());
+        self.publish();
+        revision
+    }
+
+    fn apply_change(&mut self, change: StoreChange) {
+        if change.changed.is_empty() && change.removed.is_empty() {
+            return;
+        }
+        for id in change.removed {
+            self.cache.remove(&id);
+        }
+        for item in &change.changed {
+            self.cache.remove(&item.id);
+        }
+        if !change.changed.is_empty() {
+            let len = change.changed.len();
+            self.schedule(Arc::from(change.changed), 0..len);
+        }
+        self.publish();
+    }
+
+    fn schedule(&mut self, items: Arc<[Arc<PreparedItem>]>, full_range: std::ops::Range<usize>) {
+        if full_range.is_empty() {
+            return;
+        }
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let total = full_range.len();
+        let jobs = self.config.worker_count.get().min(total);
+        let chunk = total.div_ceil(jobs);
+        for start in (full_range.start..full_range.end).step_by(chunk) {
+            let end = (start + chunk).min(full_range.end);
+            let job = WorkerJob::Search {
+                query_revision: active.revision,
+                program: active.program.clone(),
+                items: Arc::clone(&items),
+                range: start..end,
+                token: Arc::clone(&active.token),
+                profile: Arc::clone(&self.profile),
+                result_batch: self.config.snapshot_batch,
+            };
+            self.job_backlog.push_back(job);
+            active.pending_jobs += 1;
+        }
+    }
+
+    fn flush_jobs(&mut self) {
+        while let Some(job) = self.job_backlog.pop_front() {
+            match self.jobs.try_send(job) {
+                Ok(()) => {}
+                Err(TrySendError::Full(job)) => {
+                    self.job_backlog.push_front(job);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.job_backlog.clear();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn handle_event(&mut self, event: WorkerEvent) {
+        match event {
+            WorkerEvent::Progress {
+                query_revision,
+                dictionary_generation,
+                items,
+                evaluations,
+            } => {
+                let is_current = self.active.as_ref().is_some_and(|active| {
+                    active.revision == query_revision
+                        && active.program.dictionary_generation() == dictionary_generation
+                });
+                if !is_current {
+                    return;
+                }
+                for evaluation in evaluations {
+                    let item = &items[evaluation.item_index];
+                    let Some(current) = self.store.get(&item.id) else {
+                        continue;
+                    };
+                    if current.revision != item.revision {
+                        continue;
+                    }
+                    let outcome = match evaluation.result {
+                        Ok(Some(score)) => CacheOutcome::Matched(score),
+                        Ok(None) => CacheOutcome::Unmatched,
+                        Err(error) => CacheOutcome::Error(Limitation::ResourceLimit {
+                            detail: error.to_string(),
+                        }),
+                    };
+                    self.cache.insert(
+                        item.id.clone(),
+                        CachedEvaluation {
+                            item_revision: item.revision,
+                            outcome,
+                        },
+                    );
+                }
+                let evaluated = self.cache.len();
+                let batch_size = self.config.snapshot_batch.get();
+                let should_publish = self.active.as_mut().is_some_and(|active| {
+                    if !active.published_progress
+                        || (evaluated >= active.next_progress_items
+                            && self.last_publish.elapsed() >= Duration::from_millis(16))
+                    {
+                        active.published_progress = true;
+                        active.next_progress_items = evaluated
+                            .saturating_mul(2)
+                            .max(evaluated.saturating_add(batch_size));
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if should_publish {
+                    self.publish();
+                }
+            }
+            WorkerEvent::Done {
+                query_revision,
+                dictionary_generation,
+            } => {
+                let Some(active) = &mut self.active else {
+                    return;
+                };
+                if active.revision != query_revision
+                    || active.program.dictionary_generation() != dictionary_generation
+                {
+                    return;
+                }
+                active.pending_jobs = active.pending_jobs.saturating_sub(1);
+                if active.pending_jobs == 0 {
+                    self.publish();
+                }
+            }
+            WorkerEvent::Failed {
+                query_revision,
+                dictionary_generation,
+                detail,
+            } => {
+                let Some(active) = &mut self.active else {
+                    return;
+                };
+                if active.revision != query_revision
+                    || active.program.dictionary_generation() != dictionary_generation
+                {
+                    return;
+                }
+                active.pending_jobs = active.pending_jobs.saturating_sub(1);
+                let limitation = Limitation::ResourceLimit { detail };
+                if !active.query_limitations.contains(&limitation) {
+                    active.query_limitations.push(limitation);
+                }
+                self.publish();
+            }
+        }
+    }
+
+    fn publish(&mut self) {
+        self.last_publish = Instant::now();
+        self.snapshot_sequence = self.snapshot_sequence.wrapping_add(1);
+        let mut limitations = self
+            .active
+            .as_ref()
+            .map_or_else(Vec::new, |active| active.query_limitations.clone());
+        let mut ranked = Vec::new();
+        let mut evaluated_items = 0usize;
+        let mut matched_items = 0usize;
+        for (id, cached) in &self.cache {
+            let Some(item) = self.store.get(id) else {
+                continue;
+            };
+            if item.revision != cached.item_revision {
+                continue;
+            }
+            evaluated_items += 1;
+            match &cached.outcome {
+                CacheOutcome::Unmatched => {}
+                CacheOutcome::Matched(score) => {
+                    matched_items += 1;
+                    ranked.push((item, *score));
+                }
+                CacheOutcome::Error(limitation) => {
+                    if !limitations.contains(limitation) {
+                        limitations.push(limitation.clone());
+                    }
+                }
+            }
+        }
+        let compare =
+            |(left_item, left_score): &(&Arc<PreparedItem>, Score),
+             (right_item, right_score): &(&Arc<PreparedItem>, Score)| {
+                left_score
+                    .cmp(right_score)
+                    .then_with(|| right_item.rank_hint.cmp(&left_item.rank_hint))
+                    .then_with(|| left_item.id.cmp(&right_item.id))
+            };
+        let result_limit = self.config.result_limit.get();
+        if ranked.len() > result_limit {
+            ranked.select_nth_unstable_by(result_limit, compare);
+            ranked.truncate(result_limit);
+        }
+        ranked.sort_unstable_by(compare);
+
+        let mut results = Vec::new();
+        if let Some(active) = &self.active {
+            for (item, score) in ranked {
+                match highlights(&active.program, item, score, &self.profile) {
+                    Ok(item_highlights) => results.push(SearchResult {
+                        item: Arc::clone(item),
+                        score,
+                        highlights: item_highlights,
+                    }),
+                    Err(error) => {
+                        let limitation = Limitation::ResourceLimit {
+                            detail: error.to_string(),
+                        };
+                        if !limitations.contains(&limitation) {
+                            limitations.push(limitation);
+                        }
+                    }
+                }
+            }
+        }
+
+        let known_items = self.store.len();
+        let remaining = known_items.saturating_sub(evaluated_items);
+        let coverage = if remaining == 0 {
+            Coverage::Complete
+        } else {
+            Coverage::Partial { remaining }
+        };
+        let query_revision = self
+            .active
+            .as_ref()
+            .map_or(QueryRevision::new(0), |active| active.revision);
+        let snapshot = Arc::new(SnapshotData {
+            session_id: self.session_id,
+            query_revision,
+            store_revision: self.store.revision(),
+            sequence: SnapshotSequence::new(self.snapshot_sequence),
+            results,
+            known_items,
+            evaluated_items,
+            matched_items,
+            coverage,
+            source_states: self.store.source_states(),
+            limitations,
+        });
+        match self.latest.write() {
+            Ok(mut latest) => *latest = snapshot,
+            Err(poisoned) => {
+                // The value is one atomic Arc assignment; recovering cannot expose
+                // a partially-written SnapshotData.
+                *poisoned.into_inner() = snapshot;
+            }
+        }
+        self.subscribers
+            .retain(|subscriber| match subscriber.try_send(()) {
+                Ok(()) | Err(TrySendError::Full(())) => true,
+                Err(TrySendError::Disconnected(())) => false,
+            });
+    }
+}
+
+fn worker_loop(jobs: &Receiver<WorkerJob>, events: &Sender<WorkerEvent>) {
+    let mut scratch = ScoreScratch::default();
+    while let Ok(job) = jobs.recv() {
+        match job {
+            WorkerJob::Search {
+                query_revision,
+                program,
+                items,
+                range,
+                token,
+                profile,
+                result_batch,
+            } => {
+                let dictionary_generation = program.dictionary_generation();
+                let mut evaluations = Vec::with_capacity(result_batch.get());
+                let mut failed = false;
+                for index in range {
+                    if token.cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        score_item_cancellable(
+                            &mut scratch,
+                            &program,
+                            &items[index],
+                            &profile,
+                            &*token,
+                        )
+                    }));
+                    let result = match result {
+                        Ok(result) => result,
+                        Err(_) => {
+                            let _ = events.send(WorkerEvent::Failed {
+                                query_revision,
+                                dictionary_generation,
+                                detail: "search worker panicked while evaluating an item"
+                                    .to_owned(),
+                            });
+                            failed = true;
+                            break;
+                        }
+                    };
+                    evaluations.push(Evaluation {
+                        item_index: index,
+                        result,
+                    });
+                    if evaluations.len() == result_batch.get()
+                        && events
+                            .send(WorkerEvent::Progress {
+                                query_revision,
+                                dictionary_generation,
+                                items: Arc::clone(&items),
+                                evaluations: std::mem::take(&mut evaluations),
+                            })
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+                if failed {
+                    continue;
+                }
+                if !evaluations.is_empty()
+                    && events
+                        .send(WorkerEvent::Progress {
+                            query_revision,
+                            dictionary_generation,
+                            items,
+                            evaluations,
+                        })
+                        .is_err()
+                {
+                    return;
+                }
+                if events
+                    .send(WorkerEvent::Done {
+                        query_revision,
+                        dictionary_generation,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+    use std::time::{Duration, Instant};
+
+    use crate::japanese::{Expansion, ExpansionError, StaticExpander};
+    use crate::model::InterpretationKind;
+
+    use super::*;
+
+    #[test]
+    fn asynchronous_input_handles_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send_sync::<Engine>();
+        assert_send_sync::<Source>();
+        assert_send_sync::<Producer>();
+    }
+
+    #[derive(Debug, Clone)]
+    struct ControlledExpander {
+        started: Arc<Barrier>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl JapaneseExpander for ControlledExpander {
+        fn expand(
+            &self,
+            term: &str,
+            emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+        ) -> Result<(), ExpansionError> {
+            if term == "slow" {
+                self.started.wait();
+                while !self.release.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                let _ = emit(Expansion::borrowed("遅い", InterpretationKind::Kana));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn newer_query_cancels_compilation_before_the_coordinator_dequeues_it() {
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(AtomicBool::new(false));
+        let engine = Engine::new(
+            EngineConfig::default(),
+            ControlledExpander {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            },
+        )
+        .expect("engine");
+
+        let slow = engine.submit_query("slow").expect("submit slow query");
+        started.wait();
+
+        let fast = engine.submit_query("fast").expect("submit fast query");
+        release.store(true, Ordering::Release);
+
+        assert!(matches!(
+            slow.wait(),
+            Err(EngineError::Compile(CompileError::Cancelled))
+        ));
+        let revision = fast.wait().expect("latest query");
+        assert_eq!(wait_complete(&engine, revision).query_revision(), revision);
+        engine.shutdown().expect("shutdown");
+    }
+
+    fn wait_complete(engine: &Engine, revision: QueryRevision) -> Snapshot {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = engine.latest_snapshot().expect("snapshot");
+            if snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete {
+                return snapshot;
+            }
+            assert!(Instant::now() < deadline, "search timed out");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn old_snapshot_and_item_revision_remain_immutable() {
+        let engine = Engine::new(EngineConfig::default(), StaticExpander::new()).expect("engine");
+        let source = engine.create_source("files").expect("source");
+        source
+            .upsert(Item::new("one").field("title", "alpha"))
+            .expect("upsert");
+        let revision = engine.set_query("alpha").expect("query");
+        let old = wait_complete(&engine, revision);
+        let old_revision = old.results()[0].item_revision();
+        source
+            .upsert(Item::new("one").field("title", "beta"))
+            .expect("update");
+        let current = wait_complete(&engine, revision);
+        assert_eq!(old.results()[0].field_value("title", 0), Some("alpha"));
+        assert_eq!(old.results()[0].item_revision(), old_revision);
+        assert!(current.results().is_empty());
+        assert!(
+            !engine
+                .validate_item(old.results()[0].item_id(), old_revision)
+                .expect("validate")
+        );
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn stale_producer_and_old_query_results_are_rejected() {
+        let expander =
+            StaticExpander::new().with("kensaku", "検索", InterpretationKind::DictionaryExact);
+        let engine = Engine::new(EngineConfig::default(), expander).expect("engine");
+        let source = engine.create_source("files").expect("source");
+        let stale = source.producer();
+        let current = source.advance_epoch().expect("epoch");
+        assert!(
+            stale
+                .upsert(Item::new("old").field("title", "old"))
+                .is_err()
+        );
+        current
+            .upsert(Item::new("new").field("title", "検索メモ"))
+            .expect("upsert");
+        let first = engine.set_query("no-match").expect("query");
+        let second = engine.set_query("kensaku").expect("query");
+        assert!(second > first);
+        let snapshot = wait_complete(&engine, second);
+        assert_eq!(snapshot.results().len(), 1);
+        assert_eq!(snapshot.results()[0].item_id().key(), "new");
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn coordinator_rejects_controlled_late_worker_results() {
+        let (_commands_tx, commands_rx) = bounded(1);
+        let (_controls_tx, controls_rx) = bounded(1);
+        let latest = Arc::new(RwLock::new(Arc::new(SnapshotData {
+            session_id: SessionId::new(1),
+            query_revision: QueryRevision::new(0),
+            store_revision: StoreRevision::new(0),
+            sequence: SnapshotSequence::new(0),
+            results: Vec::new(),
+            known_items: 0,
+            evaluated_items: 0,
+            matched_items: 0,
+            coverage: Coverage::Complete,
+            source_states: Vec::new(),
+            limitations: Vec::new(),
+        })));
+        let requests = Arc::new(AtomicU64::new(0));
+        let config = EngineConfig {
+            worker_count: NonZeroUsize::new(1).expect("non-zero"),
+            ..EngineConfig::default()
+        };
+        let compiler = QueryCompiler::new(StaticExpander::new())
+            .normalization(config.normalization)
+            .costs(config.profile.costs())
+            .limits(config.query_limits);
+        let mut coordinator =
+            Coordinator::new(commands_rx, controls_rx, latest, requests, compiler, config);
+
+        let source = SourceId::new("files");
+        let epoch = coordinator
+            .store
+            .create_source(source.clone())
+            .expect("source");
+        let mut initial = coordinator
+            .store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(Item::new("item").field("title", "alpha")),
+                coordinator.config.normalization,
+            )
+            .expect("initial item")
+            .changed;
+        let old_item = initial.pop().expect("prepared item");
+
+        let old_program = coordinator.compiler.compile("alpha").expect("old query");
+        let old_generation = old_program.dictionary_generation();
+        let old_query = coordinator.start_query(old_program);
+        let current_program = coordinator.compiler.compile("beta").expect("current query");
+        let current_generation = current_program.dictionary_generation();
+        let current_query = coordinator.start_query(current_program);
+
+        coordinator.handle_event(WorkerEvent::Progress {
+            query_revision: old_query,
+            dictionary_generation: old_generation,
+            items: Arc::from([Arc::clone(&old_item)]),
+            evaluations: vec![Evaluation {
+                item_index: 0,
+                result: Ok(Some(Score::new(0))),
+            }],
+        });
+        assert!(
+            coordinator.cache.is_empty(),
+            "old query result was accepted"
+        );
+
+        let mut updated = coordinator
+            .store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(Item::new("item").field("title", "beta")),
+                coordinator.config.normalization,
+            )
+            .expect("updated item")
+            .changed;
+        let current_item = updated.pop().expect("updated prepared item");
+        coordinator.handle_event(WorkerEvent::Progress {
+            query_revision: current_query,
+            dictionary_generation: current_generation,
+            items: Arc::from([old_item]),
+            evaluations: vec![Evaluation {
+                item_index: 0,
+                result: Ok(Some(Score::new(0))),
+            }],
+        });
+        assert!(
+            coordinator.cache.is_empty(),
+            "old item revision result was accepted"
+        );
+
+        coordinator.handle_event(WorkerEvent::Progress {
+            query_revision: current_query,
+            dictionary_generation: current_generation,
+            items: Arc::from([Arc::clone(&current_item)]),
+            evaluations: vec![Evaluation {
+                item_index: 0,
+                result: Ok(Some(Score::new(0))),
+            }],
+        });
+        assert_eq!(
+            coordinator
+                .cache
+                .get(&current_item.id)
+                .map(|entry| entry.item_revision),
+            Some(current_item.revision)
+        );
+    }
+
+    #[test]
+    fn replacing_the_expander_recompiles_the_active_query() {
+        let engine = Engine::new(EngineConfig::default(), StaticExpander::new()).expect("engine");
+        let source = engine.create_source("files").expect("source");
+        source
+            .upsert(Item::new("tokyo").field("title", "東京"))
+            .expect("upsert");
+        let before = engine.set_query("tokyo").expect("query");
+        assert!(wait_complete(&engine, before).results().is_empty());
+
+        let after = engine
+            .replace_japanese_expander(StaticExpander::new().with(
+                "tokyo",
+                "東京",
+                InterpretationKind::DictionaryExact,
+            ))
+            .expect("replace expander")
+            .expect("active query was recompiled");
+        assert!(after > before);
+        let snapshot = wait_complete(&engine, after);
+        assert_eq!(snapshot.results()[0].item_id().key(), "tokyo");
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn deleting_top_result_promotes_cached_next_item() {
+        let engine = Engine::new(
+            EngineConfig {
+                result_limit: NonZeroUsize::new(1).expect("non-zero"),
+                ..EngineConfig::default()
+            },
+            StaticExpander::new(),
+        )
+        .expect("engine");
+        let source = engine.create_source("files").expect("source");
+        source
+            .apply_batch(
+                Batch::new()
+                    .upsert(Item::new("a").field("title", "alpha"))
+                    .upsert(Item::new("b").field("title", "alphabet")),
+            )
+            .expect("batch");
+        let revision = engine.set_query("alpha").expect("query");
+        let snapshot = wait_complete(&engine, revision);
+        assert_eq!(snapshot.results()[0].item_id().key(), "a");
+        source.remove("a").expect("remove");
+        let snapshot = wait_complete(&engine, revision);
+        assert_eq!(snapshot.results()[0].item_id().key(), "b");
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn replacement_rolls_epoch_so_old_producer_stays_stale_after_commit() {
+        let engine = Engine::new(EngineConfig::default(), StaticExpander::new()).expect("engine");
+        let source = engine.create_source("files").expect("source");
+        let stale = source.producer();
+        stale
+            .upsert(Item::new("old").field("title", "old"))
+            .expect("upsert");
+        let replacement = source
+            .begin_replace(ReplaceMode::Atomic)
+            .expect("begin replacement");
+        replacement
+            .upsert(Item::new("new").field("title", "new"))
+            .expect("stage");
+        replacement.commit().expect("commit");
+        assert!(
+            stale
+                .upsert(Item::new("late").field("title", "late"))
+                .is_err()
+        );
+        let revision = engine.set_query("").expect("query");
+        let snapshot = wait_complete(&engine, revision);
+        assert_eq!(snapshot.known_items(), 1);
+        assert_eq!(snapshot.results()[0].item_id().key(), "new");
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn removing_an_item_removes_its_resource_limitation() {
+        let engine = Engine::new(
+            EngineConfig {
+                query_limits: crate::QueryLimits {
+                    max_dp_cells: 1,
+                    ..crate::QueryLimits::default()
+                },
+                ..EngineConfig::default()
+            },
+            StaticExpander::new(),
+        )
+        .expect("engine");
+        let source = engine.create_source("files").expect("source");
+        source
+            .upsert(Item::new("large").field("title", "alpha"))
+            .expect("upsert");
+        let revision = engine.set_query("a").expect("query");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let limited = loop {
+            let snapshot = engine.latest_snapshot().expect("snapshot");
+            if snapshot.query_revision() == revision && !snapshot.limitations().is_empty() {
+                break snapshot;
+            }
+            assert!(Instant::now() < deadline, "limitation was not published");
+            thread::yield_now();
+        };
+        assert_eq!(limited.coverage(), Coverage::Complete);
+        assert_eq!(limited.evaluated_items(), 1);
+
+        source.remove("large").expect("remove");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = engine.latest_snapshot().expect("snapshot");
+            if snapshot.sequence() > limited.sequence() {
+                assert!(snapshot.limitations().is_empty());
+                break;
+            }
+            assert!(Instant::now() < deadline, "removal was not published");
+            thread::yield_now();
+        }
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn top_k_selection_matches_the_full_ranking_prefix() {
+        fn ranked_keys(limit: usize) -> Vec<String> {
+            let engine = Engine::new(
+                EngineConfig {
+                    result_limit: NonZeroUsize::new(limit).expect("non-zero"),
+                    ..EngineConfig::default()
+                },
+                StaticExpander::new(),
+            )
+            .expect("engine");
+            let source = engine.create_source("files").expect("source");
+            source
+                .apply_batch(
+                    Batch::new()
+                        .upsert(Item::new("exact").field("title", "abc"))
+                        .upsert(Item::new("boundary").field("title", "A Big Component"))
+                        .upsert(Item::new("gap").field("title", "a___b___c"))
+                        .upsert(Item::new("leading").field("title", "zzabc"))
+                        .upsert(Item::new("miss").field("title", "acb")),
+                )
+                .expect("batch");
+            let revision = engine.set_query("abc").expect("query");
+            let snapshot = wait_complete(&engine, revision);
+            let keys = snapshot
+                .results()
+                .iter()
+                .map(|result| result.item_id().key().to_owned())
+                .collect();
+            engine.shutdown().expect("shutdown");
+            keys
+        }
+
+        let full = ranked_keys(10);
+        let limited = ranked_keys(2);
+        assert_eq!(limited, full[..2]);
+    }
+
+    #[test]
+    fn generated_updates_match_a_fresh_map_and_full_search() {
+        fn result_summary(snapshot: &Snapshot) -> Vec<(String, u32)> {
+            snapshot
+                .results()
+                .iter()
+                .map(|result| (result.item_id().key().to_owned(), result.score().cost()))
+                .collect()
+        }
+
+        fn reference(expected: &BTreeMap<String, String>, query: &str) -> Vec<(String, u32)> {
+            let engine =
+                Engine::new(EngineConfig::default(), StaticExpander::new()).expect("reference");
+            let source = engine.create_source("items").expect("source");
+            let batch = expected.iter().fold(Batch::new(), |batch, (key, value)| {
+                batch.upsert(Item::new(key.clone()).field("title", value.clone()))
+            });
+            source.apply_batch(batch).expect("reference batch");
+            let revision = engine.set_query(query).expect("reference query");
+            let summary = result_summary(&wait_complete(&engine, revision));
+            engine.shutdown().expect("reference shutdown");
+            summary
+        }
+
+        let engine = Engine::new(EngineConfig::default(), StaticExpander::new()).expect("engine");
+        let source = engine.create_source("items").expect("source");
+        let mut expected = BTreeMap::<String, String>::new();
+        let values = ["alpha", "alphabet", "beta", "gamma", "A Big Component"];
+        let queries = ["a", "abc", "bt"];
+        let mut random = 0x5eed_u64;
+
+        for step in 0..96 {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let key = format!("item-{}", (random >> 32) % 24);
+            if random & 3 == 0 {
+                source.remove(key.clone()).expect("remove");
+                expected.remove(&key);
+            } else {
+                let value = values[((random >> 40) as usize) % values.len()].to_owned();
+                source
+                    .upsert(Item::new(key.clone()).field("title", value.clone()))
+                    .expect("upsert");
+                expected.insert(key, value);
+            }
+
+            if step % 12 == 11 {
+                let query = queries[(step / 12) % queries.len()];
+                let revision = engine.set_query(query).expect("query");
+                let incremental = result_summary(&wait_complete(&engine, revision));
+                assert_eq!(incremental, reference(&expected, query), "step {step}");
+            }
+        }
+        engine.shutdown().expect("shutdown");
+    }
+}

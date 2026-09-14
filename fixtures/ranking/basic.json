@@ -1,0 +1,19 @@
+{
+  "profile": "default",
+  "cases": [
+    {
+      "query": "kensaku",
+      "expect_equal": ["kensaku", "けんさく", "検索"]
+    },
+    {
+      "query": "kensak",
+      "expect_before": ["kensak", "検索"],
+      "reason": "a literal exact interpretation beats a completed dictionary interpretation"
+    },
+    {
+      "query": "vsc",
+      "expect_before": ["vsc", "Visual Studio Code", "very-slow-compiler"],
+      "reason": "contiguous matches and useful boundaries beat wider gaps"
+    }
+  ]
+}

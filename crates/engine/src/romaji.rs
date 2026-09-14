@@ -1,0 +1,1019 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+
+use thiserror::Error;
+use unicode_normalization::{UnicodeNormalization, is_nfc};
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RomajiTableError {
+    #[error("a romaji rule key cannot be empty")]
+    EmptyKey,
+    #[error("romaji rule `{key}` has no readings")]
+    NoReadings { key: String },
+    #[error("romaji rule `{key}` contains an empty reading")]
+    EmptyReading { key: String },
+}
+
+/// An immutable, compiled romaji conversion table.
+///
+/// The table is stored as a flat trie and is cheap to clone. Build a customized
+/// standard table with [`RomajiTableBuilder::standard`].
+#[derive(Clone)]
+pub struct RomajiTable {
+    inner: Arc<CompiledTable>,
+}
+
+impl fmt::Debug for RomajiTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RomajiTable")
+            .field("rules", &self.inner.rules.len())
+            .field("nodes", &self.inner.nodes.len())
+            .finish()
+    }
+}
+
+impl Default for RomajiTable {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
+
+impl RomajiTable {
+    #[must_use]
+    pub fn standard() -> Self {
+        static STANDARD: OnceLock<Arc<CompiledTable>> = OnceLock::new();
+        let inner = STANDARD.get_or_init(|| {
+            RomajiTableBuilder::standard()
+                .build()
+                .expect("the embedded standard romaji table is valid")
+                .inner
+        });
+        Self {
+            inner: Arc::clone(inner),
+        }
+    }
+
+    #[must_use]
+    pub fn empty() -> Self {
+        RomajiTableBuilder::empty()
+            .build()
+            .expect("an empty romaji table is valid")
+    }
+
+    pub(crate) fn visit_exact<E>(
+        &self,
+        input: &str,
+        scratch: &mut RomajiScratch,
+        visit: &mut impl FnMut(&str) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        scratch.output.clear();
+        visit_exact_from(&self.inner, input, 0, &mut scratch.output, visit)
+    }
+
+    pub(crate) fn visit_predictive<E>(
+        &self,
+        input: &str,
+        scratch: &mut RomajiScratch,
+        visit: &mut impl FnMut(&str, PredictionKind) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        scratch.output.clear();
+        scratch.seen_predictions.clear();
+        visit_predictive_from(
+            &self.inner,
+            input,
+            0,
+            &mut scratch.output,
+            &mut scratch.seen_predictions,
+            visit,
+        )
+    }
+}
+
+/// Builds a romaji table without imposing a configuration-file format.
+#[derive(Debug)]
+pub struct RomajiTableBuilder {
+    rules: BTreeMap<String, RuleDefinition>,
+    error: Option<RomajiTableError>,
+}
+
+impl RomajiTableBuilder {
+    #[must_use]
+    pub fn standard() -> Self {
+        let mut rules = BTreeMap::<String, RuleDefinition>::new();
+        for &(key, reading, retain_bytes) in STANDARD_RULES {
+            let definition = rules
+                .entry(key.to_owned())
+                .or_insert_with(|| RuleDefinition {
+                    readings: Vec::new(),
+                    retain_bytes,
+                });
+            if !definition.readings.iter().any(|known| known == reading) {
+                definition.readings.push(reading.to_owned());
+            }
+        }
+        Self { rules, error: None }
+    }
+
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            rules: BTreeMap::new(),
+            error: None,
+        }
+    }
+
+    /// Adds readings to a key while retaining its existing readings.
+    #[must_use]
+    pub fn add<I, S>(mut self, key: impl Into<String>, readings: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        if self.error.is_some() {
+            return self;
+        }
+        match prepare_rule(key.into(), readings) {
+            Ok((key, readings)) => {
+                let definition = self.rules.entry(key).or_insert_with(|| RuleDefinition {
+                    readings: Vec::new(),
+                    retain_bytes: 0,
+                });
+                for reading in readings {
+                    if !definition.readings.contains(&reading) {
+                        definition.readings.push(reading);
+                    }
+                }
+            }
+            Err(error) => self.error = Some(error),
+        }
+        self
+    }
+
+    /// Replaces every reading for a key. Standard reprocessing behavior, such
+    /// as the retained consonant in `kk`, is preserved for existing keys.
+    #[must_use]
+    pub fn replace<I, S>(mut self, key: impl Into<String>, readings: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        if self.error.is_some() {
+            return self;
+        }
+        match prepare_rule(key.into(), readings) {
+            Ok((key, readings)) => {
+                let retain_bytes = self
+                    .rules
+                    .get(&key)
+                    .map_or(0, |definition| definition.retain_bytes);
+                self.rules.insert(
+                    key,
+                    RuleDefinition {
+                        readings,
+                        retain_bytes,
+                    },
+                );
+            }
+            Err(error) => self.error = Some(error),
+        }
+        self
+    }
+
+    /// Removes a key and all of its readings. Removing an unknown key is a no-op.
+    #[must_use]
+    pub fn remove(mut self, key: impl Into<String>) -> Self {
+        if self.error.is_some() {
+            return self;
+        }
+        let key = normalize_key(key.into());
+        if key.is_empty() {
+            self.error = Some(RomajiTableError::EmptyKey);
+        } else {
+            self.rules.remove(&key);
+        }
+        self
+    }
+
+    pub fn build(self) -> Result<RomajiTable, RomajiTableError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        Ok(RomajiTable {
+            inner: Arc::new(CompiledTable::compile(self.rules)),
+        })
+    }
+}
+
+fn prepare_rule<I, S>(key: String, readings: I) -> Result<(String, Vec<String>), RomajiTableError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let key = normalize_key(key);
+    if key.is_empty() {
+        return Err(RomajiTableError::EmptyKey);
+    }
+    let mut normalized = Vec::<String>::new();
+    for reading in readings {
+        let reading = reading.into();
+        let reading = if is_nfc(&reading) {
+            reading
+        } else {
+            reading.nfc().collect()
+        };
+        if reading.is_empty() {
+            return Err(RomajiTableError::EmptyReading { key });
+        }
+        if !normalized.contains(&reading) {
+            normalized.push(reading);
+        }
+    }
+    if normalized.is_empty() {
+        return Err(RomajiTableError::NoReadings { key });
+    }
+    Ok((key, normalized))
+}
+
+fn normalize_key(key: String) -> String {
+    if is_nfc(&key) && key.chars().all(is_lowercase_identity) {
+        key
+    } else {
+        key.chars().flat_map(char::to_lowercase).nfc().collect()
+    }
+}
+
+fn is_lowercase_identity(ch: char) -> bool {
+    let mut lowercase = ch.to_lowercase();
+    lowercase.next() == Some(ch) && lowercase.next().is_none()
+}
+
+#[derive(Debug)]
+struct RuleDefinition {
+    readings: Vec<String>,
+    retain_bytes: usize,
+}
+
+#[derive(Debug)]
+struct CompiledTable {
+    nodes: Box<[TrieNode]>,
+    edges: Box<[TrieEdge]>,
+    rules: Box<[CompiledRule]>,
+    readings: Box<[TextRange]>,
+    text: Box<str>,
+}
+
+#[derive(Debug)]
+struct TrieNode {
+    first_edge: usize,
+    edge_count: usize,
+    terminal_rule: Option<usize>,
+    first_descendant_rule: usize,
+    descendant_rule_count: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrieEdge {
+    ch: char,
+    to: usize,
+}
+
+#[derive(Debug)]
+struct CompiledRule {
+    key: TextRange,
+    first_reading: usize,
+    reading_count: usize,
+    retain_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TextRange {
+    start: usize,
+    len: usize,
+}
+
+#[derive(Debug, Default)]
+struct BuildingNode {
+    edges: BTreeMap<char, usize>,
+    terminal_rule: Option<usize>,
+    first_descendant_rule: usize,
+    descendant_rule_count: usize,
+}
+
+impl CompiledTable {
+    fn compile(definitions: BTreeMap<String, RuleDefinition>) -> Self {
+        let mut building = vec![BuildingNode {
+            first_descendant_rule: usize::MAX,
+            ..BuildingNode::default()
+        }];
+        let mut rules = Vec::with_capacity(definitions.len());
+        let mut readings = Vec::<TextRange>::new();
+        let mut interned_readings = BTreeMap::<String, TextRange>::new();
+        let mut text = String::new();
+
+        for (key, definition) in definitions {
+            debug_assert!(definition.retain_bytes < key.len());
+            debug_assert!(key.is_char_boundary(key.len() - definition.retain_bytes));
+            let rule_index = rules.len();
+            let mut node = 0usize;
+            register_descendant(&mut building[node], rule_index);
+            for ch in key.chars() {
+                let next = if let Some(&next) = building[node].edges.get(&ch) {
+                    next
+                } else {
+                    let next = building.len();
+                    building.push(BuildingNode {
+                        first_descendant_rule: usize::MAX,
+                        ..BuildingNode::default()
+                    });
+                    building[node].edges.insert(ch, next);
+                    next
+                };
+                node = next;
+                register_descendant(&mut building[node], rule_index);
+            }
+            building[node].terminal_rule = Some(rule_index);
+            let key_range = append_text(&mut text, &key);
+            let first_reading = readings.len();
+            for reading in definition.readings {
+                let range = if let Some(&range) = interned_readings.get(&reading) {
+                    range
+                } else {
+                    let range = append_text(&mut text, &reading);
+                    interned_readings.insert(reading, range);
+                    range
+                };
+                readings.push(range);
+            }
+            rules.push(CompiledRule {
+                key: key_range,
+                first_reading,
+                reading_count: readings.len() - first_reading,
+                retain_bytes: definition.retain_bytes,
+            });
+        }
+
+        let edge_count = building.iter().map(|node| node.edges.len()).sum();
+        let mut nodes = Vec::with_capacity(building.len());
+        let mut edges = Vec::with_capacity(edge_count);
+        for node in building {
+            let first_edge = edges.len();
+            edges.extend(node.edges.into_iter().map(|(ch, to)| TrieEdge { ch, to }));
+            nodes.push(TrieNode {
+                first_edge,
+                edge_count: edges.len() - first_edge,
+                terminal_rule: node.terminal_rule,
+                first_descendant_rule: node.first_descendant_rule,
+                descendant_rule_count: node.descendant_rule_count,
+            });
+        }
+        Self {
+            nodes: nodes.into_boxed_slice(),
+            edges: edges.into_boxed_slice(),
+            rules: rules.into_boxed_slice(),
+            readings: readings.into_boxed_slice(),
+            text: text.into_boxed_str(),
+        }
+    }
+
+    fn edge(&self, node: usize, ch: char) -> Option<usize> {
+        let node = &self.nodes[node];
+        self.edges[node.first_edge..node.first_edge + node.edge_count]
+            .binary_search_by_key(&ch, |edge| edge.ch)
+            .ok()
+            .map(|index| self.edges[node.first_edge + index].to)
+    }
+
+    fn prefix_node(&self, input: &str) -> Option<usize> {
+        input
+            .chars()
+            .try_fold(0usize, |node, ch| self.edge(node, ch))
+    }
+
+    fn longest_rule(&self, input: &str) -> Option<(usize, usize)> {
+        let mut node = 0usize;
+        let mut longest = None;
+        for (offset, ch) in input.char_indices() {
+            let Some(next) = self.edge(node, ch) else {
+                break;
+            };
+            node = next;
+            if let Some(rule) = self.nodes[node].terminal_rule {
+                longest = Some((rule, offset + ch.len_utf8()));
+            }
+        }
+        longest
+    }
+
+    fn descendant_rules(&self, node: usize) -> &[CompiledRule] {
+        let node = &self.nodes[node];
+        if node.descendant_rule_count == 0 {
+            return &[];
+        }
+        &self.rules
+            [node.first_descendant_rule..node.first_descendant_rule + node.descendant_rule_count]
+    }
+
+    fn key<'a>(&'a self, rule: &CompiledRule) -> &'a str {
+        self.text(rule.key)
+    }
+
+    fn readings<'a>(&'a self, rule: &CompiledRule) -> impl Iterator<Item = &'a str> + 'a {
+        self.reading_ranges(rule).map(|range| self.text(range))
+    }
+
+    fn reading_ranges<'a>(&'a self, rule: &CompiledRule) -> impl Iterator<Item = TextRange> + 'a {
+        self.readings[rule.first_reading..rule.first_reading + rule.reading_count]
+            .iter()
+            .copied()
+    }
+
+    fn text(&self, range: TextRange) -> &str {
+        &self.text[range.start..range.start + range.len]
+    }
+}
+
+fn append_text(text: &mut String, value: &str) -> TextRange {
+    let range = TextRange {
+        start: text.len(),
+        len: value.len(),
+    };
+    text.push_str(value);
+    range
+}
+
+fn register_descendant(node: &mut BuildingNode, rule: usize) {
+    node.first_descendant_rule = node.first_descendant_rule.min(rule);
+    node.descendant_rule_count += 1;
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RomajiScratch {
+    output: String,
+    seen_predictions: Vec<PredictionParts>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PredictionParts {
+    first: TextRange,
+    second: Option<TextRange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PredictionKind {
+    Exact,
+    Completed,
+}
+
+fn visit_exact_from<E>(
+    table: &CompiledTable,
+    input: &str,
+    position: usize,
+    output: &mut String,
+    visit: &mut impl FnMut(&str) -> Result<bool, E>,
+) -> Result<bool, E> {
+    if position == input.len() {
+        return visit(output);
+    }
+    let remaining = &input[position..];
+    if let Some((rule_index, matched_bytes)) = table.longest_rule(remaining) {
+        let rule = &table.rules[rule_index];
+        let next = position + matched_bytes - rule.retain_bytes;
+        for reading in table.readings(rule) {
+            let previous_len = output.len();
+            output.push_str(reading);
+            if !visit_exact_from(table, input, next, output, visit)? {
+                output.truncate(previous_len);
+                return Ok(false);
+            }
+            output.truncate(previous_len);
+        }
+        return Ok(true);
+    }
+
+    let ch = remaining
+        .chars()
+        .next()
+        .expect("position is before input end");
+    let previous_len = output.len();
+    output.push(ch);
+    let completed = visit_exact_from(table, input, position + ch.len_utf8(), output, visit)?;
+    output.truncate(previous_len);
+    Ok(completed)
+}
+
+fn visit_predictive_from<E>(
+    table: &CompiledTable,
+    input: &str,
+    position: usize,
+    output: &mut String,
+    seen: &mut Vec<PredictionParts>,
+    visit: &mut impl FnMut(&str, PredictionKind) -> Result<bool, E>,
+) -> Result<bool, E> {
+    if position == input.len() {
+        return visit(output, PredictionKind::Exact);
+    }
+    let remaining = &input[position..];
+    if let Some(node_index) = table.prefix_node(remaining) {
+        let node = &table.nodes[node_index];
+        let retained_only_terminal = node.descendant_rule_count == 1
+            && node
+                .terminal_rule
+                .is_some_and(|rule| table.rules[rule].retain_bytes > 0);
+        let should_complete = !retained_only_terminal;
+        if should_complete {
+            seen.clear();
+            for rule in table.descendant_rules(node_index) {
+                for reading_range in table.reading_ranges(rule) {
+                    let previous_len = output.len();
+                    output.push_str(table.text(reading_range));
+                    let completed = if rule.retain_bytes == 0 {
+                        let kind = if table.key(rule).len() == remaining.len() {
+                            PredictionKind::Exact
+                        } else {
+                            PredictionKind::Completed
+                        };
+                        if register_prediction(
+                            table,
+                            seen,
+                            PredictionParts {
+                                first: reading_range,
+                                second: None,
+                            },
+                        ) {
+                            visit(output, kind)?
+                        } else {
+                            true
+                        }
+                    } else {
+                        let key = table.key(rule);
+                        let retained = &key[key.len() - rule.retain_bytes..];
+                        visit_retained_completion(
+                            table,
+                            retained,
+                            reading_range,
+                            output,
+                            seen,
+                            visit,
+                        )?
+                    };
+                    output.truncate(previous_len);
+                    if !completed {
+                        return Ok(false);
+                    }
+                }
+            }
+            return Ok(true);
+        }
+    }
+
+    if let Some((rule_index, matched_bytes)) = table.longest_rule(remaining) {
+        let rule = &table.rules[rule_index];
+        let next = position + matched_bytes - rule.retain_bytes;
+        for reading in table.readings(rule) {
+            let previous_len = output.len();
+            output.push_str(reading);
+            if !visit_predictive_from(table, input, next, output, seen, visit)? {
+                output.truncate(previous_len);
+                return Ok(false);
+            }
+            output.truncate(previous_len);
+        }
+        return Ok(true);
+    }
+
+    let ch = remaining
+        .chars()
+        .next()
+        .expect("position is before input end");
+    let previous_len = output.len();
+    output.push(ch);
+    let completed =
+        visit_predictive_from(table, input, position + ch.len_utf8(), output, seen, visit)?;
+    output.truncate(previous_len);
+    Ok(completed)
+}
+
+fn visit_retained_completion<E>(
+    table: &CompiledTable,
+    retained: &str,
+    first: TextRange,
+    output: &mut String,
+    seen: &mut Vec<PredictionParts>,
+    visit: &mut impl FnMut(&str, PredictionKind) -> Result<bool, E>,
+) -> Result<bool, E> {
+    let Some(node) = table.prefix_node(retained) else {
+        return Ok(true);
+    };
+    for rule in table
+        .descendant_rules(node)
+        .iter()
+        .filter(|rule| rule.retain_bytes == 0)
+    {
+        for reading_range in table.reading_ranges(rule) {
+            let prediction = PredictionParts {
+                first,
+                second: Some(reading_range),
+            };
+            if !register_prediction(table, seen, prediction) {
+                continue;
+            }
+            let previous_len = output.len();
+            output.push_str(table.text(reading_range));
+            let completed = visit(output, PredictionKind::Completed)?;
+            output.truncate(previous_len);
+            if !completed {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn register_prediction(
+    table: &CompiledTable,
+    seen: &mut Vec<PredictionParts>,
+    prediction: PredictionParts,
+) -> bool {
+    if seen
+        .iter()
+        .any(|known| prediction_text_eq(table, *known, prediction))
+    {
+        false
+    } else {
+        seen.push(prediction);
+        true
+    }
+}
+
+fn prediction_text_eq(
+    table: &CompiledTable,
+    left: PredictionParts,
+    right: PredictionParts,
+) -> bool {
+    let byte_len =
+        |parts: PredictionParts| parts.first.len + parts.second.map_or(0, |second| second.len);
+    if byte_len(left) != byte_len(right) {
+        return false;
+    }
+    let bytes = |parts: PredictionParts| {
+        table.text(parts.first).bytes().chain(
+            parts
+                .second
+                .into_iter()
+                .flat_map(|part| table.text(part).bytes()),
+        )
+    };
+    bytes(left).eq(bytes(right))
+}
+
+// Kept in source form so user rules and the standard rules compile through the
+// same implementation. This is rustmigemo's MIT-licensed standard table.
+#[rustfmt::skip]
+const STANDARD_RULES: &[(&str, &str, usize)] = &[
+    ("-", "ー", 0), ("~", "〜", 0), (".", "。", 0), (",", "、", 0),
+    ("z/", "・", 0), ("z.", "…", 0), ("z,", "‥", 0), ("zh", "←", 0),
+    ("zj", "↓", 0), ("zk", "↑", 0), ("zl", "→", 0), ("z-", "〜", 0),
+    ("z[", "『", 0), ("z]", "』", 0), ("[", "「", 0), ("]", "」", 0),
+    ("va", "ゔぁ", 0), ("vi", "ゔぃ", 0), ("vu", "ゔ", 0), ("ve", "ゔぇ", 0),
+    ("vo", "ゔぉ", 0), ("vya", "ゔゃ", 0), ("vyi", "ゔぃ", 0), ("vyu", "ゔゅ", 0),
+    ("vye", "ゔぇ", 0), ("vyo", "ゔょ", 0),
+    ("qq", "っ", 1), ("vv", "っ", 1), ("ll", "っ", 1), ("xx", "っ", 1),
+    ("kk", "っ", 1), ("gg", "っ", 1), ("ss", "っ", 1), ("zz", "っ", 1),
+    ("jj", "っ", 1), ("tt", "っ", 1), ("dd", "っ", 1), ("hh", "っ", 1),
+    ("ff", "っ", 1), ("bb", "っ", 1), ("pp", "っ", 1), ("mm", "っ", 1),
+    ("yy", "っ", 1), ("rr", "っ", 1), ("ww", "っ", 1), ("www", "w", 2),
+    ("cc", "っ", 1),
+    ("kya", "きゃ", 0), ("kyi", "きぃ", 0), ("kyu", "きゅ", 0),
+    ("kye", "きぇ", 0), ("kyo", "きょ", 0),
+    ("gya", "ぎゃ", 0), ("gyi", "ぎぃ", 0), ("gyu", "ぎゅ", 0),
+    ("gye", "ぎぇ", 0), ("gyo", "ぎょ", 0),
+    ("sya", "しゃ", 0), ("syi", "しぃ", 0), ("syu", "しゅ", 0),
+    ("sye", "しぇ", 0), ("syo", "しょ", 0),
+    ("sha", "しゃ", 0), ("shi", "し", 0), ("shu", "しゅ", 0),
+    ("she", "しぇ", 0), ("sho", "しょ", 0),
+    ("zya", "じゃ", 0), ("zyi", "じぃ", 0), ("zyu", "じゅ", 0),
+    ("zye", "じぇ", 0), ("zyo", "じょ", 0),
+    ("tya", "ちゃ", 0), ("tyi", "ちぃ", 0), ("tyu", "ちゅ", 0),
+    ("tye", "ちぇ", 0), ("tyo", "ちょ", 0),
+    ("cha", "ちゃ", 0), ("chi", "ち", 0), ("chu", "ちゅ", 0),
+    ("che", "ちぇ", 0), ("cho", "ちょ", 0),
+    ("cya", "ちゃ", 0), ("cyi", "ちぃ", 0), ("cyu", "ちゅ", 0),
+    ("cye", "ちぇ", 0), ("cyo", "ちょ", 0),
+    ("dya", "ぢゃ", 0), ("dyi", "ぢぃ", 0), ("dyu", "ぢゅ", 0),
+    ("dye", "ぢぇ", 0), ("dyo", "ぢょ", 0),
+    ("tsa", "つぁ", 0), ("tsi", "つぃ", 0), ("tse", "つぇ", 0),
+    ("tso", "つぉ", 0),
+    ("tha", "てゃ", 0), ("thi", "てぃ", 0), ("t'i", "てぃ", 0),
+    ("thu", "てゅ", 0), ("the", "てぇ", 0), ("tho", "てょ", 0),
+    ("t'yu", "てゅ", 0),
+    ("dha", "でゃ", 0), ("dhi", "でぃ", 0), ("d'i", "でぃ", 0),
+    ("dhu", "でゅ", 0), ("dhe", "でぇ", 0), ("dho", "でょ", 0),
+    ("d'yu", "でゅ", 0),
+    ("twa", "とぁ", 0), ("twi", "とぃ", 0), ("twu", "とぅ", 0),
+    ("twe", "とぇ", 0), ("two", "とぉ", 0), ("t'u", "とぅ", 0),
+    ("dwa", "どぁ", 0), ("dwi", "どぃ", 0), ("dwu", "どぅ", 0),
+    ("dwe", "どぇ", 0), ("dwo", "どぉ", 0), ("d'u", "どぅ", 0),
+    ("nya", "にゃ", 0), ("nyi", "にぃ", 0), ("nyu", "にゅ", 0),
+    ("nye", "にぇ", 0), ("nyo", "にょ", 0),
+    ("hya", "ひゃ", 0), ("hyi", "ひぃ", 0), ("hyu", "ひゅ", 0),
+    ("hye", "ひぇ", 0), ("hyo", "ひょ", 0),
+    ("bya", "びゃ", 0), ("byi", "びぃ", 0), ("byu", "びゅ", 0),
+    ("bye", "びぇ", 0), ("byo", "びょ", 0),
+    ("pya", "ぴゃ", 0), ("pyi", "ぴぃ", 0), ("pyu", "ぴゅ", 0),
+    ("pye", "ぴぇ", 0), ("pyo", "ぴょ", 0),
+    ("fa", "ふぁ", 0), ("fi", "ふぃ", 0), ("fu", "ふ", 0),
+    ("fe", "ふぇ", 0), ("fo", "ふぉ", 0),
+    ("fya", "ふゃ", 0), ("fyu", "ふゅ", 0), ("fyo", "ふょ", 0),
+    ("hwa", "ふぁ", 0), ("hwi", "ふぃ", 0), ("hwe", "ふぇ", 0),
+    ("hwo", "ふぉ", 0), ("hwyu", "ふゅ", 0),
+    ("mya", "みゃ", 0), ("myi", "みぃ", 0), ("myu", "みゅ", 0),
+    ("mye", "みぇ", 0), ("myo", "みょ", 0),
+    ("rya", "りゃ", 0), ("ryi", "りぃ", 0), ("ryu", "りゅ", 0),
+    ("rye", "りぇ", 0), ("ryo", "りょ", 0),
+    ("n'", "ん", 0), ("nn", "ん", 0), ("n", "ん", 0), ("xn", "ん", 0),
+    ("a", "あ", 0), ("i", "い", 0), ("u", "う", 0), ("wu", "う", 0),
+    ("e", "え", 0), ("o", "お", 0),
+    ("xa", "ぁ", 0), ("xi", "ぃ", 0), ("xu", "ぅ", 0),
+    ("xe", "ぇ", 0), ("xo", "ぉ", 0),
+    ("la", "ぁ", 0), ("li", "ぃ", 0), ("lu", "ぅ", 0),
+    ("le", "ぇ", 0), ("lo", "ぉ", 0),
+    ("lyi", "ぃ", 0), ("xyi", "ぃ", 0), ("lye", "ぇ", 0),
+    ("xye", "ぇ", 0), ("ye", "いぇ", 0),
+    ("ka", "か", 0), ("ki", "き", 0), ("ku", "く", 0),
+    ("ke", "け", 0), ("ko", "こ", 0),
+    ("xka", "ヵ", 0), ("xke", "ヶ", 0), ("lka", "ヵ", 0),
+    ("lke", "ヶ", 0),
+    ("ga", "が", 0), ("gi", "ぎ", 0), ("gu", "ぐ", 0),
+    ("ge", "げ", 0), ("go", "ご", 0),
+    ("sa", "さ", 0), ("si", "し", 0), ("su", "す", 0),
+    ("se", "せ", 0), ("so", "そ", 0),
+    ("ca", "か", 0), ("ci", "し", 0), ("cu", "く", 0),
+    ("ce", "せ", 0), ("co", "こ", 0),
+    ("qa", "くぁ", 0), ("qi", "くぃ", 0), ("qu", "く", 0),
+    ("qe", "くぇ", 0), ("qo", "くぉ", 0),
+    ("kwa", "くぁ", 0), ("kwi", "くぃ", 0), ("kwu", "くぅ", 0),
+    ("kwe", "くぇ", 0), ("kwo", "くぉ", 0),
+    ("gwa", "ぐぁ", 0), ("gwi", "ぐぃ", 0), ("gwu", "ぐぅ", 0),
+    ("gwe", "ぐぇ", 0), ("gwo", "ぐぉ", 0),
+    ("za", "ざ", 0), ("zi", "じ", 0), ("zu", "ず", 0),
+    ("ze", "ぜ", 0), ("zo", "ぞ", 0),
+    ("ja", "じゃ", 0), ("ji", "じ", 0), ("ju", "じゅ", 0),
+    ("je", "じぇ", 0), ("jo", "じょ", 0),
+    ("jya", "じゃ", 0), ("jyi", "じぃ", 0), ("jyu", "じゅ", 0),
+    ("jye", "じぇ", 0), ("jyo", "じょ", 0),
+    ("ta", "た", 0), ("ti", "ち", 0), ("tu", "つ", 0),
+    ("tsu", "つ", 0), ("te", "て", 0), ("to", "と", 0),
+    ("da", "だ", 0), ("di", "ぢ", 0), ("du", "づ", 0),
+    ("de", "で", 0), ("do", "ど", 0),
+    ("xtu", "っ", 0), ("xtsu", "っ", 0), ("ltu", "っ", 0),
+    ("ltsu", "っ", 0),
+    ("na", "な", 0), ("ni", "に", 0), ("nu", "ぬ", 0),
+    ("ne", "ね", 0), ("no", "の", 0),
+    ("ha", "は", 0), ("hi", "ひ", 0), ("hu", "ふ", 0),
+    ("fu", "ふ", 0), ("he", "へ", 0), ("ho", "ほ", 0),
+    ("ba", "ば", 0), ("bi", "び", 0), ("bu", "ぶ", 0),
+    ("be", "べ", 0), ("bo", "ぼ", 0),
+    ("pa", "ぱ", 0), ("pi", "ぴ", 0), ("pu", "ぷ", 0),
+    ("pe", "ぺ", 0), ("po", "ぽ", 0),
+    ("ma", "ま", 0), ("mi", "み", 0), ("mu", "む", 0),
+    ("me", "め", 0), ("mo", "も", 0),
+    ("xya", "ゃ", 0), ("lya", "ゃ", 0), ("ya", "や", 0),
+    ("wyi", "ゐ", 0), ("xyu", "ゅ", 0), ("lyu", "ゅ", 0),
+    ("yu", "ゆ", 0), ("wye", "ゑ", 0), ("xyo", "ょ", 0),
+    ("lyo", "ょ", 0), ("yo", "よ", 0),
+    ("ra", "ら", 0), ("ri", "り", 0), ("ru", "る", 0),
+    ("re", "れ", 0), ("ro", "ろ", 0),
+    ("xwa", "ゎ", 0), ("lwa", "ゎ", 0), ("wa", "わ", 0),
+    ("wi", "うぃ", 0), ("we", "うぇ", 0), ("wo", "を", 0),
+    ("wha", "うぁ", 0), ("whi", "うぃ", 0), ("whu", "う", 0),
+    ("whe", "うぇ", 0), ("who", "うぉ", 0),
+];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use rustmigemo::migemo::romaji_processor::RomajiProcessor;
+
+    use super::*;
+
+    fn exact(table: &RomajiTable, input: &str) -> Vec<String> {
+        let mut result = Vec::new();
+        table
+            .visit_exact(input, &mut RomajiScratch::default(), &mut |reading| {
+                result.push(reading.to_owned());
+                Ok::<_, ()>(true)
+            })
+            .expect("infallible visitor");
+        result
+    }
+
+    fn predictive(table: &RomajiTable, input: &str) -> BTreeSet<String> {
+        let mut result = BTreeSet::new();
+        table
+            .visit_predictive(input, &mut RomajiScratch::default(), &mut |reading, _| {
+                result.insert(reading.to_owned());
+                Ok::<_, ()>(true)
+            })
+            .expect("infallible visitor");
+        result
+    }
+
+    #[test]
+    fn standard_exact_conversion_matches_rustmigemo() {
+        let table = RomajiTable::standard();
+        let reference = RomajiProcessor::new();
+        for &(input, _, _) in STANDARD_RULES {
+            assert_eq!(exact(&table, input), [reference.romaji_to_hiragana(input)]);
+        }
+        for input in ["kensaku", "atti", "att", "www", "kk", "konnichiha"] {
+            assert_eq!(exact(&table, input), [reference.romaji_to_hiragana(input)]);
+        }
+    }
+
+    #[test]
+    fn standard_table_is_compiled_once_and_shared() {
+        let first = RomajiTable::standard();
+        let second = RomajiTable::standard();
+        assert!(Arc::ptr_eq(&first.inner, &second.inner));
+    }
+
+    #[test]
+    fn standard_predictive_conversion_matches_rustmigemo() {
+        let table = RomajiTable::standard();
+        let reference = RomajiProcessor::new();
+        let prefixes = STANDARD_RULES
+            .iter()
+            .flat_map(|(key, _, _)| {
+                key.char_indices()
+                    .map(|(offset, ch)| key[..offset + ch.len_utf8()].to_owned())
+            })
+            .chain(
+                ["kiku", "kky", "denk", "kensaku"]
+                    .into_iter()
+                    .map(str::to_owned),
+            )
+            .collect::<BTreeSet<_>>();
+        let mut mismatches = Vec::new();
+        for input in prefixes {
+            let prediction = reference
+                .romaji_to_hiragana_predictively(&input.encode_utf16().collect::<Vec<_>>());
+            let expected = prediction
+                .suffixes
+                .into_iter()
+                .map(|suffix| {
+                    let mut full = prediction.prefix.clone();
+                    full.extend(suffix);
+                    String::from_utf16(&full).expect("reference emits UTF-16")
+                })
+                .collect::<BTreeSet<_>>();
+            let actual = predictive(&table, &input);
+            if actual != expected {
+                mismatches.push((input, actual, expected));
+            }
+        }
+        assert!(mismatches.is_empty(), "mismatches: {mismatches:#?}");
+    }
+
+    #[test]
+    fn prediction_marks_only_completed_input_as_a_prefix() {
+        let table = RomajiTable::standard();
+        for (input, expected_kind) in [
+            ("kensaku", PredictionKind::Exact),
+            ("kensak", PredictionKind::Completed),
+        ] {
+            let mut kinds = Vec::new();
+            table
+                .visit_predictive(input, &mut RomajiScratch::default(), &mut |_, kind| {
+                    kinds.push(kind);
+                    Ok::<_, ()>(true)
+                })
+                .expect("infallible visitor");
+            assert!(!kinds.is_empty(), "input: {input:?}");
+            assert!(
+                kinds.iter().all(|kind| *kind == expected_kind),
+                "input: {input:?}, kinds: {kinds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn predictive_conversion_emits_each_reading_once() {
+        let table = RomajiTable::standard();
+        let mut readings = Vec::new();
+        table
+            .visit_predictive("s", &mut RomajiScratch::default(), &mut |reading, _| {
+                readings.push(reading.to_owned());
+                Ok::<_, ()>(true)
+            })
+            .expect("infallible visitor");
+
+        let unique = readings.iter().collect::<BTreeSet<_>>();
+        assert_eq!(readings.len(), unique.len());
+        assert_eq!(
+            readings.iter().filter(|reading| *reading == "しゃ").count(),
+            1
+        );
+        assert_eq!(
+            readings.iter().filter(|reading| *reading == "し").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_new_custom_rule_predicts_its_only_completion() {
+        let table = RomajiTableBuilder::empty()
+            .add("qzx", ["かすたむ"])
+            .build()
+            .expect("custom table");
+        assert_eq!(
+            predictive(&table, "qz"),
+            BTreeSet::from(["かすたむ".to_owned()])
+        );
+    }
+
+    #[test]
+    fn custom_rules_add_replace_remove_and_choose_the_longest_key() {
+        let table = RomajiTableBuilder::standard()
+            .replace("SI", ["すぃ", "し"])
+            .add("qz", ["かすたむ"])
+            .remove("shi")
+            .build()
+            .expect("custom table");
+
+        assert_eq!(exact(&table, "si"), ["すぃ", "し"]);
+        assert_eq!(exact(&table, "qz"), ["かすたむ"]);
+        // Removing the longest `shi` rule still allows the remaining `hi` rule.
+        assert_eq!(exact(&table, "shi"), ["sひ"]);
+
+        let longest = RomajiTableBuilder::empty()
+            .add("a", ["短"])
+            .add("ab", ["長"])
+            .build()
+            .expect("custom table");
+        assert_eq!(exact(&longest, "ab"), ["長"]);
+    }
+
+    #[test]
+    fn alternatives_form_a_lazy_cartesian_product_and_preserve_standard_carry() {
+        let alternatives = RomajiTableBuilder::empty()
+            .add("a", ["あ", "ぁ"])
+            .add("b", ["ぶ", "び"])
+            .build()
+            .expect("custom table");
+        assert_eq!(exact(&alternatives, "ab"), ["あぶ", "あび", "ぁぶ", "ぁび"]);
+
+        let sokuon = RomajiTableBuilder::standard()
+            .replace("kk", ["っ", "ッ"])
+            .build()
+            .expect("custom table");
+        assert_eq!(exact(&sokuon, "kka"), ["っか", "ッか"]);
+    }
+
+    #[test]
+    fn direct_kana_and_mixed_input_pass_through_between_romaji_segments() {
+        let table = RomajiTable::standard();
+        assert_eq!(exact(&table, "かな"), ["かな"]);
+        assert_eq!(exact(&table, "東京tokyo"), ["東京ときょ"]);
+        assert_eq!(exact(&table, "kan'i"), ["かんい"]);
+    }
+
+    #[test]
+    fn builder_rejects_rules_that_cannot_produce_a_reading() {
+        assert_eq!(
+            RomajiTableBuilder::empty()
+                .add("", ["あ"])
+                .build()
+                .expect_err("empty key"),
+            RomajiTableError::EmptyKey
+        );
+        assert_eq!(
+            RomajiTableBuilder::empty()
+                .add("a", std::iter::empty::<String>())
+                .build()
+                .expect_err("missing reading"),
+            RomajiTableError::NoReadings {
+                key: "a".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn visitor_stops_without_materializing_remaining_candidates() {
+        let table = RomajiTableBuilder::empty()
+            .add("a", ["あ", "ぁ", "ア"])
+            .build()
+            .expect("custom table");
+        let mut visits = 0;
+        let completed = table
+            .visit_exact("a", &mut RomajiScratch::default(), &mut |_| {
+                visits += 1;
+                Ok::<_, ()>(false)
+            })
+            .expect("infallible visitor");
+        assert!(!completed);
+        assert_eq!(visits, 1);
+    }
+}

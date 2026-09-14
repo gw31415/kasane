@@ -1,0 +1,865 @@
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fmt;
+#[cfg(feature = "migemo")]
+use std::path::Path;
+
+use crate::model::InterpretationKind;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expansion<'a> {
+    text: Cow<'a, str>,
+    kind: InterpretationKind,
+    additional_cost: u32,
+}
+
+impl<'a> Expansion<'a> {
+    #[must_use]
+    pub fn borrowed(text: &'a str, kind: InterpretationKind) -> Self {
+        Self {
+            text: Cow::Borrowed(text),
+            kind,
+            additional_cost: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn owned(text: String, kind: InterpretationKind) -> Self {
+        Self {
+            text: Cow::Owned(text),
+            kind,
+            additional_cost: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn additional_cost(mut self, cost: u32) -> Self {
+        self.additional_cost = cost;
+        self
+    }
+
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> InterpretationKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn cost(&self) -> u32 {
+        self.additional_cost
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpansionError {
+    message: String,
+}
+
+impl ExpansionError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ExpansionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.message.fmt(f)
+    }
+}
+
+impl std::error::Error for ExpansionError {}
+
+/// Produces Japanese interpretations without exposing a particular dictionary.
+///
+/// The callback returns `false` when the compiler's expansion budget is full.
+/// Implementations must stop emitting at that point.
+pub trait JapaneseExpander: Send + Sync + fmt::Debug + 'static {
+    fn expand(
+        &self,
+        term: &str,
+        emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+    ) -> Result<(), ExpansionError>;
+
+    fn generation(&self) -> u64 {
+        0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LiteralOnly;
+
+impl JapaneseExpander for LiteralOnly {
+    fn expand(
+        &self,
+        _term: &str,
+        _emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+    ) -> Result<(), ExpansionError> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StaticExpander {
+    entries: BTreeMap<String, Vec<StaticExpansion>>,
+    generation: u64,
+}
+
+#[derive(Debug, Clone)]
+struct StaticExpansion {
+    text: String,
+    kind: InterpretationKind,
+    cost: u32,
+}
+
+impl StaticExpander {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with(
+        mut self,
+        term: impl Into<String>,
+        text: impl Into<String>,
+        kind: InterpretationKind,
+    ) -> Self {
+        self.entries
+            .entry(term.into())
+            .or_default()
+            .push(StaticExpansion {
+                text: text.into(),
+                kind,
+                cost: 0,
+            });
+        self.generation = self.generation.wrapping_add(1);
+        self
+    }
+
+    #[must_use]
+    pub fn with_cost(
+        mut self,
+        term: impl Into<String>,
+        text: impl Into<String>,
+        kind: InterpretationKind,
+        cost: u32,
+    ) -> Self {
+        self.entries
+            .entry(term.into())
+            .or_default()
+            .push(StaticExpansion {
+                text: text.into(),
+                kind,
+                cost,
+            });
+        self.generation = self.generation.wrapping_add(1);
+        self
+    }
+}
+
+impl JapaneseExpander for StaticExpander {
+    fn expand(
+        &self,
+        term: &str,
+        emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+    ) -> Result<(), ExpansionError> {
+        if let Some(entries) = self.entries.get(term) {
+            for entry in entries {
+                if !emit(Expansion::borrowed(&entry.text, entry.kind).additional_cost(entry.cost)) {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+#[cfg(feature = "migemo")]
+mod migemo {
+    use std::fs;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use rustmigemo::migemo::compact_dictionary::CompactDictionary;
+    use thiserror::Error;
+    use unicode_normalization::{UnicodeNormalization, is_nfc};
+
+    use super::*;
+    use crate::romaji::{PredictionKind, RomajiScratch, RomajiTable};
+
+    #[derive(Debug, Error)]
+    pub enum MigemoError {
+        #[error("failed to read dictionary: {0}")]
+        Io(#[from] std::io::Error),
+        #[error("rustmigemo rejected the dictionary data")]
+        InvalidDictionary,
+    }
+
+    struct Backend {
+        dictionary: CompactDictionary,
+        romaji: RomajiTable,
+        reading_variants: ReadingVariants,
+        generation: u64,
+    }
+
+    impl fmt::Debug for Backend {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Backend")
+                .field("generation", &self.generation)
+                .finish_non_exhaustive()
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct RustMigemo {
+        inner: Backend,
+    }
+
+    /// Controls optional spelling variants before romaji conversion.
+    ///
+    /// This is deliberately an in-memory value. Persisting user preferences is
+    /// the responsibility of the embedding application.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ReadingVariants {
+        omitted_long_vowels: bool,
+        marked_long_vowels: bool,
+        max_generated_spellings: usize,
+    }
+
+    impl ReadingVariants {
+        const DEFAULT_MAX_GENERATED_SPELLINGS: usize = 256;
+
+        pub const NONE: Self = Self {
+            omitted_long_vowels: false,
+            marked_long_vowels: false,
+            max_generated_spellings: 0,
+        };
+
+        pub const COMMON: Self = Self {
+            omitted_long_vowels: true,
+            marked_long_vowels: true,
+            max_generated_spellings: Self::DEFAULT_MAX_GENERATED_SPELLINGS,
+        };
+
+        #[must_use]
+        pub const fn omitted_long_vowels(mut self, enabled: bool) -> Self {
+            self.omitted_long_vowels = enabled;
+            if enabled && self.max_generated_spellings == 0 {
+                self.max_generated_spellings = Self::DEFAULT_MAX_GENERATED_SPELLINGS;
+            }
+            self
+        }
+
+        #[must_use]
+        pub const fn marked_long_vowels(mut self, enabled: bool) -> Self {
+            self.marked_long_vowels = enabled;
+            if enabled && self.max_generated_spellings == 0 {
+                self.max_generated_spellings = Self::DEFAULT_MAX_GENERATED_SPELLINGS;
+            }
+            self
+        }
+
+        /// Bounds optional spelling candidates independently from the query
+        /// expansion budget. The original spelling is not counted. Expansion
+        /// fails explicitly rather than silently truncating when this limit is
+        /// exceeded.
+        #[must_use]
+        pub const fn max_generated_spellings(mut self, limit: usize) -> Self {
+            self.max_generated_spellings = limit;
+            self
+        }
+
+        fn visit_spellings<E>(
+            self,
+            term: &str,
+            buffer: &mut String,
+            visit: &mut impl FnMut(&str) -> Result<bool, E>,
+        ) -> Result<SpellingFlow, E> {
+            if !visit(term)? {
+                return Ok(SpellingFlow::VisitorStopped);
+            }
+            if !self.omitted_long_vowels && !self.marked_long_vowels {
+                return Ok(SpellingFlow::Continue);
+            }
+            buffer.clear();
+            buffer.reserve(term.len().saturating_mul(2));
+            let mut generated = 0usize;
+            visit_long_vowel_variants(term, 0, false, self, buffer, &mut generated, visit)
+        }
+    }
+
+    impl Default for ReadingVariants {
+        fn default() -> Self {
+            Self::COMMON
+        }
+    }
+
+    impl RustMigemo {
+        pub fn load(path: impl AsRef<Path>) -> Result<Self, MigemoError> {
+            Self::from_bytes(fs::read(path)?)
+        }
+
+        pub fn load_with_romaji_table(
+            path: impl AsRef<Path>,
+            table: RomajiTable,
+        ) -> Result<Self, MigemoError> {
+            Self::from_bytes_with_romaji_table(fs::read(path)?, table)
+        }
+
+        pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, MigemoError> {
+            Self::from_bytes_with_romaji_table(bytes, RomajiTable::standard())
+        }
+
+        pub fn from_bytes_with_romaji_table(
+            bytes: Vec<u8>,
+            table: RomajiTable,
+        ) -> Result<Self, MigemoError> {
+            // rustmigemo currently exposes an infallible constructor containing
+            // bounds-checking unwraps. Keep that dependency panic at this adapter.
+            let dictionary = catch_unwind(AssertUnwindSafe(|| CompactDictionary::new(&bytes)))
+                .map_err(|_| MigemoError::InvalidDictionary)?;
+            Ok(Self {
+                inner: Backend {
+                    dictionary,
+                    romaji: table,
+                    reading_variants: ReadingVariants::default(),
+                    generation: 1,
+                },
+            })
+        }
+
+        /// Uses a precompiled immutable table for subsequent query expansion.
+        #[must_use]
+        pub fn with_romaji_table(mut self, table: RomajiTable) -> Self {
+            self.inner.romaji = table;
+            self.inner.generation = self.inner.generation.wrapping_add(1);
+            self
+        }
+
+        /// Configures spelling variants independently from the romaji table.
+        #[must_use]
+        pub const fn with_reading_variants(mut self, variants: ReadingVariants) -> Self {
+            self.inner.reading_variants = variants;
+            self.inner.generation = self.inner.generation.wrapping_add(1);
+            self
+        }
+    }
+
+    impl JapaneseExpander for RustMigemo {
+        fn expand(
+            &self,
+            term: &str,
+            emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+        ) -> Result<(), ExpansionError> {
+            let lower = lowercase_nfc(term);
+            let lower = lower.as_ref();
+            let Backend {
+                dictionary,
+                romaji,
+                reading_variants,
+                ..
+            } = &self.inner;
+            let mut romaji_scratch = RomajiScratch::default();
+            let mut dictionary_key = Vec::<u16>::with_capacity(lower.len());
+            let mut dictionary_word = String::new();
+            let mut katakana = String::with_capacity(lower.len());
+            let mut spelling = String::with_capacity(lower.len());
+
+            let exact_flow =
+                reading_variants.visit_spellings(lower, &mut spelling, &mut |spelling| {
+                    romaji.visit_exact(spelling, &mut romaji_scratch, &mut |reading| {
+                        if reading != spelling
+                            && !emit(Expansion::borrowed(reading, InterpretationKind::Kana))
+                        {
+                            return Ok(false);
+                        }
+                        if hira_to_kata_into(reading, &mut katakana)
+                            && !emit(Expansion::borrowed(&katakana, InterpretationKind::Kana))
+                        {
+                            return Ok(false);
+                        }
+                        dictionary_key.clear();
+                        dictionary_key.extend(reading.encode_utf16());
+                        dictionary_search(dictionary, &dictionary_key, &mut |encoded| {
+                            utf16_to_string_into(&encoded, &mut dictionary_word);
+                            emit(Expansion::borrowed(
+                                &dictionary_word,
+                                InterpretationKind::DictionaryExact,
+                            ))
+                        })
+                    })
+                })?;
+            match exact_flow {
+                SpellingFlow::Continue => {}
+                SpellingFlow::VisitorStopped => return Ok(()),
+                SpellingFlow::LimitReached => {
+                    return Err(spelling_limit_error(*reading_variants));
+                }
+            }
+
+            let predictive_flow =
+                reading_variants.visit_spellings(lower, &mut spelling, &mut |spelling| {
+                    romaji.visit_predictive(
+                        spelling,
+                        &mut romaji_scratch,
+                        &mut |reading, prediction| {
+                            if prediction == PredictionKind::Exact {
+                                return Ok(true);
+                            }
+                            if reading != spelling
+                                && !emit(Expansion::borrowed(
+                                    reading,
+                                    InterpretationKind::DictionaryPrefix,
+                                ))
+                            {
+                                return Ok(false);
+                            }
+                            if hira_to_kata_into(reading, &mut katakana)
+                                && !emit(Expansion::borrowed(
+                                    &katakana,
+                                    InterpretationKind::DictionaryPrefix,
+                                ))
+                            {
+                                return Ok(false);
+                            }
+                            dictionary_key.clear();
+                            dictionary_key.extend(reading.encode_utf16());
+                            dictionary_predictive_search(
+                                dictionary,
+                                &dictionary_key,
+                                &mut |encoded| {
+                                    utf16_to_string_into(&encoded, &mut dictionary_word);
+                                    emit(Expansion::borrowed(
+                                        &dictionary_word,
+                                        InterpretationKind::DictionaryPrefix,
+                                    ))
+                                },
+                            )
+                        },
+                    )
+                })?;
+            match predictive_flow {
+                SpellingFlow::Continue => {}
+                SpellingFlow::VisitorStopped => return Ok(()),
+                SpellingFlow::LimitReached => {
+                    return Err(spelling_limit_error(*reading_variants));
+                }
+            }
+            Ok(())
+        }
+
+        fn generation(&self) -> u64 {
+            self.inner.generation
+        }
+    }
+
+    fn hira_to_kata_into(value: &str, output: &mut String) -> bool {
+        output.clear();
+        output.extend(value.chars().map(|ch| match ch {
+            '\u{3041}'..='\u{3096}' => {
+                char::from_u32(ch as u32 + 0x60).expect("valid katakana scalar")
+            }
+            _ => ch,
+        }));
+        output != value
+    }
+
+    fn lowercase_nfc(value: &str) -> Cow<'_, str> {
+        if is_nfc(value) && value.chars().all(is_lowercase_identity) {
+            Cow::Borrowed(value)
+        } else {
+            Cow::Owned(value.chars().flat_map(char::to_lowercase).nfc().collect())
+        }
+    }
+
+    fn is_lowercase_identity(ch: char) -> bool {
+        let mut lowercase = ch.to_lowercase();
+        lowercase.next() == Some(ch) && lowercase.next().is_none()
+    }
+
+    fn utf16_to_string_into(value: &[u16], output: &mut String) {
+        output.clear();
+        output.extend(
+            char::decode_utf16(value.iter().copied())
+                .map(|decoded| decoded.unwrap_or(char::REPLACEMENT_CHARACTER)),
+        );
+    }
+
+    fn dictionary_search(
+        dictionary: &CompactDictionary,
+        key: &Vec<u16>,
+        visit: &mut impl FnMut(Vec<u16>) -> bool,
+    ) -> Result<bool, ExpansionError> {
+        dictionary_values(|| dictionary.search(key), visit)
+    }
+
+    fn dictionary_predictive_search(
+        dictionary: &CompactDictionary,
+        key: &[u16],
+        visit: &mut impl FnMut(Vec<u16>) -> bool,
+    ) -> Result<bool, ExpansionError> {
+        dictionary_values(|| dictionary.predictive_search(key), visit)
+    }
+
+    fn dictionary_values<I>(
+        values: impl FnOnce() -> I,
+        visit: &mut impl FnMut(Vec<u16>) -> bool,
+    ) -> Result<bool, ExpansionError>
+    where
+        I: Iterator<Item = Vec<u16>>,
+    {
+        let mut completed = true;
+        match catch_unwind(AssertUnwindSafe(|| {
+            for value in values() {
+                if !visit(value) {
+                    completed = false;
+                    break;
+                }
+            }
+        })) {
+            Ok(()) => Ok(completed),
+            Err(payload) if is_missing_edge_panic(&*payload) => Ok(true),
+            Err(_) => Err(ExpansionError::new("rustmigemo dictionary lookup panicked")),
+        }
+    }
+
+    fn is_missing_edge_panic(payload: &(dyn std::any::Any + Send)) -> bool {
+        payload
+            .downcast_ref::<&str>()
+            .is_some_and(|message| message.contains("get() access out of bounds"))
+            || payload
+                .downcast_ref::<String>()
+                .is_some_and(|message| message.contains("get() access out of bounds"))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SpellingFlow {
+        Continue,
+        LimitReached,
+        VisitorStopped,
+    }
+
+    fn spelling_limit_error(variants: ReadingVariants) -> ExpansionError {
+        ExpansionError::new(format!(
+            "long-vowel spelling generation exceeded its limit of {} candidates",
+            variants.max_generated_spellings
+        ))
+    }
+
+    fn visit_long_vowel_variants<E>(
+        input: &str,
+        position: usize,
+        extended: bool,
+        variants: ReadingVariants,
+        buffer: &mut String,
+        generated: &mut usize,
+        visit: &mut impl FnMut(&str) -> Result<bool, E>,
+    ) -> Result<SpellingFlow, E> {
+        if position == input.len() {
+            if !extended {
+                return Ok(SpellingFlow::Continue);
+            }
+            if *generated >= variants.max_generated_spellings {
+                return Ok(SpellingFlow::LimitReached);
+            }
+            *generated += 1;
+            return Ok(if visit(buffer)? {
+                SpellingFlow::Continue
+            } else {
+                SpellingFlow::VisitorStopped
+            });
+        }
+
+        let ch = input[position..]
+            .chars()
+            .next()
+            .expect("position is before input end");
+        let next_position = position + ch.len_utf8();
+        if variants.marked_long_vowels {
+            if let Some(spellings) = marked_long_vowel_spellings(ch) {
+                for spelling in spellings {
+                    let previous_len = buffer.len();
+                    buffer.push_str(spelling);
+                    let flow = visit_long_vowel_variants(
+                        input,
+                        next_position,
+                        true,
+                        variants,
+                        buffer,
+                        generated,
+                        visit,
+                    )?;
+                    if flow != SpellingFlow::Continue {
+                        buffer.truncate(previous_len);
+                        return Ok(flow);
+                    }
+                    buffer.truncate(previous_len);
+                }
+                return Ok(SpellingFlow::Continue);
+            }
+        }
+
+        let previous_len = buffer.len();
+        buffer.push(ch);
+        if variants.omitted_long_vowels {
+            for &extension in omitted_long_vowel_extensions(ch) {
+                buffer.push(extension);
+                let flow = visit_long_vowel_variants(
+                    input,
+                    next_position,
+                    true,
+                    variants,
+                    buffer,
+                    generated,
+                    visit,
+                )?;
+                if flow != SpellingFlow::Continue {
+                    buffer.truncate(previous_len);
+                    return Ok(flow);
+                }
+                buffer.truncate(previous_len + ch.len_utf8());
+            }
+        }
+        let flow = visit_long_vowel_variants(
+            input,
+            next_position,
+            extended,
+            variants,
+            buffer,
+            generated,
+            visit,
+        )?;
+        buffer.truncate(previous_len);
+        Ok(flow)
+    }
+
+    fn omitted_long_vowel_extensions(vowel: char) -> &'static [char] {
+        match vowel {
+            'a' => &['a'],
+            'i' => &['i'],
+            'u' => &['u'],
+            'e' => &['i', 'e'],
+            'o' => &['u', 'o'],
+            _ => &[],
+        }
+    }
+
+    fn marked_long_vowel_spellings(vowel: char) -> Option<&'static [&'static str]> {
+        match vowel {
+            'ā' | 'â' => Some(&["aa"]),
+            'ī' | 'î' => Some(&["ii"]),
+            'ū' | 'û' => Some(&["uu"]),
+            'ē' | 'ê' => Some(&["ei", "ee"]),
+            'ō' | 'ô' => Some(&["ou", "oo"]),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::collections::HashMap;
+
+        use rustmigemo::migemo::compact_dictionary_builder;
+
+        use super::*;
+
+        fn fixture_dictionary() -> Vec<u8> {
+            let entries = include_str!("../../../fixtures/dictionary/basic.tsv")
+                .lines()
+                .map(|line| {
+                    let mut columns = line.split('\t');
+                    let reading = columns.next().expect("fixture reading").to_owned();
+                    let candidates = columns.map(str::to_owned).collect::<Vec<_>>();
+                    assert!(
+                        !candidates.is_empty(),
+                        "fixture entry must have a candidate"
+                    );
+                    (reading, candidates)
+                })
+                .collect::<HashMap<_, _>>();
+            compact_dictionary_builder::build(entries)
+        }
+
+        #[test]
+        fn adapter_distinguishes_exact_and_prefix_dictionary_paths() {
+            let adapter = RustMigemo::from_bytes(fixture_dictionary()).expect("fixture dictionary");
+
+            let mut exact = Vec::new();
+            adapter
+                .expand("kensaku", &mut |value| {
+                    exact.push((value.text().to_owned(), value.kind()));
+                    true
+                })
+                .expect("expand");
+            assert!(exact.contains(&("検索".to_owned(), InterpretationKind::DictionaryExact)));
+            assert!(!exact.contains(&("検索".to_owned(), InterpretationKind::DictionaryPrefix)));
+
+            let mut prefix = Vec::new();
+            adapter
+                .expand("kensak", &mut |value| {
+                    prefix.push((value.text().to_owned(), value.kind()));
+                    true
+                })
+                .expect("expand");
+            assert!(prefix.contains(&("検索".to_owned(), InterpretationKind::DictionaryPrefix)));
+        }
+
+        #[test]
+        fn adapter_stops_dictionary_iteration_when_the_budget_callback_stops() {
+            let bytes = compact_dictionary_builder::build(HashMap::from([(
+                "けんさ".to_owned(),
+                vec!["検査".to_owned(), "検索".to_owned(), "研鑽".to_owned()],
+            )]));
+            let adapter = RustMigemo::from_bytes(bytes).expect("fixture dictionary");
+
+            let mut emitted = 0;
+            adapter
+                .expand("けんさ", &mut |_| {
+                    emitted += 1;
+                    false
+                })
+                .expect("expand");
+            assert_eq!(emitted, 1);
+        }
+
+        #[test]
+        fn romanized_long_vowels_reach_the_dictionary() {
+            let adapter = RustMigemo::from_bytes(fixture_dictionary()).expect("fixture dictionary");
+            for (roman, expected) in [
+                ("tokyo", "東京"),
+                ("tōkyō", "東京"),
+                ("TÔKYÔ", "東京"),
+                ("to\u{304}kyo\u{304}", "東京"),
+                ("basan", "婆さん"),
+                ("nisan", "兄さん"),
+                ("kuki", "空気"),
+                ("sense", "先生"),
+                ("nesan", "姉さん"),
+                ("oba", "大場"),
+            ] {
+                let mut expansions = Vec::new();
+                adapter
+                    .expand(roman, &mut |expansion| {
+                        expansions.push((expansion.text().to_owned(), expansion.kind()));
+                        true
+                    })
+                    .expect("expand");
+                assert!(
+                    expansions
+                        .contains(&(expected.to_owned(), InterpretationKind::DictionaryExact)),
+                    "{roman} did not expand to {expected}: {expansions:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn custom_romaji_rules_drive_exact_and_partial_dictionary_lookup() {
+            let bytes = compact_dictionary_builder::build(HashMap::from([
+                ("すぃ".to_owned(), vec!["推移".to_owned()]),
+                ("かすたむ".to_owned(), vec!["カスタム".to_owned()]),
+            ]));
+            let table = crate::romaji::RomajiTableBuilder::standard()
+                .replace("si", ["すぃ"])
+                .add("qzx", ["かすたむ"])
+                .build()
+                .expect("custom table");
+            let adapter =
+                RustMigemo::from_bytes_with_romaji_table(bytes, table).expect("fixture dictionary");
+
+            let mut exact = Vec::new();
+            adapter
+                .expand("SI", &mut |expansion| {
+                    exact.push((expansion.text().to_owned(), expansion.kind()));
+                    true
+                })
+                .expect("exact expansion");
+            assert!(exact.contains(&("推移".to_owned(), InterpretationKind::DictionaryExact)));
+
+            let mut partial = Vec::new();
+            adapter
+                .expand("qz", &mut |expansion| {
+                    partial.push((expansion.text().to_owned(), expansion.kind()));
+                    true
+                })
+                .expect("partial expansion");
+            assert!(
+                partial.contains(&("カスタム".to_owned(), InterpretationKind::DictionaryPrefix))
+            );
+        }
+
+        #[test]
+        fn long_vowel_variants_can_be_disabled_independently_of_the_table() {
+            let bytes = compact_dictionary_builder::build(HashMap::from([(
+                "とうきょう".to_owned(),
+                vec!["東京".to_owned()],
+            )]));
+            let adapter = RustMigemo::from_bytes(bytes)
+                .expect("fixture dictionary")
+                .with_reading_variants(ReadingVariants::NONE);
+            let mut expansions = Vec::new();
+            adapter
+                .expand("tokyo", &mut |expansion| {
+                    expansions.push(expansion.text().to_owned());
+                    true
+                })
+                .expect("expand");
+            assert!(!expansions.iter().any(|value| value == "東京"));
+        }
+
+        #[test]
+        fn long_vowel_spelling_generation_has_its_own_bound() {
+            let variants = ReadingVariants::COMMON.max_generated_spellings(32);
+            let mut buffer = String::new();
+            let mut generated = Vec::new();
+
+            let flow = variants
+                .visit_spellings("ooooooo", &mut buffer, &mut |spelling| {
+                    generated.push(spelling.to_owned());
+                    Ok::<_, ()>(true)
+                })
+                .expect("infallible visitor");
+
+            assert_eq!(flow, SpellingFlow::LimitReached);
+            assert_eq!(generated.len(), 33, "original plus bounded variants");
+            assert_eq!(generated[0], "ooooooo");
+            assert!(
+                generated
+                    .iter()
+                    .any(|spelling| spelling == "ououououououou")
+            );
+        }
+
+        #[test]
+        fn long_vowel_spelling_limit_is_reported_to_the_compiler() {
+            let bytes = compact_dictionary_builder::build(HashMap::from([(
+                "わ".to_owned(),
+                vec!["和".to_owned()],
+            )]));
+            let adapter = RustMigemo::from_bytes(bytes)
+                .expect("fixture dictionary")
+                .with_reading_variants(ReadingVariants::COMMON.max_generated_spellings(1));
+            let error = crate::query::QueryCompiler::new(adapter)
+                .compile("oo")
+                .expect_err("candidate truncation must not look complete");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("long-vowel spelling generation exceeded its limit of 1")
+            );
+        }
+    }
+}
+
+#[cfg(feature = "migemo")]
+pub use migemo::{MigemoError, ReadingVariants, RustMigemo};

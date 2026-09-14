@@ -1,0 +1,605 @@
+use thiserror::Error;
+
+use crate::model::AlignmentCosts;
+use crate::normalize::{Boundary, PreparedText};
+use crate::query::QueryGraph;
+
+const MODE_COUNT: usize = 3;
+const BEFORE: usize = 0;
+const CONTIGUOUS: usize = 1;
+const GAP: usize = 2;
+const INFINITE: u32 = u32::MAX;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub(crate) enum AlignError {
+    #[error("alignment requires {actual} DP cells; limit is {limit}")]
+    ResourceLimit { actual: usize, limit: usize },
+    #[error("alignment was cancelled")]
+    Cancelled,
+}
+
+pub(crate) trait Cancellation {
+    fn is_cancelled(&self) -> bool;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NeverCancelled;
+
+impl Cancellation for NeverCancelled {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Cell<M> {
+    cost: u32,
+    mark: M,
+}
+
+impl<M: Copy + Default> Cell<M> {
+    fn unreachable() -> Self {
+        Self {
+            cost: INFINITE,
+            mark: M::default(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Scratch<M> {
+    current: Vec<Cell<M>>,
+    next: Vec<Cell<M>>,
+    current_active: Vec<usize>,
+    next_active: Vec<usize>,
+}
+
+impl<M> Default for Scratch<M> {
+    fn default() -> Self {
+        Self {
+            current: Vec::new(),
+            next: Vec::new(),
+            current_active: Vec::new(),
+            next_active: Vec::new(),
+        }
+    }
+}
+
+impl<M: Copy + Default> Scratch<M> {
+    fn reset(&mut self, states: usize, root: M) {
+        let cells = states.saturating_mul(MODE_COUNT);
+        for index in self.current_active.drain(..) {
+            self.current[index] = Cell::unreachable();
+        }
+        for index in self.next_active.drain(..) {
+            self.next[index] = Cell::unreachable();
+        }
+        self.current.resize(cells, Cell::unreachable());
+        self.next.resize(cells, Cell::unreachable());
+        self.current[BEFORE] = Cell {
+            cost: 0,
+            mark: root,
+        };
+        self.current_active.push(BEFORE);
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ScoreScratch {
+    inner: Scratch<()>,
+}
+
+trait TracePolicy {
+    type Mark: Copy + Default;
+
+    fn root(&mut self) -> Self::Mark;
+    fn matched(&mut self, previous: Self::Mark, candidate_position: usize) -> Self::Mark;
+}
+
+#[derive(Default)]
+struct NoTrace;
+
+impl TracePolicy for NoTrace {
+    type Mark = ();
+
+    fn root(&mut self) {}
+
+    fn matched(&mut self, _previous: (), _candidate_position: usize) {}
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TraceNode {
+    previous: usize,
+    position: usize,
+}
+
+#[derive(Default)]
+struct TraceArena {
+    nodes: Vec<TraceNode>,
+}
+
+impl TraceArena {
+    fn positions(&self, mut mark: usize) -> Vec<usize> {
+        let mut positions = Vec::new();
+        while mark != 0 {
+            let node = self.nodes[mark - 1];
+            positions.push(node.position);
+            mark = node.previous;
+        }
+        positions.reverse();
+        positions
+    }
+}
+
+impl TracePolicy for TraceArena {
+    type Mark = usize;
+
+    fn root(&mut self) -> usize {
+        self.nodes.clear();
+        0
+    }
+
+    fn matched(&mut self, previous: usize, candidate_position: usize) -> usize {
+        self.nodes.push(TraceNode {
+            previous,
+            position: candidate_position,
+        });
+        self.nodes.len()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Best<M> {
+    cost: u32,
+    mark: M,
+}
+
+#[cfg(test)]
+pub(crate) fn score(
+    scratch: &mut ScoreScratch,
+    graph: &QueryGraph,
+    candidate: &PreparedText,
+    costs: AlignmentCosts,
+    max_cells: usize,
+) -> Result<Option<u32>, AlignError> {
+    score_cancellable(scratch, graph, candidate, costs, max_cells, &NeverCancelled)
+}
+
+pub(crate) fn score_cancellable<C>(
+    scratch: &mut ScoreScratch,
+    graph: &QueryGraph,
+    candidate: &PreparedText,
+    costs: AlignmentCosts,
+    max_cells: usize,
+    cancellation: &C,
+) -> Result<Option<u32>, AlignError>
+where
+    C: Cancellation,
+{
+    run(
+        &mut scratch.inner,
+        &mut NoTrace,
+        graph,
+        candidate,
+        costs,
+        max_cells,
+        cancellation,
+    )
+    .map(|best| best.map(|value| value.cost))
+}
+
+pub(crate) fn trace(
+    graph: &QueryGraph,
+    candidate: &PreparedText,
+    costs: AlignmentCosts,
+    max_cells: usize,
+) -> Result<Option<(u32, Vec<usize>)>, AlignError> {
+    let mut scratch = Scratch::default();
+    let mut traces = TraceArena::default();
+    run(
+        &mut scratch,
+        &mut traces,
+        graph,
+        candidate,
+        costs,
+        max_cells,
+        &NeverCancelled,
+    )
+    .map(|best| best.map(|value| (value.cost, traces.positions(value.mark))))
+}
+
+fn run<P, C>(
+    scratch: &mut Scratch<P::Mark>,
+    trace: &mut P,
+    graph: &QueryGraph,
+    candidate: &PreparedText,
+    costs: AlignmentCosts,
+    max_cells: usize,
+    cancellation: &C,
+) -> Result<Option<Best<P::Mark>>, AlignError>
+where
+    P: TracePolicy,
+    C: Cancellation,
+{
+    let required = graph
+        .states
+        .len()
+        .saturating_mul(candidate.chars.len())
+        .saturating_mul(MODE_COUNT);
+    if required > max_cells {
+        return Err(AlignError::ResourceLimit {
+            actual: required,
+            limit: max_cells,
+        });
+    }
+    if graph.single_path_ascii_mask() & !candidate.ascii_mask != 0 {
+        return Ok(None);
+    }
+    if let Some(path) = graph.single_path() {
+        if !contains_subsequence(path, candidate, cancellation)? {
+            return Ok(None);
+        }
+    }
+
+    scratch.reset(graph.states.len(), trace.root());
+    let mut best: Option<Best<P::Mark>> = None;
+    let mut processed_cells = 0usize;
+    let mut next_cancel_check = 4_096usize;
+    if cancellation.is_cancelled() {
+        return Err(AlignError::Cancelled);
+    }
+    for (candidate_position, candidate_char) in candidate.chars.iter().enumerate() {
+        for &cell_index in &scratch.current_active {
+            processed_cells = processed_cells.saturating_add(1);
+            if processed_cells >= next_cancel_check {
+                if cancellation.is_cancelled() {
+                    return Err(AlignError::Cancelled);
+                }
+                next_cancel_check = processed_cells.saturating_add(4_096);
+            }
+            let state = cell_index / MODE_COUNT;
+            let mode = cell_index % MODE_COUNT;
+            let from = scratch.current[cell_index];
+
+            match mode {
+                BEFORE => update_sparse(
+                    &mut scratch.next,
+                    &mut scratch.next_active,
+                    state * MODE_COUNT + BEFORE,
+                    add(from.cost, costs.leading),
+                    from.mark,
+                ),
+                CONTIGUOUS => update_sparse(
+                    &mut scratch.next,
+                    &mut scratch.next_active,
+                    state * MODE_COUNT + GAP,
+                    add(add(from.cost, costs.gap_open), costs.gap_extend),
+                    from.mark,
+                ),
+                GAP => update_sparse(
+                    &mut scratch.next,
+                    &mut scratch.next_active,
+                    state * MODE_COUNT + GAP,
+                    add(from.cost, costs.gap_extend),
+                    from.mark,
+                ),
+                _ => unreachable!("there are exactly three alignment modes"),
+            }
+
+            for edge in graph.outgoing(state) {
+                if edge.ch != candidate_char.ch {
+                    continue;
+                }
+                let boundary_bonus = if mode == CONTIGUOUS {
+                    0
+                } else {
+                    match candidate_char.boundary {
+                        Boundary::None => 0,
+                        Boundary::Word => costs.boundary_bonus,
+                        Boundary::Uppercase => costs
+                            .boundary_bonus
+                            .saturating_add(costs.uppercase_boundary_bonus),
+                    }
+                };
+                let matched_cost = from.cost.saturating_sub(boundary_bonus);
+                let target_index = edge.to * MODE_COUNT + CONTIGUOUS;
+                let target = scratch.next[target_index];
+                let mark = if matched_cost < target.cost {
+                    let mark = trace.matched(from.mark, candidate_position);
+                    update_sparse(
+                        &mut scratch.next,
+                        &mut scratch.next_active,
+                        target_index,
+                        matched_cost,
+                        mark,
+                    );
+                    mark
+                } else {
+                    target.mark
+                };
+                if let Some(interpretation) = graph.states[edge.to].accepting {
+                    let trailing = candidate.chars.len().saturating_sub(candidate_position + 1);
+                    let total = add(
+                        add(
+                            matched_cost,
+                            costs.trailing.saturating_mul(saturating_u32(trailing)),
+                        ),
+                        interpretation.cost,
+                    );
+                    if best.is_none_or(|current| total < current.cost) {
+                        best = Some(Best { cost: total, mark });
+                    }
+                }
+            }
+        }
+        for &index in &scratch.current_active {
+            scratch.current[index] = Cell::unreachable();
+        }
+        scratch.current_active.clear();
+        scratch.next_active.sort_unstable();
+        std::mem::swap(&mut scratch.current, &mut scratch.next);
+        std::mem::swap(&mut scratch.current_active, &mut scratch.next_active);
+    }
+    Ok(best)
+}
+
+fn contains_subsequence<C>(
+    query: &[char],
+    candidate: &PreparedText,
+    cancellation: &C,
+) -> Result<bool, AlignError>
+where
+    C: Cancellation,
+{
+    let mut next = 0usize;
+    for (position, candidate_char) in candidate.chars.iter().enumerate() {
+        if position & 4_095 == 0 && cancellation.is_cancelled() {
+            return Err(AlignError::Cancelled);
+        }
+        if query.get(next) == Some(&candidate_char.ch) {
+            next += 1;
+            if next == query.len() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(query.is_empty())
+}
+
+fn update_sparse<M: Copy>(
+    cells: &mut [Cell<M>],
+    active: &mut Vec<usize>,
+    index: usize,
+    cost: u32,
+    mark: M,
+) {
+    let cell = &mut cells[index];
+    if cost < cell.cost {
+        if cell.cost == INFINITE {
+            active.push(index);
+        }
+        *cell = Cell { cost, mark };
+    }
+}
+
+fn add(left: u32, right: u32) -> u32 {
+    left.saturating_add(right).min(INFINITE - 1)
+}
+
+fn saturating_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::japanese::StaticExpander;
+    use crate::model::{InterpretationKind, Normalization};
+    use crate::normalize::prepare;
+    use crate::query::QueryCompiler;
+
+    use super::*;
+
+    fn graph(paths: &[(&str, &str)]) -> crate::query::QueryProgram {
+        let expander = paths
+            .iter()
+            .fold(StaticExpander::new(), |expander, (key, value)| {
+                expander.with(*key, *value, InterpretationKind::DictionaryExact)
+            });
+        QueryCompiler::new(expander)
+            .compile(paths[0].0)
+            .expect("compile")
+    }
+
+    #[test]
+    fn query_characters_cannot_be_skipped_or_cross_paths() {
+        let program = graph(&[("x", "ab"), ("x", "cd")]);
+        let candidate = prepare("ad".to_owned(), Normalization::default());
+        let mut scratch = ScoreScratch::default();
+        assert_eq!(
+            score(
+                &mut scratch,
+                &program.terms()[0].graph,
+                &candidate,
+                AlignmentCosts::default(),
+                usize::MAX,
+            )
+            .expect("align"),
+            None
+        );
+    }
+
+    #[test]
+    fn score_and_trace_use_the_same_cost() {
+        let program = QueryCompiler::literal_only()
+            .compile("vsc")
+            .expect("compile");
+        let candidate = prepare("Visual Studio Code".to_owned(), Normalization::default());
+        let mut scratch = ScoreScratch::default();
+        let score = score(
+            &mut scratch,
+            &program.terms()[0].graph,
+            &candidate,
+            AlignmentCosts::default(),
+            usize::MAX,
+        )
+        .expect("align")
+        .expect("match");
+        let (traced, positions) = trace(
+            &program.terms()[0].graph,
+            &candidate,
+            AlignmentCosts::default(),
+            usize::MAX,
+        )
+        .expect("trace")
+        .expect("match");
+        assert_eq!(score, traced);
+        assert_eq!(positions.len(), 3);
+    }
+
+    #[test]
+    fn contiguous_match_beats_a_gap() {
+        let program = QueryCompiler::literal_only()
+            .compile("abc")
+            .expect("compile");
+        let contiguous = prepare("abc".to_owned(), Normalization::default());
+        let gap = prepare("a_b_c".to_owned(), Normalization::default());
+        let mut scratch = ScoreScratch::default();
+        let a = score(
+            &mut scratch,
+            &program.terms()[0].graph,
+            &contiguous,
+            AlignmentCosts::default(),
+            usize::MAX,
+        )
+        .expect("align")
+        .expect("match");
+        let b = score(
+            &mut scratch,
+            &program.terms()[0].graph,
+            &gap,
+            AlignmentCosts::default(),
+            usize::MAX,
+        )
+        .expect("align")
+        .expect("match");
+        assert!(a < b);
+    }
+
+    #[test]
+    fn dynamic_program_matches_a_small_exhaustive_oracle() {
+        let expander = StaticExpander::new()
+            .with("x", "ab", InterpretationKind::DictionaryExact)
+            .with("x", "ac", InterpretationKind::DictionaryExact);
+        let program = QueryCompiler::new(expander).compile("x").expect("compile");
+        let graph = &program.terms()[0].graph;
+        let costs = AlignmentCosts {
+            boundary_bonus: 0,
+            ..AlignmentCosts::default()
+        };
+        let paths = [("x", 0), ("ab", 0), ("ac", 0)];
+        let alphabet = ['a', 'b', 'c', 'x', '_'];
+        let mut scratch = ScoreScratch::default();
+
+        for length in 0usize..=4 {
+            let count = alphabet.len().pow(length as u32);
+            for mut encoded in 0..count {
+                let mut candidate = String::with_capacity(length);
+                for _ in 0..length {
+                    candidate.push(alphabet[encoded % alphabet.len()]);
+                    encoded /= alphabet.len();
+                }
+                let prepared = prepare(candidate, Normalization::default());
+                let actual =
+                    score(&mut scratch, graph, &prepared, costs, usize::MAX).expect("align");
+                let expected = paths
+                    .iter()
+                    .filter_map(|(path, interpretation)| {
+                        exhaustive_cost(path, &prepared, costs).map(|cost| cost + interpretation)
+                    })
+                    .min();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    fn exhaustive_cost(
+        query: &str,
+        candidate: &PreparedText,
+        costs: AlignmentCosts,
+    ) -> Option<u32> {
+        fn visit(
+            query: &[char],
+            candidate: &PreparedText,
+            costs: AlignmentCosts,
+            query_position: usize,
+            candidate_start: usize,
+            positions: &mut Vec<usize>,
+            best: &mut Option<u32>,
+        ) {
+            if query_position == query.len() {
+                let first = positions[0];
+                let mut cost = costs.leading * saturating_u32(first);
+                cost = cost.saturating_sub(boundary_bonus(candidate, first, costs));
+                for pair in positions.windows(2) {
+                    let skipped = pair[1] - pair[0] - 1;
+                    if skipped > 0 {
+                        cost = add(cost, costs.gap_open);
+                        cost = add(cost, costs.gap_extend * saturating_u32(skipped));
+                        cost = cost.saturating_sub(boundary_bonus(candidate, pair[1], costs));
+                    }
+                }
+                cost = add(
+                    cost,
+                    costs.trailing
+                        * saturating_u32(candidate.chars.len() - positions.last().unwrap() - 1),
+                );
+                if best.is_none_or(|current| cost < current) {
+                    *best = Some(cost);
+                }
+                return;
+            }
+            for position in candidate_start..candidate.chars.len() {
+                if candidate.chars[position].ch == query[query_position] {
+                    positions.push(position);
+                    visit(
+                        query,
+                        candidate,
+                        costs,
+                        query_position + 1,
+                        position + 1,
+                        positions,
+                        best,
+                    );
+                    positions.pop();
+                }
+            }
+        }
+
+        let query = query.chars().collect::<Vec<_>>();
+        if query.is_empty() {
+            return Some(0);
+        }
+        let mut best = None;
+        visit(
+            &query,
+            candidate,
+            costs,
+            0,
+            0,
+            &mut Vec::with_capacity(query.len()),
+            &mut best,
+        );
+        best
+    }
+
+    fn boundary_bonus(candidate: &PreparedText, position: usize, costs: AlignmentCosts) -> u32 {
+        match candidate.chars[position].boundary {
+            Boundary::None => 0,
+            Boundary::Word => costs.boundary_bonus,
+            Boundary::Uppercase => costs
+                .boundary_bonus
+                .saturating_add(costs.uppercase_boundary_bonus),
+        }
+    }
+}
