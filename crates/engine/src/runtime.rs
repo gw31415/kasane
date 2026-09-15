@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -693,6 +693,24 @@ impl Source {
             })
     }
 
+    pub(crate) fn publish_enrichment_batch_if_current(
+        &self,
+        updates: Vec<EnrichmentUpdate>,
+        state_epoch: ProducerEpoch,
+        provider: &crate::representation::ProviderIdentity,
+        state: RepresentationState,
+    ) -> Result<Vec<bool>, EngineError> {
+        self.engine
+            .request(|reply| Command::PublishEnrichmentBatch {
+                source: self.id.clone(),
+                updates,
+                state_epoch,
+                provider: provider.clone(),
+                state,
+                reply,
+            })
+    }
+
     pub fn remove(&self, key: impl Into<std::ffi::OsString>) -> Result<ApplyAck, EngineError> {
         self.apply_batch(Batch::new().remove(key))
     }
@@ -971,6 +989,13 @@ impl Subscription {
     }
 }
 
+pub(crate) struct EnrichmentUpdate {
+    pub(crate) id: ItemId,
+    pub(crate) revision: ItemRevision,
+    pub(crate) epoch: ProducerEpoch,
+    pub(crate) representations: Vec<RepresentationInput>,
+}
+
 enum Command {
     MemoryDiagnostics {
         reply: Reply<MemoryDiagnostics>,
@@ -1025,6 +1050,14 @@ enum Command {
         provider: crate::representation::ProviderIdentity,
         representations: Vec<crate::representation::RepresentationInput>,
         reply: Reply<bool>,
+    },
+    PublishEnrichmentBatch {
+        source: SourceId,
+        updates: Vec<EnrichmentUpdate>,
+        state_epoch: ProducerEpoch,
+        provider: crate::representation::ProviderIdentity,
+        state: RepresentationState,
+        reply: Reply<Vec<bool>>,
     },
     BeginReplace {
         source: SourceId,
@@ -1553,6 +1586,18 @@ impl Coordinator {
                 } else {
                     Ok(false)
                 };
+                let _ = reply.send(result);
+            }
+            Command::PublishEnrichmentBatch {
+                source,
+                updates,
+                state_epoch,
+                provider,
+                state,
+                reply,
+            } => {
+                let result =
+                    self.publish_enrichment_batch(&source, updates, state_epoch, &provider, state);
                 let _ = reply.send(result);
             }
             Command::BeginReplace {
@@ -2153,6 +2198,131 @@ impl Coordinator {
         }
         self.publish();
         revision
+    }
+
+    fn publish_enrichment_batch(
+        &mut self,
+        source: &SourceId,
+        updates: Vec<EnrichmentUpdate>,
+        state_epoch: ProducerEpoch,
+        provider: &crate::representation::ProviderIdentity,
+        state: RepresentationState,
+    ) -> Result<Vec<bool>, EngineError> {
+        let mut accepted = vec![false; updates.len()];
+        let mut items = Vec::with_capacity(updates.len());
+        let mut seen = BTreeSet::new();
+        let active_epoch = self.store.current_epoch(source).ok();
+        let active_provider = self.store.representation_provider(source);
+        for (index, update) in updates.into_iter().enumerate() {
+            if update.id.source() != source
+                || active_epoch != Some(update.epoch)
+                || active_provider != Some(provider)
+                || update.representations.is_empty()
+                || !update
+                    .representations
+                    .iter()
+                    .all(|entry| entry.provider() == provider)
+                || !self
+                    .store
+                    .get(&update.id)
+                    .is_some_and(|item| item.revision == update.revision)
+                || !seen.insert(update.id.clone())
+            {
+                continue;
+            }
+            let Some(original) = self.store.rehydrate(&update.id) else {
+                continue;
+            };
+            items.push(
+                update
+                    .representations
+                    .into_iter()
+                    .fold(original, |item, representation| {
+                        item.representation(representation)
+                    }),
+            );
+            accepted[index] = true;
+        }
+
+        if items.is_empty() {
+            if self.store.set_representation_state_if_provider(
+                source,
+                state_epoch,
+                provider,
+                state,
+            )? {
+                self.publish();
+            }
+            return Ok(accepted);
+        }
+
+        let limit = self.config.store_limits.max_batch_mutations;
+        if items.len() <= limit {
+            let batch = items.into_iter().fold(Batch::new(), Batch::upsert);
+            let change = self.store.apply_batch_with_limits(
+                source,
+                active_epoch.expect("eligible update has current epoch"),
+                None,
+                batch,
+                self.config.normalization,
+                self.config.store_limits,
+            )?;
+            let has_change = !change.changed.is_empty() || !change.removed.is_empty();
+            let state_result = self.store.set_representation_state_if_provider(
+                source,
+                state_epoch,
+                provider,
+                state,
+            );
+            self.apply_change(change);
+            if !has_change && state_result == Ok(true) {
+                self.publish();
+            }
+            state_result?;
+        } else {
+            // Custom StoreLimits may allow fewer mutations than the queue's
+            // publish batch. Preserve the same per-item acceptance in that
+            // case while still using one writer request for the whole group.
+            let mut batch = Batch::new();
+            let mut batch_len = 0;
+            for item in items {
+                batch = batch.upsert(item);
+                batch_len += 1;
+                if batch_len == limit.max(1) {
+                    let change = self.store.apply_batch_with_limits(
+                        source,
+                        active_epoch.expect("eligible update has current epoch"),
+                        None,
+                        batch,
+                        self.config.normalization,
+                        self.config.store_limits,
+                    )?;
+                    self.apply_change(change);
+                    batch = Batch::new();
+                    batch_len = 0;
+                }
+            }
+            if batch_len > 0 {
+                let change = self.store.apply_batch_with_limits(
+                    source,
+                    active_epoch.expect("eligible update has current epoch"),
+                    None,
+                    batch,
+                    self.config.normalization,
+                    self.config.store_limits,
+                )?;
+                self.apply_change(change);
+            }
+            if self.store.set_representation_state_if_provider(
+                source,
+                state_epoch,
+                provider,
+                state,
+            )? {
+                self.publish();
+            }
+        }
+        Ok(accepted)
     }
 
     fn apply_change(&mut self, change: StoreChange) {

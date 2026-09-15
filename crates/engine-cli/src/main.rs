@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -13,11 +13,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kasane_engine::{
-    Batch, CandidateText, Coverage, DictionarySegmentation, Engine, EngineConfig, EnrichmentQueue,
-    Expansion, ExpansionError, Item, ItemId, ItemRevision, JapaneseExpander, PendingQuery,
-    ProducerEpoch, ProviderIdentity, QueryRevision, RepresentationError, RepresentationInput,
-    RepresentationProvider, RepresentationState, RomanKanaExpander, RustMigemo, SearchProfile,
-    SearchResult, Snapshot, Source, SourceId, SourceState, TypoConfig, TypoExpanding,
+    Batch, CandidateText, Coverage, DictionarySegmentation, Engine, EngineConfig,
+    EnrichmentOutcome, EnrichmentQueue, Expansion, ExpansionError, Item, ItemId, ItemRevision,
+    JapaneseExpander, PendingQuery, ProducerEpoch, ProviderIdentity, QueryRevision,
+    RepresentationError, RepresentationInput, RepresentationProvider, RepresentationState,
+    RomanKanaExpander, RustMigemo, SearchProfile, SearchResult, Snapshot, Source, SourceId,
+    SourceState, TypoConfig, TypoExpanding,
 };
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
@@ -258,6 +259,7 @@ fn run_editor(engine: &Engine, root: PathBuf) -> Result<RunOutcome, String> {
     let repaint_result = repaint_worker
         .join()
         .map_err(|_| "terminal repaint task panicked".to_owned());
+    shared.record_reading_outcome_summary();
     let trace_result = if let (Some(trace), Some(path)) = (trace, trace_path) {
         trace
             .write_to(&path)
@@ -615,15 +617,30 @@ fn run_reading_tickets<P: RepresentationProvider>(
     let generation = provider.identity().generation();
     let queue_started = Instant::now();
     let queue_result = if let Some(trace) = &shared.trace {
-        EnrichmentQueue::new(
+        let publish_trace = Arc::clone(trace);
+        let outcome_shared = Arc::clone(&shared);
+        EnrichmentQueue::new_with_observers(
             source.clone(),
             TimedProvider {
                 inner: provider,
                 trace: Arc::clone(trace),
             },
+            move |writer_wait, items| {
+                publish_trace.record(Phase::ReadingPublishWriterWait, 0, writer_wait, items);
+            },
+            move |id, revision, _, outcome| {
+                outcome_shared.publish_reading_outcome(id, revision, outcome, None)
+            },
         )
     } else {
-        EnrichmentQueue::new(source.clone(), provider)
+        let outcome_shared = Arc::clone(&shared);
+        EnrichmentQueue::new_with_outcome_observer(
+            source.clone(),
+            provider,
+            move |id, revision, _, outcome| {
+                outcome_shared.publish_reading_outcome(id, revision, outcome, None)
+            },
+        )
     };
     shared.record(
         Phase::ReadingQueueStart,
@@ -680,19 +697,13 @@ fn run_reading_tickets<P: RepresentationProvider>(
             }
             let ticket_bytes = ticket.retained_lower_bound();
             if !current {
+                shared.publish_reading_outcome(
+                    &ticket.id,
+                    ticket.revision,
+                    EnrichmentOutcome::Stale,
+                    Some(ticket.store_revision),
+                );
                 shared.publish_reading_ticket_consumed(1, ticket_bytes);
-                if let Some(trace) = &shared.trace
-                    && trace.is_target_key(ticket.id.key())
-                {
-                    trace.record_target(
-                        TargetPhase::ReadingStale,
-                        0,
-                        Duration::ZERO,
-                        1,
-                        Some(ticket.store_revision),
-                        None,
-                    );
-                }
                 continue;
             }
             let item = file_item(PathBuf::from(ticket.id.key().to_os_string()));
@@ -701,21 +712,47 @@ fn run_reading_tickets<P: RepresentationProvider>(
                 .as_ref()
                 .is_some_and(|trace| trace.is_target_key(ticket.id.key()));
             let started = Instant::now();
-            if let Err(error) = queue.enqueue_registered_interruptible_owned(
+            let ticket_id = ticket.id.clone();
+            let ticket_revision = ticket.revision;
+            let mut was_waiting = false;
+            let admission_result = queue.enqueue_registered_interruptible_owned_with_wait(
                 item,
                 ticket.id,
                 ticket.revision,
                 ticket.epoch,
                 || shared.is_stopped(),
-            ) {
+                || {
+                    was_waiting = true;
+                    shared.publish_reading_retry_pending(&ticket_id, ticket_revision);
+                },
+            );
+            if was_waiting {
+                shared.publish_reading_retry_resolved(ticket_revision);
+            }
+            if let Err(error) = admission_result {
                 if matches!(error, kasane_engine::EnrichmentError::Cancelled) && shared.is_stopped()
                 {
+                    shared.publish_reading_outcome(
+                        &ticket_id,
+                        ticket_revision,
+                        EnrichmentOutcome::Cancelled,
+                        Some(ticket.store_revision),
+                    );
+                    shared.publish_reading_ticket_consumed(1, ticket_bytes);
                     break;
                 }
+                shared.publish_reading_outcome(
+                    &ticket_id,
+                    ticket_revision,
+                    EnrichmentOutcome::RegistrationRejected,
+                    Some(ticket.store_revision),
+                );
+                shared.publish_reading_ticket_consumed(1, ticket_bytes);
                 admission_error = Some(format!("cannot queue Japanese readings: {error}"));
                 break;
             }
             admitted += 1;
+            shared.publish_reading_queued(ticket_revision);
             shared.publish_reading_ticket_consumed(1, ticket_bytes);
             if is_target && let Some(trace) = &shared.trace {
                 trace.record_target(
@@ -778,8 +815,12 @@ fn run_reading_tickets<P: RepresentationProvider>(
                 reading_failed(&source, &shared, &repaint, detail, generation);
             }
             Ok(Some(RepresentationState::Ready { .. })) if !shared.is_stopped() => {
-                shared.publish_reading_ready();
-                let _ = repaint.try_send(());
+                match shared.publish_reading_ready() {
+                    Ok(()) => {
+                        let _ = repaint.try_send(());
+                    }
+                    Err(error) => reading_failed(&source, &shared, &repaint, error, generation),
+                }
             }
             Ok(Some(RepresentationState::Building { .. } | RepresentationState::Disabled)) => {
                 reading_failed(
@@ -998,13 +1039,35 @@ fn apply_discovery_batch(
             ReadingSink::Tickets(sender, shared) => {
                 let send_started = Instant::now();
                 let count = tickets.len();
+                shared.publish_reading_ineligible(applied.saturating_sub(count));
                 if count > 0 {
                     let ticket_bytes = tickets
                         .iter()
                         .map(ReadingTicket::retained_lower_bound)
                         .sum();
-                    shared.publish_reading_registered(count, ticket_bytes);
-                    if sender.send(tickets).is_err() && !shared.readings_failed() {
+                    shared.publish_reading_registered(&tickets, ticket_bytes);
+                    if shared.readings_failed() {
+                        for ticket in tickets {
+                            shared.publish_reading_outcome(
+                                &ticket.id,
+                                ticket.revision,
+                                EnrichmentOutcome::RegistrationRejected,
+                                Some(ticket.store_revision),
+                            );
+                            shared
+                                .publish_reading_ticket_consumed(1, ticket.retained_lower_bound());
+                        }
+                    } else if let Err(failed) = sender.send(tickets) {
+                        for ticket in failed.0 {
+                            shared.publish_reading_outcome(
+                                &ticket.id,
+                                ticket.revision,
+                                EnrichmentOutcome::RegistrationRejected,
+                                Some(ticket.store_revision),
+                            );
+                            shared
+                                .publish_reading_ticket_consumed(1, ticket.retained_lower_bound());
+                        }
                         shared.publish_reading_error(
                             "Japanese reading ticket task is unavailable".to_owned(),
                         );
@@ -1466,7 +1529,34 @@ struct ReadingView {
     unadmitted: usize,
     ticket_bytes_lower_bound: usize,
     peak_ticket_bytes_lower_bound: usize,
+    registered_total: usize,
+    terminal_total: usize,
+    retry_waiting: usize,
+    active_tickets: HashMap<ItemRevision, ReadingTicketStage>,
+    peak_active_tickets: usize,
+    outcomes: ReadingOutcomeCounts,
     status: ReadingStatus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ReadingOutcomeCounts {
+    added: usize,
+    unknown: usize,
+    stale: usize,
+    ineligible: usize,
+    limited: usize,
+    registration_rejected: usize,
+    provider_failed: usize,
+    cancelled: usize,
+    retry_pending: usize,
+    invalid_outcome: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadingTicketStage {
+    Unadmitted,
+    Queued,
+    RetryPending,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1518,6 +1608,12 @@ impl Shared {
                     unadmitted: 0,
                     ticket_bytes_lower_bound: 0,
                     peak_ticket_bytes_lower_bound: 0,
+                    registered_total: 0,
+                    terminal_total: 0,
+                    retry_waiting: 0,
+                    active_tickets: HashMap::new(),
+                    peak_active_tickets: 0,
+                    outcomes: ReadingOutcomeCounts::default(),
                     status: ReadingStatus::Initializing,
                 },
                 stopped: false,
@@ -1734,20 +1830,192 @@ impl Shared {
         matches!(self.lock().reading.status, ReadingStatus::Failed(_))
     }
 
-    fn publish_reading_registered(&self, count: usize, ticket_bytes: usize) {
+    fn publish_reading_registered(&self, tickets: &[ReadingTicket], ticket_bytes: usize) {
         let mut state = self.lock();
-        if !matches!(state.reading.status, ReadingStatus::Failed(_)) {
-            state.reading.unadmitted = state.reading.unadmitted.saturating_add(count);
-            state.reading.ticket_bytes_lower_bound = state
-                .reading
-                .ticket_bytes_lower_bound
-                .saturating_add(ticket_bytes);
-            state.reading.peak_ticket_bytes_lower_bound = state
-                .reading
-                .peak_ticket_bytes_lower_bound
-                .max(state.reading.ticket_bytes_lower_bound);
+        for ticket in tickets {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                state.reading.active_tickets.entry(ticket.revision)
+            {
+                entry.insert(ReadingTicketStage::Unadmitted);
+            } else {
+                state.reading.outcomes.invalid_outcome += 1;
+                if !matches!(state.reading.status, ReadingStatus::Failed(_)) {
+                    state.reading.status = ReadingStatus::Failed(format!(
+                        "duplicate Japanese reading ticket revision {}",
+                        ticket.revision.get()
+                    ));
+                }
+            }
+        }
+        state.reading.peak_active_tickets = state
+            .reading
+            .peak_active_tickets
+            .max(state.reading.active_tickets.len());
+        state.reading.unadmitted = state.reading.unadmitted.saturating_add(tickets.len());
+        state.reading.registered_total =
+            state.reading.registered_total.saturating_add(tickets.len());
+        state.reading.ticket_bytes_lower_bound = state
+            .reading
+            .ticket_bytes_lower_bound
+            .saturating_add(ticket_bytes);
+        state.reading.peak_ticket_bytes_lower_bound = state
+            .reading
+            .peak_ticket_bytes_lower_bound
+            .max(state.reading.ticket_bytes_lower_bound);
+        self.wake.notify_all();
+    }
+
+    fn publish_reading_outcome(
+        &self,
+        id: &ItemId,
+        revision: ItemRevision,
+        outcome: EnrichmentOutcome,
+        store_revision: Option<u64>,
+    ) {
+        let mut state = self.lock();
+        let Some(stage) = state.reading.active_tickets.remove(&revision) else {
+            state.reading.outcomes.invalid_outcome += 1;
+            if !matches!(state.reading.status, ReadingStatus::Failed(_)) {
+                state.reading.status = ReadingStatus::Failed(format!(
+                    "unexpected Japanese reading outcome for revision {}",
+                    revision.get()
+                ));
+            }
+            self.wake.notify_all();
+            return;
+        };
+        if stage == ReadingTicketStage::RetryPending {
+            state.reading.retry_waiting = state.reading.retry_waiting.saturating_sub(1);
+        }
+        state.reading.terminal_total = state.reading.terminal_total.saturating_add(1);
+        let target_phase = match outcome {
+            EnrichmentOutcome::Added => {
+                state.reading.outcomes.added += 1;
+                TargetPhase::ReadingAdded
+            }
+            EnrichmentOutcome::UnknownReading => {
+                state.reading.outcomes.unknown += 1;
+                TargetPhase::ReadingUnknown
+            }
+            EnrichmentOutcome::Stale => {
+                state.reading.outcomes.stale += 1;
+                TargetPhase::ReadingStale
+            }
+            EnrichmentOutcome::Limited => {
+                state.reading.outcomes.limited += 1;
+                TargetPhase::ReadingLimited
+            }
+            EnrichmentOutcome::RegistrationRejected => {
+                state.reading.outcomes.registration_rejected += 1;
+                TargetPhase::ReadingRegistrationRejected
+            }
+            EnrichmentOutcome::ProviderFailed => {
+                state.reading.outcomes.provider_failed += 1;
+                TargetPhase::ReadingProviderFailed
+            }
+            EnrichmentOutcome::Cancelled => {
+                state.reading.outcomes.cancelled += 1;
+                TargetPhase::ReadingCancelled
+            }
+        };
+        self.wake.notify_all();
+        drop(state);
+        if let Some(trace) = &self.trace
+            && trace.is_target_key(id.key())
+        {
+            trace.record_target(target_phase, 0, Duration::ZERO, 1, store_revision, None);
+        }
+    }
+
+    fn publish_reading_ineligible(&self, count: usize) {
+        let mut state = self.lock();
+        state.reading.outcomes.ineligible = state.reading.outcomes.ineligible.saturating_add(count);
+    }
+
+    fn publish_reading_retry_pending(&self, id: &ItemId, revision: ItemRevision) {
+        let mut state = self.lock();
+        match state.reading.active_tickets.get_mut(&revision) {
+            Some(stage) if *stage != ReadingTicketStage::RetryPending => {
+                *stage = ReadingTicketStage::RetryPending;
+            }
+            _ => {
+                state.reading.outcomes.invalid_outcome += 1;
+                if !matches!(state.reading.status, ReadingStatus::Failed(_)) {
+                    state.reading.status = ReadingStatus::Failed(format!(
+                        "unexpected Japanese reading retry for revision {}",
+                        revision.get()
+                    ));
+                }
+                self.wake.notify_all();
+                return;
+            }
+        }
+        state.reading.retry_waiting = state.reading.retry_waiting.saturating_add(1);
+        state.reading.outcomes.retry_pending =
+            state.reading.outcomes.retry_pending.saturating_add(1);
+        self.wake.notify_all();
+        drop(state);
+        if let Some(trace) = &self.trace
+            && trace.is_target_key(id.key())
+        {
+            trace.record_target(
+                TargetPhase::ReadingRetryPending,
+                0,
+                Duration::ZERO,
+                1,
+                None,
+                None,
+            );
+        }
+    }
+
+    fn publish_reading_retry_resolved(&self, revision: ItemRevision) {
+        let mut state = self.lock();
+        if let Some(stage) = state.reading.active_tickets.get_mut(&revision)
+            && *stage == ReadingTicketStage::RetryPending
+        {
+            *stage = ReadingTicketStage::Unadmitted;
+            state.reading.retry_waiting = state.reading.retry_waiting.saturating_sub(1);
         }
         self.wake.notify_all();
+    }
+
+    fn publish_reading_queued(&self, revision: ItemRevision) {
+        let mut state = self.lock();
+        if let Some(stage) = state.reading.active_tickets.get_mut(&revision) {
+            *stage = ReadingTicketStage::Queued;
+        }
+        self.wake.notify_all();
+    }
+
+    fn record_reading_outcome_summary(&self) {
+        let state = self.lock();
+        let outcomes = state.reading.outcomes.clone();
+        let unresolved = state.reading.active_tickets.len();
+        let ledger_peak_bytes = state
+            .reading
+            .peak_active_tickets
+            .saturating_mul(std::mem::size_of::<(ItemRevision, ReadingTicketStage)>());
+        drop(state);
+        for (phase, count) in [
+            (Phase::ReadingTicketAdded, outcomes.added),
+            (Phase::ReadingTicketUnknown, outcomes.unknown),
+            (Phase::ReadingTicketStale, outcomes.stale),
+            (Phase::ReadingTicketIneligible, outcomes.ineligible),
+            (Phase::ReadingTicketLimited, outcomes.limited),
+            (
+                Phase::ReadingTicketRegistrationRejected,
+                outcomes.registration_rejected,
+            ),
+            (Phase::ReadingTicketProviderFailed, outcomes.provider_failed),
+            (Phase::ReadingTicketCancelled, outcomes.cancelled),
+            (Phase::ReadingTicketRetryPending, outcomes.retry_pending),
+            (Phase::ReadingTicketUnresolved, unresolved),
+            (Phase::ReadingTicketInvalidOutcome, outcomes.invalid_outcome),
+            (Phase::ReadingTicketLedgerPeakBytes, ledger_peak_bytes),
+        ] {
+            self.record(phase, 0, Duration::ZERO, count);
+        }
     }
 
     fn publish_reading_ticket_consumed(&self, count: usize, ticket_bytes: usize) {
@@ -1774,12 +2042,28 @@ impl Shared {
         self.wake.notify_all();
     }
 
-    fn publish_reading_ready(&self) {
+    fn publish_reading_ready(&self) -> Result<(), String> {
         let mut state = self.lock();
+        if let ReadingStatus::Failed(error) = &state.reading.status {
+            return Err(error.clone());
+        }
+        if state.reading.unadmitted != 0
+            || state.reading.retry_waiting != 0
+            || !state.reading.active_tickets.is_empty()
+            || state.reading.terminal_total != state.reading.registered_total
+        {
+            return Err(format!(
+                "Japanese reading tickets stopped without a terminal outcome ({}/{} accounted, {} active, {} unadmitted, {} retrying)",
+                state.reading.terminal_total,
+                state.reading.registered_total,
+                state.reading.active_tickets.len(),
+                state.reading.unadmitted,
+                state.reading.retry_waiting,
+            ));
+        }
         state.reading.status = ReadingStatus::Ready;
-        state.reading.unadmitted = 0;
-        state.reading.ticket_bytes_lower_bound = 0;
         self.wake.notify_all();
+        Ok(())
     }
 
     fn publish_reading_error(&self, error: String) {
@@ -2137,6 +2421,82 @@ mod tests {
         assert_eq!(
             parse_args([OsString::from("--query")]).unwrap_err(),
             "unknown argument `--query`; try --help"
+        );
+    }
+
+    #[test]
+    fn reading_ready_requires_every_registered_ticket_to_finish_and_retries_to_resolve() {
+        let shared = Shared::new();
+        let ticket_id = ItemId::new(SourceId::new("files"), "unknown");
+        let ticket = ReadingTicket {
+            id: ticket_id.clone(),
+            revision: ItemRevision::default(),
+            epoch: ProducerEpoch::default(),
+            store_revision: 0,
+        };
+        shared.publish_reading_registered(&[ticket], 64);
+        shared.publish_reading_ticket_consumed(1, 64);
+        assert!(shared.publish_reading_ready().is_err());
+        shared.publish_reading_retry_pending(&ticket_id, ItemRevision::default());
+        assert!(shared.publish_reading_ready().is_err());
+        shared.publish_reading_retry_resolved(ItemRevision::default());
+        shared.publish_reading_queued(ItemRevision::default());
+        shared.publish_reading_outcome(
+            &ticket_id,
+            ItemRevision::default(),
+            EnrichmentOutcome::UnknownReading,
+            None,
+        );
+        shared.publish_reading_ineligible(2);
+        shared
+            .publish_reading_ready()
+            .expect("all tickets terminal");
+        let state = shared.lock();
+        assert_eq!(state.reading.outcomes.unknown, 1);
+        assert_eq!(state.reading.outcomes.ineligible, 2);
+        assert_eq!(state.reading.outcomes.retry_pending, 1);
+        assert_eq!(state.reading.status, ReadingStatus::Ready);
+    }
+
+    #[test]
+    fn duplicate_reading_outcome_is_rejected() {
+        let shared = Shared::new();
+        let ticket_id = ItemId::new(SourceId::new("files"), "unknown");
+        let ticket = ReadingTicket {
+            id: ticket_id.clone(),
+            revision: ItemRevision::default(),
+            epoch: ProducerEpoch::default(),
+            store_revision: 0,
+        };
+        shared.publish_reading_registered(&[ticket], 64);
+        shared.publish_reading_ticket_consumed(1, 64);
+        shared.publish_reading_outcome(
+            &ticket_id,
+            ItemRevision::default(),
+            EnrichmentOutcome::UnknownReading,
+            None,
+        );
+        shared.publish_reading_outcome(
+            &ticket_id,
+            ItemRevision::default(),
+            EnrichmentOutcome::UnknownReading,
+            None,
+        );
+        assert!(shared.publish_reading_ready().is_err());
+        let state = shared.lock();
+        assert_eq!(state.reading.terminal_total, 1);
+        assert_eq!(state.reading.outcomes.invalid_outcome, 1);
+        assert!(matches!(state.reading.status, ReadingStatus::Failed(_)));
+    }
+
+    #[test]
+    fn a_prior_reading_failure_cannot_be_overwritten_by_a_ready_report() {
+        let shared = Shared::new();
+        shared.publish_reading_error("provider failed".to_owned());
+        assert!(shared.publish_reading_ready().is_err());
+        assert_eq!(
+            shared.lock().reading.status,
+            ReadingStatus::Failed("provider failed".to_owned())
         );
     }
 
@@ -2744,9 +3104,9 @@ mod tests {
                 || Err::<reading::JapaneseReadingProvider, _>("injected failure".to_owned()),
             );
         });
+        reading_worker.join().expect("reading task");
         discover_files_with_tickets(root.clone(), source, Arc::clone(&shared), ticket_tx)
             .expect("discovery succeeds independently");
-        reading_worker.join().expect("reading task");
         assert!(matches!(
             shared.lock().discovery.status,
             DiscoveryStatus::Ready
@@ -2755,6 +3115,10 @@ mod tests {
             shared.lock().reading.status,
             ReadingStatus::Failed(_)
         ));
+        let reading = shared.lock().reading.clone();
+        assert_eq!(reading.registered_total, 0);
+        assert_eq!(reading.terminal_total, 0);
+        assert!(reading.active_tickets.is_empty());
         let revision = engine.set_query("今回").expect("literal query");
         wait_until(|| {
             engine.latest_snapshot().is_ok_and(|snapshot| {
@@ -2826,6 +3190,52 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 0);
         assert_eq!(shared.lock().reading.unadmitted, 0);
         assert!(matches!(shared.lock().reading.status, ReadingStatus::Ready));
+        assert_eq!(shared.lock().reading.outcomes.stale, 1);
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn ineligible_and_unknown_names_finish_without_claiming_a_reading() {
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let shared = Arc::new(Shared::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = HeldReadingProvider {
+            identity: ProviderIdentity::new("unknown-reading-fixture", "v1", 1)
+                .expect("provider identity"),
+            release: Arc::new((Mutex::new(true), Condvar::new())),
+            calls: Arc::clone(&calls),
+        };
+        let (ticket_tx, ticket_rx) = mpsc::channel();
+        let (repaint_tx, _repaint_rx) = mpsc::sync_channel(8);
+        let reading_source = source.clone();
+        let reading_shared = Arc::clone(&shared);
+        let reading_worker = thread::spawn(move || {
+            run_reading_tickets(
+                reading_source,
+                reading_shared,
+                ticket_rx,
+                repaint_tx,
+                || Ok(provider),
+            );
+        });
+        apply_discovery_batch(
+            &source,
+            &mut vec![PathBuf::from("今回.txt"), PathBuf::from("report.txt")],
+            ReadingSink::Tickets(&ticket_tx, &shared),
+            None,
+        )
+        .expect("original registration");
+        drop(ticket_tx);
+        reading_worker.join().expect("reading task");
+        let reading = shared.lock().reading.clone();
+        assert_eq!(reading.registered_total, 1);
+        assert_eq!(reading.terminal_total, 1);
+        assert_eq!(reading.outcomes.unknown, 1);
+        assert_eq!(reading.outcomes.ineligible, 1);
+        assert_eq!(reading.status, ReadingStatus::Ready);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 3);
         engine.shutdown().expect("shutdown");
     }
 
@@ -2869,6 +3279,7 @@ mod tests {
             shared.lock().reading.status,
             ReadingStatus::Failed(_)
         ));
+        assert_eq!(shared.lock().reading.outcomes.provider_failed, 1);
         shared.observe_input("今回");
         assert!(shared.render("今回").contains("injected analysis failure"));
         let revision = engine.set_query("今回").expect("literal query");
@@ -2937,6 +3348,7 @@ mod tests {
             let discovery_ready = matches!(state.discovery.status, DiscoveryStatus::Ready)
                 && state.discovery.indexed == FILE_COUNT;
             let backlog = state.reading.unadmitted;
+            let retry_waiting = state.reading.retry_waiting;
             drop(state);
             let provider_running = calls.load(std::sync::atomic::Ordering::Acquire) > 0;
             let queue_filled = engine.latest_snapshot().is_ok_and(|snapshot| {
@@ -2944,7 +3356,12 @@ mod tests {
                     matches!(status, RepresentationState::Building { pending, .. } if *pending >= 1_024)
                 })
             });
-            if discovery_ready && provider_running && queue_filled && backlog > 0 {
+            if discovery_ready
+                && provider_running
+                && queue_filled
+                && backlog > 0
+                && retry_waiting > 0
+            {
                 break;
             }
             assert!(
@@ -2978,6 +3395,12 @@ mod tests {
         );
         assert_eq!(shared.lock().reading.unadmitted, 0);
         assert!(matches!(shared.lock().reading.status, ReadingStatus::Ready));
+        let reading = shared.lock().reading.clone();
+        assert_eq!(reading.registered_total, FILE_COUNT);
+        assert_eq!(reading.terminal_total, FILE_COUNT);
+        assert_eq!(reading.outcomes.unknown, FILE_COUNT);
+        assert!(reading.outcomes.retry_pending >= 1);
+        assert_eq!(reading.retry_waiting, 0);
         engine.shutdown().expect("shutdown");
         fs::remove_dir_all(root).expect("remove fixture directory");
     }
@@ -3034,6 +3457,7 @@ mod tests {
         reading_worker.join().expect("reading task");
         assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 1);
         assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(shared.lock().reading.outcomes.cancelled, FILE_COUNT);
         wait_until(|| {
             engine.latest_snapshot().is_ok_and(|snapshot| {
                 snapshot.representation_states().iter().any(|(_, state)| {

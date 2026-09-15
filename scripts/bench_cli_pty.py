@@ -85,20 +85,42 @@ def summarize_phase_trace(path):
     final_phase_totals = {}
     global_phase_totals = {}
     global_phase_first_at = {}
+    phase_event_counts = {}
+    final_phase_event_counts = {}
+    global_phase_event_counts = {}
     for event in events:
         phase = event["phase"]
         phase_totals[phase] = phase_totals.get(phase, 0) + event["duration_us"]
+        phase_event_counts[phase] = phase_event_counts.get(phase, 0) + 1
         if event["generation"] == final_generation:
             final_phase_totals[phase] = final_phase_totals.get(phase, 0) + event["duration_us"]
+            final_phase_event_counts[phase] = final_phase_event_counts.get(phase, 0) + 1
         if event["generation"] == 0:
             global_phase_totals[phase] = global_phase_totals.get(phase, 0) + event["duration_us"]
             global_phase_first_at[phase] = min(global_phase_first_at.get(phase, event["at_us"]), event["at_us"])
+            global_phase_event_counts[phase] = global_phase_event_counts.get(phase, 0) + 1
     final_events = [event for event in events if event["generation"] == final_generation]
     snapshot_counts = {}
     for phase in ("snapshot_known", "snapshot_evaluated", "snapshot_matched", "reading_pending"):
         matching = [event for event in final_events if event["phase"] == phase]
         if matching:
             snapshot_counts[phase] = max(matching, key=lambda event: event["at_us"])["count"]
+    outcome_phases = (
+        "reading_ticket_added", "reading_ticket_unknown", "reading_ticket_stale",
+        "reading_ticket_ineligible", "reading_ticket_limited",
+        "reading_ticket_registration_rejected", "reading_ticket_provider_failed",
+        "reading_ticket_cancelled", "reading_ticket_retry_pending",
+        "reading_ticket_unresolved", "reading_ticket_invalid_outcome",
+        "reading_ticket_ledger_peak_bytes_lower_bound",
+    )
+    outcome_counts = {
+        phase: max(
+            (event["count"] for event in events
+             if event["generation"] == 0 and event["phase"] == phase),
+            default=0,
+        )
+        for phase in outcome_phases
+    }
     last_input_at = max(
         (event["at_us"] for event in inputs if event["generation"] == final_generation),
         default=None,
@@ -201,7 +223,11 @@ def summarize_phase_trace(path):
         "cli_final_generation_phase_total_us": final_phase_totals,
         "cli_global_phase_total_us": global_phase_totals,
         "cli_global_phase_first_at_us": global_phase_first_at,
+        "cli_phase_event_counts": phase_event_counts,
+        "cli_final_generation_phase_event_counts": final_phase_event_counts,
+        "cli_global_phase_event_counts": global_phase_event_counts,
         "cli_final_snapshot_counts": snapshot_counts,
+        "cli_reading_outcome_counts": outcome_counts,
         "cli_peak_reading_pending": max(
             (event["count"] for event in events if event["phase"] == "reading_pending"),
             default=0,

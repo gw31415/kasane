@@ -9,17 +9,19 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, SendTimeoutError, Sender, TrySendError, bounded};
+use crossbeam_channel::{
+    Receiver, RecvTimeoutError, SendTimeoutError, Sender, TrySendError, bounded,
+};
 use thiserror::Error;
 
 use crate::model::{ApplyAck, Item, ItemId, ItemRevision, ProducerEpoch, RepresentationState};
 use crate::representation::{
-    CandidateText, ProviderIdentity, RepresentationError, RepresentationLimits,
-    RepresentationProvider,
+    CandidateText, ProviderIdentity, RepresentationError, RepresentationInput,
+    RepresentationLimits, RepresentationProvider,
 };
-use crate::runtime::{EngineError, Source};
+use crate::runtime::{EngineError, EnrichmentUpdate, Source};
 
 /// Provider jobs wait in a bounded queue separate from engine writer and search work.
 pub const ENRICHMENT_QUEUE_CAPACITY: usize = 1_024;
@@ -29,6 +31,23 @@ const ADMISSION_FAILURE_DETAIL: &str =
     "representation queue rejected at least one item; completeness cannot be verified";
 const CANCELLED_DETAIL: &str = "representation jobs were cancelled before completion";
 const ADMISSION_WAIT_SLICE: Duration = Duration::from_millis(10);
+const PUBLISH_BATCH_SIZE: usize = 16;
+const PUBLISH_BATCH_WINDOW: Duration = Duration::from_millis(2);
+
+type PublishObserver = Arc<dyn Fn(Duration, usize) + Send + Sync>;
+type OutcomeObserver =
+    Arc<dyn Fn(&ItemId, ItemRevision, ProducerEpoch, EnrichmentOutcome) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrichmentOutcome {
+    Added,
+    UnknownReading,
+    Stale,
+    Limited,
+    RegistrationRejected,
+    ProviderFailed,
+    Cancelled,
+}
 
 #[derive(Debug, Error)]
 pub enum EnrichmentError {
@@ -82,6 +101,16 @@ struct WorkerState {
     admission_failed: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     state_gate: Arc<Mutex<()>>,
+    publish_observer: Option<PublishObserver>,
+    outcome_observer: Option<OutcomeObserver>,
+}
+
+struct AnalyzedReceipt {
+    id: ItemId,
+    revision: ItemRevision,
+    epoch: ProducerEpoch,
+    update_index: Option<usize>,
+    outcome: EnrichmentOutcome,
 }
 
 /// A single provider worker with a bounded, dedicated queue.
@@ -121,6 +150,65 @@ impl EnrichmentQueue {
     where
         P: RepresentationProvider,
     {
+        Self::new_inner(source, provider, None, None)
+    }
+
+    /// Observe the elapsed writer request for each published batch. The count
+    /// is the number of candidate updates submitted, including stale ones.
+    pub fn new_with_publish_observer<P>(
+        source: Source,
+        provider: P,
+        observer: impl Fn(Duration, usize) + Send + Sync + 'static,
+    ) -> Result<Self, EnrichmentError>
+    where
+        P: RepresentationProvider,
+    {
+        Self::new_inner(source, provider, Some(Arc::new(observer)), None)
+    }
+
+    pub fn new_with_outcome_observer<P>(
+        source: Source,
+        provider: P,
+        observer: impl Fn(&ItemId, ItemRevision, ProducerEpoch, EnrichmentOutcome)
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self, EnrichmentError>
+    where
+        P: RepresentationProvider,
+    {
+        Self::new_inner(source, provider, None, Some(Arc::new(observer)))
+    }
+
+    pub fn new_with_observers<P>(
+        source: Source,
+        provider: P,
+        publish_observer: impl Fn(Duration, usize) + Send + Sync + 'static,
+        outcome_observer: impl Fn(&ItemId, ItemRevision, ProducerEpoch, EnrichmentOutcome)
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self, EnrichmentError>
+    where
+        P: RepresentationProvider,
+    {
+        Self::new_inner(
+            source,
+            provider,
+            Some(Arc::new(publish_observer)),
+            Some(Arc::new(outcome_observer)),
+        )
+    }
+
+    fn new_inner<P>(
+        source: Source,
+        provider: P,
+        publish_observer: Option<PublishObserver>,
+        outcome_observer: Option<OutcomeObserver>,
+    ) -> Result<Self, EnrichmentError>
+    where
+        P: RepresentationProvider,
+    {
         let identity = provider.identity().clone();
         let generation = identity.generation();
         // An empty queue has finished all currently known representation work.
@@ -137,6 +225,8 @@ impl EnrichmentQueue {
             admission_failed: Arc::clone(&admission_failed),
             cancelled: Arc::clone(&cancelled),
             state_gate: Arc::clone(&state_gate),
+            publish_observer,
+            outcome_observer,
         };
         let provider: Arc<dyn RepresentationProvider> = Arc::new(provider);
         let worker = thread::Builder::new()
@@ -230,18 +320,9 @@ impl EnrichmentQueue {
         let pending = self.pending.fetch_add(1, Ordering::AcqRel) + 1;
         // The worker cannot finish this job before it is sent, and the pending
         // count cannot reach zero while this admission is being decided.
-        // Publish Building now so snapshots do not claim that all known
-        // readings are ready during the queued-but-not-dequeued interval.
-        let _ = self.source.set_representation_state_if_provider(
-            epoch,
-            &self.provider,
-            pending_state(
-                self.provider.generation(),
-                0,
-                pending,
-                &self.admission_failed,
-            ),
-        );
+        // The first pending job changes Ready to Building. Later numeric
+        // progress is sampled; Building remains conservative between samples.
+        self.publish_admission_state_locked(epoch, pending);
         match sender.try_send(Message::Enrich(Job {
             item: item.clone(),
             id,
@@ -297,7 +378,28 @@ impl EnrichmentQueue {
         id: ItemId,
         revision: ItemRevision,
         epoch: ProducerEpoch,
+        should_stop: impl FnMut() -> bool,
+    ) -> Result<(), EnrichmentError> {
+        self.enqueue_registered_interruptible_owned_with_wait(
+            item,
+            id,
+            revision,
+            epoch,
+            should_stop,
+            || {},
+        )
+    }
+
+    /// Report once when a registered ticket first has to wait and retry
+    /// admission to the bounded provider queue.
+    pub fn enqueue_registered_interruptible_owned_with_wait(
+        &self,
+        item: Item,
+        id: ItemId,
+        revision: ItemRevision,
+        epoch: ProducerEpoch,
         mut should_stop: impl FnMut() -> bool,
+        mut on_retry_pending: impl FnMut(),
     ) -> Result<(), EnrichmentError> {
         if id.source() != self.source.id() || id.key() != item.key() {
             return Err(EnrichmentError::WrongItemId);
@@ -322,16 +424,7 @@ impl EnrichmentQueue {
             .lock()
             .map_err(|_| EnrichmentError::Worker("queue state lock is poisoned".to_owned()))?;
         let pending = self.pending.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.source.set_representation_state_if_provider(
-            epoch,
-            &self.provider,
-            pending_state(
-                self.provider.generation(),
-                0,
-                pending,
-                &self.admission_failed,
-            ),
-        );
+        self.publish_admission_state_locked(epoch, pending);
         // Other jobs may finish while this send waits for capacity. The pending
         // count keeps the source in Building until this job is processed.
         drop(state_guard);
@@ -341,6 +434,7 @@ impl EnrichmentQueue {
             revision,
             epoch,
         });
+        let mut reported_wait = false;
         loop {
             if should_stop() || self.cancelled.load(Ordering::Acquire) {
                 self.cancelled.store(true, Ordering::Release);
@@ -372,7 +466,13 @@ impl EnrichmentQueue {
             }
             match sender.send_timeout(message, ADMISSION_WAIT_SLICE) {
                 Ok(()) => return Ok(()),
-                Err(SendTimeoutError::Timeout(returned)) => message = returned,
+                Err(SendTimeoutError::Timeout(returned)) => {
+                    message = returned;
+                    if !reported_wait {
+                        on_retry_pending();
+                        reported_wait = true;
+                    }
+                }
                 Err(SendTimeoutError::Disconnected(_)) => {
                     let _state_guard = self.state_gate.lock().map_err(|_| {
                         EnrichmentError::Worker("queue state lock is poisoned".to_owned())
@@ -451,6 +551,21 @@ impl EnrichmentQueue {
         Ok(())
     }
 
+    fn publish_admission_state_locked(&self, epoch: ProducerEpoch, pending: usize) {
+        if pending <= 2 || pending.is_multiple_of(PUBLISH_BATCH_SIZE) {
+            let _ = self.source.set_representation_state_if_provider(
+                epoch,
+                &self.provider,
+                pending_state(
+                    self.provider.generation(),
+                    0,
+                    pending,
+                    &self.admission_failed,
+                ),
+            );
+        }
+    }
+
     fn mark_admission_failed_locked(&self, epoch: ProducerEpoch) {
         // A rejected receipt can be retried, but this queue has no ledger that
         // proves every rejected receipt was later recovered. Keep the source
@@ -488,72 +603,297 @@ fn work_loop(
         admission_failed,
         cancelled,
         state_gate,
+        publish_observer,
+        outcome_observer,
     } = worker_state;
     let generation = identity.generation();
     let mut state_epoch = source.producer().epoch();
     let mut completed = 0_usize;
     let mut first_error: Option<String> = None;
-    while let Ok(message) = receiver.recv() {
+    let mut processed = 0_usize;
+    let mut updates = Vec::with_capacity(PUBLISH_BATCH_SIZE);
+    let mut receipts = Vec::with_capacity(PUBLISH_BATCH_SIZE);
+    let mut batch_started = Instant::now();
+    let mut published_final = false;
+    loop {
+        let message = if processed == 0 {
+            receiver.recv().ok()
+        } else {
+            match receiver
+                .recv_timeout(PUBLISH_BATCH_WINDOW.saturating_sub(batch_started.elapsed()))
+            {
+                Ok(message) => Some(message),
+                Err(RecvTimeoutError::Timeout) => {
+                    published_final = flush_worker_batch(
+                        &source,
+                        &identity,
+                        state_epoch,
+                        &pending,
+                        &admission_failed,
+                        &cancelled,
+                        &state_gate,
+                        publish_observer.as_ref(),
+                        outcome_observer.as_ref(),
+                        &mut completed,
+                        &mut processed,
+                        &mut updates,
+                        &mut receipts,
+                        &mut first_error,
+                    );
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => None,
+            }
+        };
+        let Some(message) = message else {
+            break;
+        };
         match message {
             Message::Barrier(reply) => {
+                if processed > 0 {
+                    published_final = flush_worker_batch(
+                        &source,
+                        &identity,
+                        state_epoch,
+                        &pending,
+                        &admission_failed,
+                        &cancelled,
+                        &state_gate,
+                        publish_observer.as_ref(),
+                        outcome_observer.as_ref(),
+                        &mut completed,
+                        &mut processed,
+                        &mut updates,
+                        &mut receipts,
+                        &mut first_error,
+                    );
+                }
                 let _ = reply.try_send(());
             }
             Message::Enrich(job) => {
                 state_epoch = job.epoch;
+                published_final = false;
                 if cancelled.load(Ordering::Acquire) {
-                    // The queue is closing. No result from these jobs will be
-                    // published, so account for them without a writer request
-                    // per skipped item. The final Failed state is published
-                    // once after the receiver is drained.
+                    if processed > 0 {
+                        flush_worker_batch(
+                            &source,
+                            &identity,
+                            state_epoch,
+                            &pending,
+                            &admission_failed,
+                            &cancelled,
+                            &state_gate,
+                            publish_observer.as_ref(),
+                            outcome_observer.as_ref(),
+                            &mut completed,
+                            &mut processed,
+                            &mut updates,
+                            &mut receipts,
+                            &mut first_error,
+                        );
+                    }
+                    // Keep skipped jobs out of the writer while the receiver
+                    // drains; a single final Failed state follows on close.
+                    if let Some(observer) = &outcome_observer {
+                        observer(
+                            &job.id,
+                            job.revision,
+                            job.epoch,
+                            EnrichmentOutcome::Cancelled,
+                        );
+                    }
                     completed = completed.saturating_add(1);
                     pending.fetch_sub(1, Ordering::AcqRel);
                     continue;
                 }
-                {
-                    let _guard = state_gate.lock().unwrap_or_else(|error| error.into_inner());
-                    let _ = source.set_representation_state_if_provider(
-                        job.epoch,
-                        &identity,
-                        pending_state(
-                            generation,
-                            completed,
-                            pending.load(Ordering::Acquire),
-                            &admission_failed,
-                        ),
-                    );
+                if processed == 0 {
+                    batch_started = Instant::now();
                 }
                 let result = if cancelled.load(Ordering::Acquire) {
-                    Ok(Ok(false))
+                    Ok(Ok(None))
                 } else {
                     catch_unwind(AssertUnwindSafe(|| {
-                        process_job(&source, provider.as_ref(), &identity, job, &cancelled)
+                        process_job(provider.as_ref(), &identity, &job, &cancelled)
                     }))
                 };
+                let mut outcome = EnrichmentOutcome::UnknownReading;
+                let mut update_index = None;
                 match result {
-                    Ok(Ok(_accepted)) => {}
+                    Ok(Ok(Some(representations))) => {
+                        update_index = Some(updates.len());
+                        updates.push(EnrichmentUpdate {
+                            id: job.id.clone(),
+                            revision: job.revision,
+                            epoch: job.epoch,
+                            representations,
+                        });
+                        outcome = EnrichmentOutcome::Added;
+                    }
+                    Ok(Ok(None)) => {
+                        if cancelled.load(Ordering::Acquire) {
+                            outcome = EnrichmentOutcome::Cancelled;
+                        }
+                    }
                     Ok(Err(error)) => {
+                        outcome = error.outcome();
                         first_error.get_or_insert_with(|| error.to_string());
                     }
                     Err(_) => {
+                        outcome = EnrichmentOutcome::ProviderFailed;
                         first_error.get_or_insert_with(|| "provider panicked".to_owned());
                     }
                 }
-                completed = completed.saturating_add(1);
-                let _guard = state_gate.lock().unwrap_or_else(|error| error.into_inner());
-                let remaining = pending.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
-                let state = if remaining == 0 {
-                    final_state(generation, &first_error, &admission_failed, &cancelled)
-                } else {
-                    pending_state(generation, completed, remaining, &admission_failed)
-                };
-                let _ = source.set_representation_state_if_provider(state_epoch, &identity, state);
+                receipts.push(AnalyzedReceipt {
+                    id: job.id,
+                    revision: job.revision,
+                    epoch: job.epoch,
+                    update_index,
+                    outcome,
+                });
+                processed += 1;
+                if processed >= PUBLISH_BATCH_SIZE
+                    || batch_started.elapsed() >= PUBLISH_BATCH_WINDOW
+                    || cancelled.load(Ordering::Acquire)
+                {
+                    published_final = flush_worker_batch(
+                        &source,
+                        &identity,
+                        state_epoch,
+                        &pending,
+                        &admission_failed,
+                        &cancelled,
+                        &state_gate,
+                        publish_observer.as_ref(),
+                        outcome_observer.as_ref(),
+                        &mut completed,
+                        &mut processed,
+                        &mut updates,
+                        &mut receipts,
+                        &mut first_error,
+                    );
+                }
             }
         }
     }
-    let _guard = state_gate.lock().unwrap_or_else(|error| error.into_inner());
+    if processed > 0 {
+        published_final = flush_worker_batch(
+            &source,
+            &identity,
+            state_epoch,
+            &pending,
+            &admission_failed,
+            &cancelled,
+            &state_gate,
+            publish_observer.as_ref(),
+            outcome_observer.as_ref(),
+            &mut completed,
+            &mut processed,
+            &mut updates,
+            &mut receipts,
+            &mut first_error,
+        );
+    }
     let state = final_state(generation, &first_error, &admission_failed, &cancelled);
-    let _ = source.set_representation_state_if_provider(state_epoch, &identity, state.clone());
+    if !published_final || cancelled.load(Ordering::Acquire) {
+        let _guard = state_gate.lock().unwrap_or_else(|error| error.into_inner());
+        let _ = source.set_representation_state_if_provider(state_epoch, &identity, state.clone());
+    }
     state
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_worker_batch(
+    source: &Source,
+    identity: &ProviderIdentity,
+    state_epoch: ProducerEpoch,
+    pending: &AtomicUsize,
+    admission_failed: &AtomicBool,
+    cancelled: &AtomicBool,
+    state_gate: &Mutex<()>,
+    publish_observer: Option<&PublishObserver>,
+    outcome_observer: Option<&OutcomeObserver>,
+    completed: &mut usize,
+    processed: &mut usize,
+    updates: &mut Vec<EnrichmentUpdate>,
+    receipts: &mut Vec<AnalyzedReceipt>,
+    first_error: &mut Option<String>,
+) -> bool {
+    let _guard = state_gate.lock().unwrap_or_else(|error| error.into_inner());
+    let count = std::mem::take(processed);
+    *completed = completed.saturating_add(count);
+    let remaining = pending
+        .fetch_sub(count, Ordering::AcqRel)
+        .saturating_sub(count);
+    let was_cancelled = cancelled.load(Ordering::Acquire);
+    let state = if was_cancelled || remaining == 0 {
+        final_state(
+            identity.generation(),
+            first_error,
+            admission_failed,
+            cancelled,
+        )
+    } else {
+        pending_state(
+            identity.generation(),
+            *completed,
+            remaining,
+            admission_failed,
+        )
+    };
+    let batch = if was_cancelled {
+        updates.clear();
+        Vec::new()
+    } else {
+        std::mem::take(updates)
+    };
+    let item_count = batch.len();
+    let writer_started = Instant::now();
+    let result = source.publish_enrichment_batch_if_current(batch, state_epoch, identity, state);
+    if let Some(observer) = publish_observer {
+        observer(writer_started.elapsed(), item_count);
+    }
+    if let Some(observer) = outcome_observer {
+        for receipt in std::mem::take(receipts) {
+            let outcome = if was_cancelled {
+                EnrichmentOutcome::Cancelled
+            } else if let Some(index) = receipt.update_index {
+                match &result {
+                    Ok(accepted) if accepted.get(index) == Some(&true) => EnrichmentOutcome::Added,
+                    Ok(_) => EnrichmentOutcome::Stale,
+                    Err(EngineError::Store(
+                        crate::store::StoreError::BatchTooLarge { .. }
+                        | crate::store::StoreError::TooManyRepresentations { .. },
+                    )) => EnrichmentOutcome::Limited,
+                    Err(_) => EnrichmentOutcome::RegistrationRejected,
+                }
+            } else {
+                receipt.outcome
+            };
+            observer(&receipt.id, receipt.revision, receipt.epoch, outcome);
+        }
+    } else {
+        receipts.clear();
+    }
+    if let Err(error) = result {
+        first_error.get_or_insert_with(|| error.to_string());
+        let failed = if remaining == 0 {
+            final_state(
+                identity.generation(),
+                first_error,
+                admission_failed,
+                cancelled,
+            )
+        } else {
+            pending_state(
+                identity.generation(),
+                *completed,
+                remaining,
+                admission_failed,
+            )
+        };
+        let _ = source.set_representation_state_if_provider(state_epoch, identity, failed);
+    }
+    remaining == 0
 }
 
 fn final_state(
@@ -603,18 +943,17 @@ fn pending_state(
 }
 
 fn process_job(
-    source: &Source,
     provider: &dyn RepresentationProvider,
     identity: &ProviderIdentity,
-    job: Job,
+    job: &Job,
     cancelled: &AtomicBool,
-) -> Result<bool, WorkError> {
+) -> Result<Option<Vec<RepresentationInput>>, WorkError> {
     let mut output = Vec::new();
     let remaining = MAX_REPRESENTATIONS_PER_ITEM.saturating_sub(job.item.representations().len());
     for field in job.item.fields() {
         for (value_index, text) in field.values().iter().enumerate() {
             if cancelled.load(Ordering::Acquire) {
-                return Ok(false);
+                return Ok(None);
             }
             let candidate = CandidateText::for_item(&job.id, field.id(), value_index, text);
             let representations = provider.representations(candidate)?;
@@ -631,26 +970,36 @@ fn process_job(
         }
     }
     if output.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     if cancelled.load(Ordering::Acquire) {
-        return Ok(false);
+        return Ok(None);
     }
-    source
-        .upsert_representations_if_current(&job.id, job.revision, job.epoch, identity, output)
-        .map_err(WorkError::Engine)
+    Ok(Some(output))
 }
 
 #[derive(Debug, Error)]
 enum WorkError {
-    #[error(transparent)]
-    Engine(#[from] EngineError),
     #[error(transparent)]
     Representation(#[from] RepresentationError),
     #[error("provider returned more than eight representations for one item")]
     TooManyRepresentations,
     #[error("provider returned a representation from another provider generation")]
     WrongProvider,
+}
+
+impl WorkError {
+    fn outcome(&self) -> EnrichmentOutcome {
+        match self {
+            Self::TooManyRepresentations
+            | Self::Representation(
+                RepresentationError::TextTooLong { .. }
+                | RepresentationError::TooManyOrigins { .. }
+                | RepresentationError::CostTooHigh { .. },
+            ) => EnrichmentOutcome::Limited,
+            Self::Representation(_) | Self::WrongProvider => EnrichmentOutcome::ProviderFailed,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -770,6 +1119,54 @@ mod tests {
         }
     }
 
+    struct MixedOutcomeProvider {
+        identity: ProviderIdentity,
+    }
+
+    impl MixedOutcomeProvider {
+        fn new() -> Self {
+            Self {
+                identity: ProviderIdentity::new("mixed-fixture", "1", 41).expect("identity"),
+            }
+        }
+    }
+
+    impl RepresentationProvider for MixedOutcomeProvider {
+        fn identity(&self) -> &ProviderIdentity {
+            &self.identity
+        }
+
+        fn representations(
+            &self,
+            candidate: CandidateText<'_>,
+        ) -> Result<Vec<RepresentationInput>, RepresentationError> {
+            let key = candidate.item_id().expect("item ID").key();
+            if key == "unknown" {
+                return Ok(Vec::new());
+            }
+            if key == "failed" {
+                return Err(RepresentationError::ProviderFailure {
+                    provider: "mixed-fixture".to_owned(),
+                    message: "injected failure".to_owned(),
+                });
+            }
+            let reading = "shoukakinaika";
+            Ok(vec![RepresentationInput::new(
+                RepresentationKind::ReadingRomaji,
+                reading,
+                vec![OriginSpan::new(
+                    candidate.field_id().clone(),
+                    candidate.value_index(),
+                    0..candidate.text().len(),
+                    0..reading.len(),
+                )],
+                self.identity.clone(),
+                Confidence::CERTAIN,
+                4,
+            )])
+        }
+    }
+
     fn setup() -> (Engine, Source) {
         let engine = Engine::new(EngineConfig::default(), LiteralOnly).expect("engine");
         let source = engine.create_source("files").expect("source");
@@ -781,6 +1178,170 @@ mod tests {
         Item::new("digestive")
             .field("stem", "消化器内科")
             .field("path", "Documents/消化器内科.txt")
+    }
+
+    fn reading_update(
+        source: &Source,
+        item: &Item,
+        revision: ItemRevision,
+        epoch: ProducerEpoch,
+        provider: &ReadingProvider,
+    ) -> EnrichmentUpdate {
+        let id = ItemId::new(source.id().clone(), item.key().to_os_string());
+        let field = &item.fields()[0];
+        let candidate = CandidateText::for_item(&id, field.id(), 0, &field.values()[0]);
+        let representations = provider.representations(candidate).expect("reading");
+        EnrichmentUpdate {
+            id,
+            revision,
+            epoch,
+            representations,
+        }
+    }
+
+    #[test]
+    fn batched_reading_commit_rejects_a_deleted_ticket_without_losing_a_current_one() {
+        let (engine, source) = setup();
+        engine.set_query("shoukakinaika").expect("query");
+        let provider = ReadingProvider::new(31, None, vec!["shoukakinaika"]);
+        source
+            .set_representation_provider(
+                provider.identity(),
+                RepresentationState::Ready { generation: 31 },
+            )
+            .expect("provider");
+        let stale = Item::new("stale").field("stem", "消化器内科");
+        let current = Item::new("current").field("stem", "消化器内科");
+        let (_, stale_revision) = source
+            .upsert_with_item_revision(stale.clone())
+            .expect("stale original");
+        let (_, current_revision) = source
+            .upsert_with_item_revision(current.clone())
+            .expect("current original");
+        let epoch = source.producer().epoch();
+        source.remove("stale").expect("delete stale original");
+        let accepted = source
+            .publish_enrichment_batch_if_current(
+                vec![
+                    reading_update(&source, &stale, stale_revision, epoch, &provider),
+                    reading_update(&source, &current, current_revision, epoch, &provider),
+                    reading_update(&source, &current, current_revision, epoch, &provider),
+                ],
+                epoch,
+                provider.identity(),
+                RepresentationState::Ready { generation: 31 },
+            )
+            .expect("batch");
+        assert_eq!(accepted, vec![false, true, false]);
+        wait_until(&engine, |snapshot| {
+            snapshot
+                .results()
+                .iter()
+                .any(|result| result.item_id().key() == "current")
+                && !snapshot
+                    .results()
+                    .iter()
+                    .any(|result| result.item_id().key() == "stale")
+                && snapshot
+                    .representation_states()
+                    .iter()
+                    .any(|(_, state)| *state == RepresentationState::Ready { generation: 31 })
+        });
+    }
+
+    #[test]
+    fn reading_batch_respects_a_store_configured_for_one_mutation_at_a_time() {
+        let mut config = EngineConfig::default();
+        config.store_limits.max_batch_mutations = 1;
+        let engine = Engine::new(config, LiteralOnly).expect("engine");
+        let source = engine.create_source("files").expect("source");
+        source.set_state(SourceState::Ready).expect("source state");
+        engine.set_query("shoukakinaika").expect("query");
+        let provider = ReadingProvider::new(32, None, vec!["shoukakinaika"]);
+        source
+            .set_representation_provider(
+                provider.identity(),
+                RepresentationState::Ready { generation: 32 },
+            )
+            .expect("provider");
+        let first = Item::new("first").field("stem", "消化器内科");
+        let second = Item::new("second").field("stem", "消化器内科");
+        let (_, first_revision) = source
+            .upsert_with_item_revision(first.clone())
+            .expect("first original");
+        let (_, second_revision) = source
+            .upsert_with_item_revision(second.clone())
+            .expect("second original");
+        let epoch = source.producer().epoch();
+        let accepted = source
+            .publish_enrichment_batch_if_current(
+                vec![
+                    reading_update(&source, &first, first_revision, epoch, &provider),
+                    reading_update(&source, &second, second_revision, epoch, &provider),
+                ],
+                epoch,
+                provider.identity(),
+                RepresentationState::Ready { generation: 32 },
+            )
+            .expect("batch");
+        assert_eq!(accepted, vec![true, true]);
+        wait_until(&engine, |snapshot| snapshot.results().len() == 2);
+    }
+
+    #[test]
+    fn ticket_outcomes_separate_added_unknown_and_provider_failure() {
+        let (engine, source) = setup();
+        engine.set_query("shoukakinaika").expect("query");
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&outcomes);
+        let queue = EnrichmentQueue::new_with_outcome_observer(
+            source,
+            MixedOutcomeProvider::new(),
+            move |id, _, _, outcome| {
+                captured
+                    .lock()
+                    .expect("outcomes")
+                    .push((id.key().to_string_lossy().into_owned(), outcome));
+            },
+        )
+        .expect("queue");
+        queue
+            .publish_original(&Item::new("good").field("stem", "消化器内科"))
+            .expect("good original");
+        queue
+            .publish_original(&Item::new("unknown").field("stem", "消化器内科"))
+            .expect("unknown original");
+        queue
+            .publish_original(&Item::new("failed").field("stem", "failed"))
+            .expect("failed original");
+        assert!(queue.flush(Duration::from_secs(3)).expect("flush"));
+        assert_eq!(
+            *outcomes.lock().expect("outcomes"),
+            vec![
+                ("good".to_owned(), EnrichmentOutcome::Added),
+                ("unknown".to_owned(), EnrichmentOutcome::UnknownReading),
+                ("failed".to_owned(), EnrichmentOutcome::ProviderFailed),
+            ]
+        );
+        let final_state = queue.shutdown_report().expect("shutdown");
+        assert!(matches!(final_state, RepresentationState::Failed { .. }));
+        wait_until(&engine, |snapshot| {
+            snapshot
+                .results()
+                .iter()
+                .any(|result| result.item_id().key() == "good")
+                && !snapshot
+                    .results()
+                    .iter()
+                    .any(|result| result.item_id().key() == "unknown")
+        });
+        engine.set_query("failed").expect("literal query");
+        wait_until(&engine, |snapshot| {
+            snapshot
+                .results()
+                .iter()
+                .any(|result| result.item_id().key() == "failed")
+        });
     }
 
     fn wait_until(engine: &Engine, condition: impl Fn(&crate::model::Snapshot) -> bool) {
@@ -1214,9 +1775,12 @@ mod tests {
     fn provider_overflow_fails_enrichment_but_keeps_original_fields() {
         let (engine, source) = setup();
         engine.set_query("消化器").expect("query");
-        let queue = EnrichmentQueue::new(
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&outcomes);
+        let queue = EnrichmentQueue::new_with_outcome_observer(
             source,
             ReadingProvider::new(7, None, vec!["shoukakinaika"; 9]),
+            move |_, _, _, outcome| captured.lock().expect("outcomes").push(outcome),
         )
         .expect("queue");
         let receipt = queue.publish_original(&candidate()).expect("original");
@@ -1230,6 +1794,10 @@ mod tests {
                     matches!(state, RepresentationState::Failed { generation: 7, .. })
                 })
         });
+        assert_eq!(
+            *outcomes.lock().expect("outcomes"),
+            vec![EnrichmentOutcome::Limited]
+        );
         queue.shutdown().expect("queue shutdown");
         engine.shutdown().expect("engine shutdown");
     }
@@ -1237,7 +1805,8 @@ mod tests {
     #[test]
     fn queue_saturation_keeps_original_revision_ticket_for_retry() {
         let (engine, source) = setup();
-        // Admitting 1,024 jobs also publishes per-job state to the engine.
+        // Admitting 1,024 jobs samples Building state at the queue's batch
+        // boundaries while keeping the provider blocked.
         // Keep this worker blocked until the queue is filled on slow debug
         // builds instead of letting the fixture's usual 3 s timeout drain it.
         let gate = Gate::with_block_timeout(Duration::from_secs(60));
