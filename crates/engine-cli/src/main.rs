@@ -17,7 +17,7 @@ use kasane_engine::{
     Expansion, ExpansionError, Item, ItemId, ItemRevision, JapaneseExpander, PendingQuery,
     ProviderIdentity, QueryRevision, RepresentationError, RepresentationInput,
     RepresentationProvider, RepresentationState, RomanKanaExpander, RustMigemo, SearchProfile,
-    SearchResult, Snapshot, Source, SourceId, SourceState, TypoExpanding,
+    SearchResult, Snapshot, Source, SourceId, SourceState, TypoConfig, TypoExpanding,
 };
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
@@ -138,6 +138,7 @@ fn cli_engine_config() -> EngineConfig {
             .field_cost(NAME_FIELD, 2)
             .field_cost(PATH_FIELD, 8)
             .protect_original_exact(STEM_FIELD)
+            .romaji_typo(TypoConfig::default())
             .default_field_cost(8),
         ..EngineConfig::default()
     }
@@ -1689,7 +1690,9 @@ impl ConditionalEventHandler for AcceptHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kasane_engine::{InterpretationKind, LiteralOnly, StaticExpander};
+    use kasane_engine::{
+        InterpretationKind, LiteralOnly, MatchQuality, StaticExpander, TypoOperation,
+    };
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -1902,6 +1905,138 @@ mod tests {
         assert_eq!(target.field_value(STEM_FIELD, 0), Some("たみっち"));
 
         engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
+    fn actual_provider_key_paths_correct_typos_without_crossing_short_or_protected_spans() {
+        let provider = reading::JapaneseReadingProvider::new().expect("IPADIC provider");
+        let field = kasane_engine::FieldId::new(STEM_FIELD);
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("dictionary-free CLI profile");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        source
+            .set_representation_provider(
+                provider.identity(),
+                RepresentationState::Ready {
+                    generation: provider.identity().generation(),
+                },
+            )
+            .expect("reading provider state");
+        let mut batch = Batch::new();
+        for (key, stem) in [
+            ("common", "今回"),
+            ("medical", "消化器内科"),
+            ("person", "山田太郎"),
+            ("mixed", "東京CT"),
+            ("dose", "今回2mg"),
+            ("symbol", "今回+C++"),
+        ] {
+            let mut item = Item::new(key)
+                .field(STEM_FIELD, stem)
+                .field(PATH_FIELD, format!("fixture/{stem}.txt"));
+            for representation in provider
+                .representations(CandidateText::new(&field, 0, stem))
+                .expect("provider representations")
+            {
+                item = item.representation(representation);
+            }
+            batch = batch.upsert(item);
+        }
+        batch = batch
+            .upsert(Item::new("near-dose").field(STEM_FIELD, "今回20mg"))
+            .upsert(Item::new("near-symbol").field(STEM_FIELD, "今回+C"))
+            .upsert(Item::new("short-kana").field(STEM_FIELD, "と"))
+            .upsert(Item::new("to-exact").field(STEM_FIELD, "to"))
+            .upsert(Item::new("english-exact").field(STEM_FIELD, "yamadataroux"));
+        source.apply_batch(batch).expect("fixed corpus");
+        source.set_state(SourceState::Ready).expect("ready corpus");
+
+        let complete = |query: &str| {
+            let revision = engine.set_query(query).expect("query");
+            wait_until(|| {
+                engine.latest_snapshot().is_ok_and(|snapshot| {
+                    snapshot.query_revision() == revision
+                        && snapshot.coverage() == Coverage::Complete
+                })
+            });
+            let snapshot = engine.latest_snapshot().expect("complete snapshot");
+            assert!(snapshot.limitations().is_empty(), "query {query}");
+            snapshot
+        };
+        fn target<'a>(snapshot: &'a Snapshot, key: &str) -> Option<&'a SearchResult> {
+            snapshot
+                .results()
+                .iter()
+                .find(|result| result.item_id().key_utf8() == Some(key))
+        }
+
+        let omitted = complete("shkakinaika");
+        let medical = target(&omitted, "medical").expect("vowel omission reaches medical");
+        assert_eq!(medical.evidence()[0].quality(), MatchQuality::Corrected);
+        assert!(
+            medical.evidence()[0]
+                .typo_steps()
+                .iter()
+                .any(|step| step.operation == TypoOperation::InternalVowelRunOmission)
+        );
+        assert_eq!(
+            medical.highlights()[0].byte_range(),
+            &(0.."消化器内科".len())
+        );
+
+        for (query, operation) in [
+            ("yamadataroux", TypoOperation::Insertion),
+            ("yamadatarpu", TypoOperation::Substitution),
+            ("yamadatraou", TypoOperation::AdjacentTransposition),
+            ("yamadattarou", TypoOperation::DuplicateInput),
+        ] {
+            let snapshot = complete(query);
+            let person = target(&snapshot, "person").expect("typing correction reaches person");
+            assert_eq!(
+                person.evidence()[0].quality(),
+                MatchQuality::Corrected,
+                "{query}"
+            );
+            assert!(
+                person.evidence()[0]
+                    .typo_steps()
+                    .iter()
+                    .any(|step| step.operation == operation),
+                "{query}"
+            );
+        }
+        let english = complete("yamadataroux");
+        assert_eq!(
+            english.results()[0].item_id().key_utf8(),
+            Some("english-exact")
+        );
+
+        let mixed = complete("toukyouCT");
+        assert!(target(&mixed, "mixed").is_some());
+        for query in ["ko", "こん"] {
+            let snapshot = complete(query);
+            assert!(target(&snapshot, "common").is_some(), "{query}");
+            let diagnosis = engine
+                .diagnose_candidate(
+                    &ItemId::new(source.id().clone(), "common"),
+                    snapshot.query_revision(),
+                )
+                .expect("indexed reading candidate");
+            assert_eq!(diagnosis.priority_at_query_start, Some(true), "{query}");
+        }
+        let short = complete("shk");
+        assert!(target(&short, "medical").is_none());
+        let two_letters = complete("to");
+        assert!(target(&two_letters, "short-kana").is_none());
+        assert_eq!(
+            two_letters.results()[0].item_id().key_utf8(),
+            Some("to-exact")
+        );
+        let dose = complete("2mg");
+        assert!(target(&dose, "near-dose").is_none());
+        let symbol = complete("C++");
+        assert!(target(&symbol, "near-symbol").is_none());
+        engine.shutdown().expect("shutdown");
     }
 
     #[test]
@@ -2134,12 +2269,13 @@ mod tests {
             .set_representation_state(RepresentationState::Ready { generation: 1 })
             .expect("readings ready");
         wait_until(|| {
-            shared
-                .lock()
-                .view
-                .candidates
-                .iter()
-                .any(|candidate| candidate.path == Path::new("今回.txt"))
+            let state = shared.lock();
+            state.view.reading_pending == 0
+                && state
+                    .view
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.path == Path::new("今回.txt"))
         });
         assert!(!shared.render("konkai").contains("readings…"));
 

@@ -42,7 +42,10 @@ pub use representation::{
     RepresentationError, RepresentationInput, RepresentationKind, RepresentationLimits,
     RepresentationProvider, validate_representation,
 };
-pub use romaji::{RomajiTable, RomajiTableBuilder, RomajiTableError};
+pub use romaji::{
+    RomajiConversionSpan, RomajiTable, RomajiTableBuilder, RomajiTableError, RomanizedReading,
+    romanize_standard_reading,
+};
 pub use runtime::{
     CandidateCounterfactual, CandidateCounterfactualDiagnostic, CandidateDiagnostic,
     CandidateEvaluation, CandidateProbeOutcome, CandidateSurface, CandidateTermDiagnostic,

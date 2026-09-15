@@ -920,6 +920,53 @@ impl QueryGraph {
         &self.edges[state.first_edge..state.first_edge + state.edge_count]
     }
 
+    /// Bounded complete kana paths for first-stage index hints. This does not
+    /// constrain the matcher: paths missed by the visit budget still run in
+    /// the full scan. The compiled trie shares prefixes, so avoid rebuilding
+    /// every dictionary path just to schedule early candidates.
+    pub(crate) fn priority_kana_paths(&self, max_paths: usize) -> Vec<String> {
+        let mut result = Vec::new();
+        let mut path = String::new();
+        let mut visited = 0;
+        self.collect_priority_kana_paths(0, 0, &mut path, &mut result, max_paths, &mut visited);
+        result
+    }
+
+    fn collect_priority_kana_paths(
+        &self,
+        state: usize,
+        depth: usize,
+        path: &mut String,
+        result: &mut Vec<String>,
+        max_paths: usize,
+        visited: &mut usize,
+    ) {
+        const MAX_VISITED_STATES: usize = 256;
+        const MAX_PATH_CHARS: usize = 64;
+        if *visited == MAX_VISITED_STATES || result.len() == max_paths {
+            return;
+        }
+        *visited += 1;
+        if self.states[state]
+            .accepting
+            .is_some_and(|accepted| accepted.kind == InterpretationKind::Kana)
+            && !path.is_empty()
+        {
+            result.push(path.clone());
+        }
+        if depth == MAX_PATH_CHARS {
+            return;
+        }
+        for edge in self.outgoing(state) {
+            if *visited == MAX_VISITED_STATES || result.len() == max_paths {
+                break;
+            }
+            path.push(edge.ch);
+            self.collect_priority_kana_paths(edge.to, depth + 1, path, result, max_paths, visited);
+            path.pop();
+        }
+    }
+
     pub(crate) fn single_path(&self) -> Option<&[char]> {
         self.single_path.as_deref()
     }

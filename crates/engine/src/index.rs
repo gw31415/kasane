@@ -15,7 +15,9 @@ use crate::store::{PreparedItem, StoreChange};
 
 const PRIORITY_LIMIT: usize = 512;
 const EXACT_STAGE_LIMIT: usize = 256;
+const READING_EXACT_STAGE_LIMIT: usize = 288;
 const PREFIX_STAGE_LIMIT: usize = 320;
+const READING_PREFIX_STAGE_LIMIT: usize = 352;
 const BOUNDARY_STAGE_LIMIT: usize = 384;
 const CONSONANT_STAGE_LIMIT: usize = 416;
 const CHARACTER_STAGE_LIMIT: usize = 448;
@@ -36,6 +38,8 @@ pub(crate) struct CandidateIndex {
     characters: BTreeMap<char, BTreeSet<u32>>,
     original_stems: BTreeMap<String, BTreeSet<u32>>,
     normalized_stems: BTreeMap<String, BTreeSet<u32>>,
+    reading_kana: BTreeMap<String, BTreeSet<u32>>,
+    reading_romaji: BTreeMap<String, BTreeSet<u32>>,
     boundary_signatures: BTreeMap<String, BTreeSet<u32>>,
     consonant_signatures: BTreeMap<String, BTreeSet<u32>>,
     bigrams: BTreeMap<[char; 2], BTreeSet<u32>>,
@@ -49,6 +53,8 @@ struct IndexedEntry {
     characters: BTreeSet<char>,
     original_stems: BTreeSet<String>,
     normalized_stems: BTreeSet<String>,
+    reading_kana: BTreeSet<String>,
+    reading_romaji: BTreeSet<String>,
     boundary_signatures: BTreeSet<String>,
     consonant_signatures: BTreeSet<String>,
     bigrams: BTreeSet<[char; 2]>,
@@ -80,6 +86,8 @@ impl CandidateIndex {
             for keys in [
                 &entry.original_stems,
                 &entry.normalized_stems,
+                &entry.reading_kana,
+                &entry.reading_romaji,
                 &entry.boundary_signatures,
                 &entry.consonant_signatures,
             ] {
@@ -90,6 +98,8 @@ impl CandidateIndex {
         add_posting_memory(&self.characters, memory, |_| 0);
         add_posting_memory(&self.original_stems, memory, String::capacity);
         add_posting_memory(&self.normalized_stems, memory, String::capacity);
+        add_posting_memory(&self.reading_kana, memory, String::capacity);
+        add_posting_memory(&self.reading_romaji, memory, String::capacity);
         add_posting_memory(&self.boundary_signatures, memory, String::capacity);
         add_posting_memory(&self.consonant_signatures, memory, String::capacity);
         add_posting_memory(&self.bigrams, memory, |_| 0);
@@ -117,6 +127,27 @@ impl CandidateIndex {
     pub(crate) fn priority_ids(&self, program: &QueryProgram) -> Vec<ItemId> {
         let mut selected = Vec::new();
         let mut seen = BTreeSet::new();
+        let kana_queries = if self.reading_kana.is_empty() {
+            Vec::new()
+        } else {
+            program
+                .terms()
+                .iter()
+                .map(|term| {
+                    let mut paths = term.graph.priority_kana_paths(8);
+                    if !term.normalized.is_empty()
+                        && term
+                            .normalized
+                            .chars()
+                            .all(|ch| matches!(ch as u32, 0x3041..=0x3096))
+                        && !paths.iter().any(|path| path == term.normalized.as_ref())
+                    {
+                        paths.push(term.normalized.to_string());
+                    }
+                    paths
+                })
+                .collect::<Vec<_>>()
+        };
 
         for term in program.terms() {
             if let Some(ids) = self.original_stems.get(&term.original) {
@@ -140,6 +171,36 @@ impl CandidateIndex {
                 );
             }
         }
+        for term in program.terms() {
+            if !term.normalized.is_empty()
+                && term
+                    .normalized
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphabetic())
+                && let Some(ids) = self.reading_romaji.get(term.normalized.as_ref())
+            {
+                append(
+                    ids,
+                    &self.slots,
+                    &mut selected,
+                    &mut seen,
+                    READING_EXACT_STAGE_LIMIT,
+                );
+            }
+        }
+        for paths in &kana_queries {
+            for path in paths {
+                if let Some(ids) = self.reading_kana.get(path) {
+                    append(
+                        ids,
+                        &self.slots,
+                        &mut selected,
+                        &mut seen,
+                        READING_EXACT_STAGE_LIMIT,
+                    );
+                }
+            }
+        }
 
         // Prefixes are useful while the user is still typing. A BTreeMap
         // range visits only stems near the query prefix.
@@ -152,6 +213,35 @@ impl CandidateIndex {
                 &mut seen,
                 PREFIX_STAGE_LIMIT,
             );
+        }
+        for term in program.terms() {
+            if term.normalized.len() >= 2
+                && term
+                    .normalized
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphabetic())
+            {
+                append_prefix(
+                    &self.reading_romaji,
+                    term.normalized.as_ref(),
+                    &self.slots,
+                    &mut selected,
+                    &mut seen,
+                    READING_PREFIX_STAGE_LIMIT,
+                );
+            }
+        }
+        for paths in &kana_queries {
+            for path in paths {
+                append_prefix(
+                    &self.reading_kana,
+                    path,
+                    &self.slots,
+                    &mut selected,
+                    &mut seen,
+                    READING_PREFIX_STAGE_LIMIT,
+                );
+            }
         }
 
         // Boundary signatures favor acronym-like input at source word and
@@ -274,6 +364,8 @@ impl CandidateIndex {
             characters: BTreeSet::new(),
             original_stems: BTreeSet::new(),
             normalized_stems: BTreeSet::new(),
+            reading_kana: BTreeSet::new(),
+            reading_romaji: BTreeSet::new(),
             boundary_signatures: BTreeSet::new(),
             consonant_signatures: BTreeSet::new(),
             bigrams: BTreeSet::new(),
@@ -339,17 +431,25 @@ impl CandidateIndex {
                 &mut entry.characters,
                 representation.text.chars.iter().map(|prepared| prepared.ch),
             );
-            if representation.kind == RepresentationKind::ReadingRomaji
-                && entry.consonant_signatures.len() < MAX_CONSONANT_SIGNATURES_PER_ITEM
-            {
+            if matches!(
+                representation.kind,
+                RepresentationKind::ReadingKana | RepresentationKind::ReadingRomaji
+            ) {
                 let text: String = representation
                     .text
                     .chars
                     .iter()
                     .map(|prepared| prepared.ch)
                     .collect();
-                if let Some(key) = consonant_key(&text) {
-                    entry.consonant_signatures.insert(key);
+                if representation.kind == RepresentationKind::ReadingKana {
+                    entry.reading_kana.insert(text);
+                } else {
+                    if entry.consonant_signatures.len() < MAX_CONSONANT_SIGNATURES_PER_ITEM
+                        && let Some(key) = consonant_key(&text)
+                    {
+                        entry.consonant_signatures.insert(key);
+                    }
+                    entry.reading_romaji.insert(text);
                 }
             }
         }
@@ -365,6 +465,18 @@ impl CandidateIndex {
         for stem in &entry.normalized_stems {
             self.normalized_stems
                 .entry(stem.clone())
+                .or_default()
+                .insert(slot);
+        }
+        for reading in &entry.reading_kana {
+            self.reading_kana
+                .entry(reading.clone())
+                .or_default()
+                .insert(slot);
+        }
+        for reading in &entry.reading_romaji {
+            self.reading_romaji
+                .entry(reading.clone())
                 .or_default()
                 .insert(slot);
         }
@@ -403,6 +515,12 @@ impl CandidateIndex {
         }
         for stem in entry.normalized_stems {
             remove_posting(&mut self.normalized_stems, &stem, entry.slot);
+        }
+        for reading in entry.reading_kana {
+            remove_posting(&mut self.reading_kana, &reading, entry.slot);
+        }
+        for reading in entry.reading_romaji {
+            remove_posting(&mut self.reading_romaji, &reading, entry.slot);
         }
         for signature in entry.boundary_signatures {
             remove_posting(&mut self.boundary_signatures, &signature, entry.slot);
@@ -656,6 +774,97 @@ mod tests {
             candidate_recall_at(&index, &acronym, &["acronym"], 20),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn reading_exact_and_prefix_postings_follow_provider_updates_and_deletion() {
+        let stem = "今回";
+        let provider = ProviderIdentity::new("fixture", "1", 1).expect("provider");
+        let reading = |kind, text: &str| {
+            RepresentationInput::new(
+                kind,
+                text,
+                vec![OriginSpan::new(
+                    FieldId::new("stem"),
+                    0,
+                    0..stem.len(),
+                    0..text.len(),
+                )],
+                provider.clone(),
+                Confidence::CERTAIN,
+                0,
+            )
+        };
+        let (mut store, source, epoch, mut index) = fixture([
+            Item::new("reading")
+                .field("stem", stem)
+                .representation(reading(RepresentationKind::ReadingKana, "こんかい"))
+                .representation(reading(RepresentationKind::ReadingRomaji, "konkai")),
+            Item::new("english").field("path", "unrelated.txt"),
+        ]);
+        let compiler = QueryCompiler::new(StaticExpander::new().with(
+            "konkai",
+            "こんかい",
+            InterpretationKind::Kana,
+        ));
+        let full = compiler.compile("konkai").expect("romaji query");
+        let short = compiler.compile("ko").expect("short romaji prefix");
+        let kana = compiler.compile("こん").expect("kana prefix");
+        assert_eq!(
+            index.reading_kana.get("こんかい").map(BTreeSet::len),
+            Some(1)
+        );
+        assert_eq!(
+            index.reading_romaji.get("konkai").map(BTreeSet::len),
+            Some(1)
+        );
+        for query in [&full, &short, &kana] {
+            assert_eq!(index.priority_ids(query)[0].key_utf8(), Some("reading"));
+            assert_eq!(candidate_recall_at(&index, query, &["reading"], 20), (1, 1));
+        }
+
+        let changed = store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(
+                    Item::new("reading")
+                        .field("stem", stem)
+                        .representation(reading(RepresentationKind::ReadingKana, "きょう"))
+                        .representation(reading(RepresentationKind::ReadingRomaji, "kyou")),
+                ),
+                Normalization::default(),
+            )
+            .expect("provider reading update");
+        index.apply_change(&changed);
+        assert!(!index.reading_kana.contains_key("こんかい"));
+        assert!(!index.reading_romaji.contains_key("konkai"));
+        assert!(
+            index
+                .reading_romaji
+                .keys()
+                .all(|key| !key.starts_with("ko"))
+        );
+        let new_query = compiler.compile("ky").expect("new prefix");
+        assert_eq!(
+            index.priority_ids(&new_query)[0].key_utf8(),
+            Some("reading")
+        );
+
+        let removed = store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().remove("reading"),
+                Normalization::default(),
+            )
+            .expect("delete reading");
+        index.apply_change(&removed);
+        assert!(index.priority_ids(&new_query).is_empty());
+        assert!(!index.reading_kana.contains_key("きょう"));
+        assert!(!index.reading_romaji.contains_key("kyou"));
     }
 
     #[test]

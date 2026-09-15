@@ -544,10 +544,20 @@ mod tests {
         released: bool,
     }
 
-    #[derive(Clone, Default)]
-    struct Gate(Arc<(Mutex<GateState>, Condvar)>);
+    #[derive(Clone)]
+    struct Gate(Arc<(Mutex<GateState>, Condvar)>, Duration);
+
+    impl Default for Gate {
+        fn default() -> Self {
+            Self(Arc::default(), Duration::from_secs(3))
+        }
+    }
 
     impl Gate {
+        fn with_block_timeout(timeout: Duration) -> Self {
+            Self(Arc::default(), timeout)
+        }
+
         fn wait_started(&self) {
             let (lock, signal) = &*self.0;
             let guard = lock.lock().expect("gate lock");
@@ -570,7 +580,7 @@ mod tests {
             guard.started = true;
             signal.notify_all();
             let (guard_after, _) = signal
-                .wait_timeout_while(guard, Duration::from_secs(3), |state| !state.released)
+                .wait_timeout_while(guard, self.1, |state| !state.released)
                 .expect("gate wait");
             guard = guard_after;
             if guard.released {
@@ -1101,7 +1111,10 @@ mod tests {
     #[test]
     fn queue_saturation_keeps_original_revision_ticket_for_retry() {
         let (engine, source) = setup();
-        let gate = Gate::default();
+        // Admitting 1,024 jobs also publishes per-job state to the engine.
+        // Keep this worker blocked until the queue is filled on slow debug
+        // builds instead of letting the fixture's usual 3 s timeout drain it.
+        let gate = Gate::with_block_timeout(Duration::from_secs(60));
         let queue = EnrichmentQueue::new(
             source,
             ReadingProvider::new(7, Some(gate.clone()), vec!["shoukakinaika"]),
@@ -1140,7 +1153,7 @@ mod tests {
             })
         });
         gate.release();
-        assert!(queue.flush(Duration::from_secs(3)).expect("flush"));
+        assert!(queue.flush(Duration::from_secs(30)).expect("flush"));
         queue
             .enqueue_registered(
                 &overflow,
@@ -1149,7 +1162,7 @@ mod tests {
                 receipt.producer_epoch,
             )
             .expect("retry using receipt");
-        assert!(queue.flush(Duration::from_secs(3)).expect("flush retry"));
+        assert!(queue.flush(Duration::from_secs(30)).expect("flush retry"));
         queue.shutdown().expect("queue shutdown");
         engine.shutdown().expect("engine shutdown");
     }

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use thiserror::Error;
@@ -101,6 +102,77 @@ impl RomajiTable {
             visit,
         )
     }
+}
+
+/// One standard IME spelling of a candidate reading. The spans map each
+/// romanized chunk to the kana bytes that produced it; callers can compose
+/// them with the reading provider's kana-to-original provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RomanizedReading {
+    text: String,
+    spans: Vec<RomajiConversionSpan>,
+}
+
+impl RomanizedReading {
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    #[must_use]
+    pub fn spans(&self) -> &[RomajiConversionSpan] {
+        &self.spans
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RomajiConversionSpan {
+    reading_byte_range: Range<usize>,
+    roman_byte_range: Range<usize>,
+}
+
+impl RomajiConversionSpan {
+    #[must_use]
+    pub const fn reading_byte_range(&self) -> &Range<usize> {
+        &self.reading_byte_range
+    }
+
+    #[must_use]
+    pub const fn roman_byte_range(&self) -> &Range<usize> {
+        &self.roman_byte_range
+    }
+}
+
+/// Produce at most two complete spellings from the embedded standard IME
+/// rules: an IME-style path (`si`, `ti`) and a conventional path (`shi`,
+/// `chi`). Unknown kana, digits, punctuation, and long marks without an
+/// alphabetic key are left to the original or kana search routes. This does
+/// not enumerate the Cartesian product of every rule alternative.
+#[must_use]
+pub fn romanize_standard_reading(reading: &str) -> Vec<RomanizedReading> {
+    let mut has_kana = false;
+    for ch in reading.chars() {
+        if is_hiragana(ch) {
+            has_kana = true;
+        } else if !ch.is_ascii_alphabetic() {
+            return Vec::new();
+        }
+    }
+    if !has_kana {
+        return Vec::new();
+    }
+    let index = STANDARD_REVERSE.get_or_init(ReverseIndex::build);
+    let mut result = Vec::with_capacity(2);
+    for style in [RomanizationStyle::Ime, RomanizationStyle::Conventional] {
+        if let Some(variant) = romanize_with_style(reading, index, style)
+            && !result
+                .iter()
+                .any(|known: &RomanizedReading| known.text == variant.text)
+        {
+            result.push(variant);
+        }
+    }
+    result
 }
 
 /// Builds a romaji table without imposing a configuration-file format.
@@ -803,6 +875,223 @@ const STANDARD_RULES: &[(&str, &str, usize)] = &[
     ("whe", "うぇ", 0), ("who", "うぉ", 0),
 ];
 
+static STANDARD_REVERSE: OnceLock<ReverseIndex> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+struct ReverseRule {
+    key: &'static str,
+    reading: &'static str,
+}
+
+struct ReverseIndex {
+    by_first: BTreeMap<char, Vec<ReverseRule>>,
+}
+
+impl ReverseIndex {
+    fn build() -> Self {
+        let mut by_first = BTreeMap::<char, Vec<ReverseRule>>::new();
+        for &(key, reading, retain_bytes) in STANDARD_RULES {
+            if retain_bytes != 0
+                || !key.bytes().all(|byte| byte.is_ascii_alphabetic())
+                || !reading.chars().all(is_hiragana)
+            {
+                continue;
+            }
+            let first = reading
+                .chars()
+                .next()
+                .expect("standard reading is nonempty");
+            by_first
+                .entry(first)
+                .or_default()
+                .push(ReverseRule { key, reading });
+        }
+        Self { by_first }
+    }
+
+    fn choose(&self, input: &str, style: RomanizationStyle) -> Option<ReverseRule> {
+        let first = input.chars().next()?;
+        let bucket = self.by_first.get(&first)?;
+        let longest = bucket
+            .iter()
+            .filter(|rule| input.starts_with(rule.reading))
+            .map(|rule| rule.reading.len())
+            .max()?;
+        bucket
+            .iter()
+            .filter(|rule| input.starts_with(rule.reading) && rule.reading.len() == longest)
+            .min_by_key(|rule| {
+                let following = input[rule.reading.len()..].chars().next();
+                (
+                    key_preference(style, rule.reading, rule.key, following),
+                    rule.key.len(),
+                    rule.key,
+                )
+            })
+            .copied()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RomanizationStyle {
+    Ime,
+    Conventional,
+}
+
+fn romanize_with_style(
+    reading: &str,
+    index: &ReverseIndex,
+    style: RomanizationStyle,
+) -> Option<RomanizedReading> {
+    let mut text = String::with_capacity(reading.len());
+    let mut spans = Vec::new();
+    let mut position = 0;
+    while position < reading.len() {
+        let suffix = &reading[position..];
+        let ch = suffix.chars().next()?;
+        if ch.is_ascii_alphabetic() {
+            append_roman_chunk(&mut text, &mut spans, position..position + 1, &suffix[..1]);
+            position += 1;
+            continue;
+        }
+        if !is_hiragana(ch) {
+            return None;
+        }
+        if ch == 'っ' {
+            let after_sokuon = &suffix[ch.len_utf8()..];
+            if let Some(next) = index.choose(after_sokuon, style) {
+                let first = next.key.as_bytes()[0];
+                if first.is_ascii_alphabetic()
+                    && !matches!(
+                        first.to_ascii_lowercase(),
+                        b'a' | b'e' | b'i' | b'n' | b'o' | b'u'
+                    )
+                {
+                    let doubled = format!("{}{}", char::from(first), next.key);
+                    let consumed = ch.len_utf8() + next.reading.len();
+                    append_roman_chunk(
+                        &mut text,
+                        &mut spans,
+                        position..position + consumed,
+                        &doubled,
+                    );
+                    position += consumed;
+                    continue;
+                }
+            }
+        }
+        let rule = index.choose(suffix, style)?;
+        let consumed = rule.reading.len();
+        append_roman_chunk(
+            &mut text,
+            &mut spans,
+            position..position + consumed,
+            rule.key,
+        );
+        position += consumed;
+    }
+    Some(RomanizedReading { text, spans })
+}
+
+fn append_roman_chunk(
+    text: &mut String,
+    spans: &mut Vec<RomajiConversionSpan>,
+    reading_byte_range: Range<usize>,
+    chunk: &str,
+) {
+    let start = text.len();
+    text.push_str(chunk);
+    spans.push(RomajiConversionSpan {
+        reading_byte_range,
+        roman_byte_range: start..text.len(),
+    });
+}
+
+fn is_hiragana(ch: char) -> bool {
+    matches!(ch as u32, 0x3041..=0x3096)
+}
+
+fn key_preference(
+    style: RomanizationStyle,
+    reading: &str,
+    key: &str,
+    following: Option<char>,
+) -> u8 {
+    let preferred = preferred_key(style, reading, following);
+    if preferred == Some(key) {
+        return 0;
+    }
+    let other = match style {
+        RomanizationStyle::Ime => RomanizationStyle::Conventional,
+        RomanizationStyle::Conventional => RomanizationStyle::Ime,
+    };
+    if preferred_key(other, reading, following) == Some(key) {
+        return 1;
+    }
+    if key.starts_with(['c', 'q', 'x', 'l']) {
+        4
+    } else if key.starts_with(['j', 'f', 'v']) {
+        3
+    } else {
+        2
+    }
+}
+
+fn preferred_key(
+    style: RomanizationStyle,
+    reading: &str,
+    following: Option<char>,
+) -> Option<&'static str> {
+    if reading == "ん" {
+        return Some(if following.is_some_and(ambiguous_after_n) {
+            "nn"
+        } else {
+            "n"
+        });
+    }
+    Some(match (style, reading) {
+        (RomanizationStyle::Ime, "し") => "si",
+        (RomanizationStyle::Conventional, "し") => "shi",
+        (RomanizationStyle::Ime, "ち") => "ti",
+        (RomanizationStyle::Conventional, "ち") => "chi",
+        (RomanizationStyle::Ime, "つ") => "tu",
+        (RomanizationStyle::Conventional, "つ") => "tsu",
+        (RomanizationStyle::Ime, "ふ") => "hu",
+        (RomanizationStyle::Conventional, "ふ") => "fu",
+        (RomanizationStyle::Ime, "じ") => "zi",
+        (RomanizationStyle::Conventional, "じ") => "ji",
+        (RomanizationStyle::Ime, "しゃ") => "sya",
+        (RomanizationStyle::Conventional, "しゃ") => "sha",
+        (RomanizationStyle::Ime, "しゅ") => "syu",
+        (RomanizationStyle::Conventional, "しゅ") => "shu",
+        (RomanizationStyle::Ime, "しょ") => "syo",
+        (RomanizationStyle::Conventional, "しょ") => "sho",
+        (RomanizationStyle::Ime, "ちゃ") => "tya",
+        (RomanizationStyle::Conventional, "ちゃ") => "cha",
+        (RomanizationStyle::Ime, "ちゅ") => "tyu",
+        (RomanizationStyle::Conventional, "ちゅ") => "chu",
+        (RomanizationStyle::Ime, "ちょ") => "tyo",
+        (RomanizationStyle::Conventional, "ちょ") => "cho",
+        (RomanizationStyle::Ime, "じゃ") => "zya",
+        (RomanizationStyle::Conventional, "じゃ") => "ja",
+        (RomanizationStyle::Ime, "じゅ") => "zyu",
+        (RomanizationStyle::Conventional, "じゅ") => "ju",
+        (RomanizationStyle::Ime, "じょ") => "zyo",
+        (RomanizationStyle::Conventional, "じょ") => "jo",
+        _ => return None,
+    })
+}
+
+fn ambiguous_after_n(ch: char) -> bool {
+    matches!(
+        ch,
+        'あ' | 'い' | 'う' | 'え' | 'お' | 'や' | 'ゆ' | 'よ' | 'な' | 'に' | 'ぬ' | 'ね' | 'の'
+    ) || matches!(
+        ch.to_ascii_lowercase(),
+        'a' | 'e' | 'i' | 'n' | 'o' | 'u' | 'y'
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -852,6 +1141,79 @@ mod tests {
         let first = RomajiTable::standard();
         let second = RomajiTable::standard();
         assert!(Arc::ptr_eq(&first.inner, &second.inner));
+    }
+
+    #[test]
+    fn reverse_standard_rules_keep_ime_and_conventional_key_paths() {
+        let table = RomajiTable::standard();
+        for (reading, spellings) in [
+            ("たみっち", &["tamitti", "tamicchi"][..]),
+            ("しょうかきないか", &["syoukakinaika", "shoukakinaika"][..]),
+            ("しちつふじ", &["sitituhuzi", "shichitsufuji"][..]),
+            ("かんあ", &["kanna"][..]),
+        ] {
+            let variants = romanize_standard_reading(reading);
+            let actual = variants
+                .iter()
+                .map(RomanizedReading::text)
+                .collect::<Vec<_>>();
+            assert_eq!(actual, spellings, "reading {reading}");
+            for variant in variants {
+                assert!(
+                    exact(&table, variant.text()).contains(&reading.to_owned()),
+                    "{} must reach {reading}",
+                    variant.text()
+                );
+                assert_eq!(
+                    variant.spans().first().unwrap().reading_byte_range().start,
+                    0
+                );
+                assert_eq!(
+                    variant.spans().last().unwrap().reading_byte_range().end,
+                    reading.len()
+                );
+                assert_eq!(
+                    variant.spans().last().unwrap().roman_byte_range().end,
+                    variant.text().len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_standard_rules_keep_latin_suffix_but_reject_protected_characters() {
+        let variants = romanize_standard_reading("とうきょうCT");
+        assert_eq!(
+            variants
+                .iter()
+                .map(RomanizedReading::text)
+                .collect::<Vec<_>>(),
+            ["toukyouCT"]
+        );
+        for reading in ["とうきょう2mg", "とうきょう+C++", "ビール", "長音ー"] {
+            assert!(romanize_standard_reading(reading).is_empty(), "{reading}");
+        }
+    }
+
+    #[test]
+    fn every_standard_kana_rule_has_a_forward_valid_reverse_spelling() {
+        let table = RomajiTable::standard();
+        let readings = STANDARD_RULES
+            .iter()
+            .filter(|(_, reading, _)| reading.chars().all(is_hiragana))
+            .map(|(_, reading, _)| *reading)
+            .collect::<BTreeSet<_>>();
+        for reading in readings {
+            let variants = romanize_standard_reading(reading);
+            assert!(!variants.is_empty(), "reading {reading}");
+            for variant in variants {
+                assert!(
+                    exact(&table, variant.text()).contains(&reading.to_owned()),
+                    "{} must produce {reading}",
+                    variant.text()
+                );
+            }
+        }
     }
 
     #[cfg(feature = "migemo")]

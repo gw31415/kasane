@@ -4,8 +4,8 @@
 //!
 //! A uses input-side dictionary expansion. B retains the same Migemo IME
 //! conversion but filters dictionary surface expansions and registers candidate
-//! kana readings. C uses both. D uses the standalone, dictionary-free IME
-//! route and candidate readings. The scorer and original fields are shared.
+//! kana/romaji readings. C uses both. D uses the standalone, dictionary-free
+//! IME route and candidate readings. The scorer and original fields are shared.
 
 #[path = "../src/reading.rs"]
 #[allow(dead_code)]
@@ -23,12 +23,12 @@ use kasane_engine::{
     EngineConfig, Expansion, ExpansionError, FieldId, InterpretationKind, Item, ItemId,
     JapaneseExpander, RepresentationInput, RepresentationKind, RepresentationProvider,
     RepresentationState, RomanKanaExpander, RustMigemo, SearchProfile, Snapshot, SourceState,
-    TypoExpanding,
+    TypoConfig, TypoExpanding,
 };
 use serde_json::{Value, json};
 
 const TOP_K: usize = 20;
-const SCHEMA: &str = "kasane.provider-quality.v1";
+const SCHEMA: &str = "kasane.provider-quality.v2";
 
 #[derive(Clone, Copy)]
 struct Case {
@@ -214,6 +214,8 @@ struct AnalyzedCase {
     case: &'static Case,
     representations: Vec<RepresentationInput>,
     full_readings: Vec<String>,
+    full_romaji: Vec<String>,
+    analysis_us: u128,
 }
 
 #[derive(Debug)]
@@ -261,17 +263,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let analyzed = CASES
         .iter()
         .map(|case| {
+            let started = Instant::now();
             let representations =
                 provider.representations(CandidateText::new(&stem_field, 0, case.stem))?;
+            let analysis_us = started.elapsed().as_micros();
             let full_readings = representations
                 .iter()
-                .filter(|representation| full_stem_reading(representation, case.stem))
+                .filter(|representation| {
+                    full_stem_representation(
+                        representation,
+                        case.stem,
+                        RepresentationKind::ReadingKana,
+                    )
+                })
+                .map(|representation| representation.text().to_owned())
+                .collect::<Vec<_>>();
+            let full_romaji = representations
+                .iter()
+                .filter(|representation| {
+                    full_stem_representation(
+                        representation,
+                        case.stem,
+                        RepresentationKind::ReadingRomaji,
+                    )
+                })
                 .map(|representation| representation.text().to_owned())
                 .collect::<Vec<_>>();
             Ok::<_, kasane_engine::RepresentationError>(AnalyzedCase {
                 case,
                 representations,
                 full_readings,
+                full_romaji,
+                analysis_us,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -311,19 +334,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "eligible": eligible,
             "gold_readings": analyzed_case.case.gold_readings,
             "full_readings": analyzed_case.full_readings,
+            "full_romaji": analyzed_case.full_romaji,
+            "analysis_us": analyzed_case.analysis_us,
+            "representation_count": analyzed_case.representations.len(),
+            "representation_text_bytes": analyzed_case.representations.iter().map(|representation| representation.text().len()).sum::<usize>(),
+            "representation_origin_spans": analyzed_case.representations.iter().map(|representation| representation.origins().len()).sum::<usize>(),
             "gold_readings_covered": if eligible { Some(covered) } else { None },
-            "partial_representations": analyzed_case.representations.len().saturating_sub(analyzed_case.full_readings.len()),
+            "partial_representations": analyzed_case.representations.len().saturating_sub(analyzed_case.full_readings.len() + analyzed_case.full_romaji.len()),
         }))?;
     }
 
-    for route in ["A-input", "B-candidate-kana", "C-hybrid", "D-standalone"] {
+    for route in [
+        "A-input",
+        "B-candidate-readings",
+        "C-hybrid",
+        "D-standalone",
+    ] {
         let engine = match route {
             "D-standalone" => Engine::new_indexed(cli_config(), RomanKanaExpander::standard())?,
             _ => {
                 let dictionary = RustMigemo::from_bytes(dictionary_bytes.clone())?
                     .with_dictionary_segmentation(DictionarySegmentation::TWO_PART);
                 match route {
-                    "B-candidate-kana" => {
+                    "B-candidate-readings" => {
                         Engine::new_indexed(cli_config(), TypoExpanding::new(KanaOnly(dictionary)))?
                     }
                     _ => Engine::new_indexed(cli_config(), TypoExpanding::new(dictionary))?,
@@ -336,8 +369,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn full_stem_reading(representation: &RepresentationInput, stem: &str) -> bool {
-    if representation.kind() != RepresentationKind::ReadingKana {
+fn full_stem_representation(
+    representation: &RepresentationInput,
+    stem: &str,
+    kind: RepresentationKind,
+) -> bool {
+    if representation.kind() != kind {
         return false;
     }
     let origins = representation.origins();
@@ -359,6 +396,7 @@ fn cli_config() -> EngineConfig {
             .field_cost("name", 2)
             .field_cost("path", 8)
             .protect_original_exact("stem")
+            .romaji_typo(TypoConfig::default())
             .default_field_cost(8),
         result_limit: NonZeroUsize::new(50).expect("nonzero result limit"),
         ..EngineConfig::default()

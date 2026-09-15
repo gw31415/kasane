@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use kasane_engine::{
     CandidateText, Confidence, OriginSpan, ProviderIdentity, RepresentationError,
     RepresentationInput, RepresentationKind, RepresentationLimits, RepresentationProvider,
+    RomajiConversionSpan, romanize_standard_reading,
 };
 use lindera::dictionary::load_dictionary;
 use lindera::mode::Mode;
@@ -19,7 +20,7 @@ const STEM_FIELD: &str = "stem";
 const MAX_STEM_BYTES: usize = 512;
 const MAX_REPRESENTATIONS: usize = 8;
 const DICTIONARY_VERSION: &str = "ipadic-6.0.0";
-const READING_RULES_VERSION: &str = "kana-v1";
+const READING_RULES_VERSION: &str = "kana-romaji-v2";
 
 pub struct JapaneseReadingProvider {
     identity: ProviderIdentity,
@@ -137,8 +138,8 @@ impl RepresentationProvider for JapaneseReadingProvider {
             let confidence = Confidence::from_percent(90)?;
             let full = RepresentationInput::new(
                 RepresentationKind::ReadingKana,
-                full_text,
-                full_origins,
+                full_text.clone(),
+                full_origins.clone(),
                 self.identity.clone(),
                 confidence,
                 180,
@@ -148,12 +149,28 @@ impl RepresentationProvider for JapaneseReadingProvider {
                 .is_ok()
             {
                 result.push(full);
+                for spelling in romanize_standard_reading(&full_text) {
+                    let roman = RepresentationInput::new(
+                        RepresentationKind::ReadingRomaji,
+                        spelling.text(),
+                        roman_origins(&full_origins, spelling.spans()),
+                        self.identity.clone(),
+                        Confidence::from_percent(87)?,
+                        250,
+                    );
+                    if roman
+                        .validate(candidate, RepresentationLimits::default())
+                        .is_ok()
+                    {
+                        result.push(roman);
+                    }
+                }
             }
         }
 
         // A known component may still be useful when another kanji token has
-        // no credible reading.  Cap these at seven so the engine's per-item
-        // representation limit is never exceeded.
+        // no credible reading. Keep the full reading and its two typing paths
+        // first; component readings use the remaining representation slots.
         for (source_range, reading, has_han) in pieces {
             if result.len() >= MAX_REPRESENTATIONS || !has_han {
                 continue;
@@ -190,6 +207,35 @@ impl RepresentationProvider for JapaneseReadingProvider {
         }
         Ok(result)
     }
+}
+
+fn roman_origins(
+    kana_origins: &[OriginSpan],
+    roman_spans: &[RomajiConversionSpan],
+) -> Vec<OriginSpan> {
+    kana_origins
+        .iter()
+        .filter_map(|origin| {
+            let kana = origin.representation_byte_range();
+            let mut overlapping = roman_spans.iter().filter(|span| {
+                let source = span.reading_byte_range();
+                source.start < kana.end && kana.start < source.end
+            });
+            let first = overlapping.next()?;
+            let mut start = first.roman_byte_range().start;
+            let mut end = first.roman_byte_range().end;
+            for span in overlapping {
+                start = start.min(span.roman_byte_range().start);
+                end = end.max(span.roman_byte_range().end);
+            }
+            Some(OriginSpan::new(
+                origin.field_id().clone(),
+                origin.value_index(),
+                origin.source_byte_range().clone(),
+                start..end,
+            ))
+        })
+        .collect()
 }
 
 fn provider_error(message: String) -> RepresentationError {
@@ -274,6 +320,115 @@ mod tests {
             pair[0].source_byte_range().end == pair[1].source_byte_range().start
                 && pair[0].representation_byte_range().end
                     == pair[1].representation_byte_range().start
+        }));
+    }
+
+    #[test]
+    fn provider_registers_two_full_key_paths_with_original_ranges() {
+        let stem = "消化器内科";
+        let representations = readings(stem);
+        let roman = representations
+            .iter()
+            .filter(|representation| representation.kind() == RepresentationKind::ReadingRomaji)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            roman
+                .iter()
+                .map(|representation| representation.text())
+                .collect::<Vec<_>>(),
+            ["syoukakinaika", "shoukakinaika"]
+        );
+        for representation in roman {
+            assert_eq!(
+                representation.provider().version(),
+                representations[0].provider().version()
+            );
+            assert_eq!(
+                representation
+                    .origins()
+                    .first()
+                    .unwrap()
+                    .source_byte_range()
+                    .start,
+                0
+            );
+            assert_eq!(
+                representation
+                    .origins()
+                    .last()
+                    .unwrap()
+                    .source_byte_range()
+                    .end,
+                stem.len()
+            );
+            assert_eq!(
+                representation
+                    .origins()
+                    .first()
+                    .unwrap()
+                    .representation_byte_range()
+                    .start,
+                0
+            );
+            assert_eq!(
+                representation
+                    .origins()
+                    .last()
+                    .unwrap()
+                    .representation_byte_range()
+                    .end,
+                representation.text().len()
+            );
+            assert!(representation.origins().windows(2).all(|pair| {
+                pair[0].source_byte_range().end == pair[1].source_byte_range().start
+                    && pair[0].representation_byte_range().end
+                        == pair[1].representation_byte_range().start
+            }));
+        }
+        assert!(representations.len() <= MAX_REPRESENTATIONS);
+    }
+
+    #[test]
+    fn mixed_alpha_suffix_is_literal_and_protected_suffix_has_no_typing_path() {
+        let mixed = readings("東京CT");
+        assert!(mixed.iter().any(|representation| {
+            representation.kind() == RepresentationKind::ReadingRomaji
+                && representation.text() == "toukyouCT"
+        }));
+        for stem in ["今回2mg", "今回+C++"] {
+            let representations = readings(stem);
+            assert!(representations.iter().all(|representation| {
+                representation.kind() != RepresentationKind::ReadingRomaji
+            }));
+        }
+    }
+
+    #[test]
+    fn full_reading_and_key_paths_survive_component_slot_pressure() {
+        let stem = "消化器内科東京都庁山田太郎心不全桜町";
+        let representations = readings(stem);
+        assert_eq!(representations.len(), MAX_REPRESENTATIONS);
+        assert!(representations.iter().any(|representation| {
+            representation.kind() == RepresentationKind::ReadingKana
+                && representation
+                    .origins()
+                    .first()
+                    .is_some_and(|first| first.source_byte_range().start == 0)
+                && representation
+                    .origins()
+                    .last()
+                    .is_some_and(|last| last.source_byte_range().end == stem.len())
+        }));
+        assert!(representations.iter().any(|representation| {
+            representation.kind() == RepresentationKind::ReadingRomaji
+                && representation
+                    .origins()
+                    .first()
+                    .is_some_and(|first| first.source_byte_range().start == 0)
+                && representation
+                    .origins()
+                    .last()
+                    .is_some_and(|last| last.source_byte_range().end == stem.len())
         }));
     }
 
