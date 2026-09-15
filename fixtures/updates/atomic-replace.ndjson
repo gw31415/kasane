@@ -1,9 +1,0 @@
-{"version":1,"type":"create_source","request_id":"source","source":"files"}
-{"version":1,"type":"upsert","request_id":"old","source":"files","key":"old","fields":{"title":"old index"}}
-{"version":1,"type":"query","request_id":"before","query":"index"}
-{"version":1,"type":"begin_replace","request_id":"begin","source":"files","mode":"atomic","session":"refresh"}
-{"version":1,"type":"replace_upsert","request_id":"new","session":"refresh","item":{"key":"new","fields":{"title":"new index","keywords":["fresh","current"]}}}
-{"version":1,"type":"commit_replace","request_id":"commit","session":"refresh"}
-{"version":1,"type":"query","request_id":"after","query":"index"}
-{"version":1,"type":"source_state","request_id":"ready","source":"files","state":"ready"}
-{"version":1,"type":"shutdown","request_id":"done"}

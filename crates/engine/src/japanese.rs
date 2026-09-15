@@ -209,6 +209,7 @@ mod migemo {
         dictionary: CompactDictionary,
         romaji: RomajiTable,
         reading_variants: ReadingVariants,
+        dictionary_segmentation: DictionarySegmentation,
         generation: u64,
     }
 
@@ -304,6 +305,78 @@ mod migemo {
         }
     }
 
+    /// Controls bounded, ordered dictionary segmentation after romaji conversion.
+    ///
+    /// The initial implementation deliberately supports exactly two dictionary
+    /// keys. Both keys must contain at least two Unicode scalar values.
+    /// [`Self::TWO_PART`] waits for a seven-scalar reading by default.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DictionarySegmentation {
+        two_part: bool,
+        boundary_cost: u32,
+        min_reading_chars: usize,
+        max_values_per_part: usize,
+        max_expansions_per_reading: usize,
+    }
+
+    impl DictionarySegmentation {
+        const DEFAULT_BOUNDARY_COST: u32 = 1;
+        const DEFAULT_MIN_READING_CHARS: usize = 7;
+        const DEFAULT_MAX_VALUES_PER_PART: usize = 256;
+        const DEFAULT_MAX_EXPANSIONS_PER_READING: usize = 1_024;
+
+        pub const NONE: Self = Self {
+            two_part: false,
+            boundary_cost: 0,
+            min_reading_chars: 0,
+            max_values_per_part: 0,
+            max_expansions_per_reading: 0,
+        };
+
+        pub const TWO_PART: Self = Self {
+            two_part: true,
+            boundary_cost: Self::DEFAULT_BOUNDARY_COST,
+            min_reading_chars: Self::DEFAULT_MIN_READING_CHARS,
+            max_values_per_part: Self::DEFAULT_MAX_VALUES_PER_PART,
+            max_expansions_per_reading: Self::DEFAULT_MAX_EXPANSIONS_PER_READING,
+        };
+
+        #[must_use]
+        pub const fn boundary_cost(mut self, cost: u32) -> Self {
+            self.boundary_cost = cost;
+            self
+        }
+
+        /// Sets the minimum converted reading length, counted in Unicode scalar
+        /// values, before trying two-part segmentation. Each part must still
+        /// contain at least two scalar values.
+        #[must_use]
+        pub const fn min_reading_chars(mut self, minimum: usize) -> Self {
+            self.min_reading_chars = minimum;
+            self
+        }
+
+        /// Bounds exact dictionary values retained for each side of a split.
+        #[must_use]
+        pub const fn max_values_per_part(mut self, limit: usize) -> Self {
+            self.max_values_per_part = limit;
+            self
+        }
+
+        /// Bounds joined dictionary values emitted for one converted reading.
+        #[must_use]
+        pub const fn max_expansions_per_reading(mut self, limit: usize) -> Self {
+            self.max_expansions_per_reading = limit;
+            self
+        }
+    }
+
+    impl Default for DictionarySegmentation {
+        fn default() -> Self {
+            Self::NONE
+        }
+    }
+
     impl RustMigemo {
         pub fn load(path: impl AsRef<Path>) -> Result<Self, MigemoError> {
             Self::from_bytes(fs::read(path)?)
@@ -333,6 +406,7 @@ mod migemo {
                     dictionary,
                     romaji: table,
                     reading_variants: ReadingVariants::default(),
+                    dictionary_segmentation: DictionarySegmentation::default(),
                     generation: 1,
                 },
             })
@@ -353,6 +427,17 @@ mod migemo {
             self.inner.generation = self.inner.generation.wrapping_add(1);
             self
         }
+
+        /// Configures bounded dictionary segmentation after romaji conversion.
+        #[must_use]
+        pub const fn with_dictionary_segmentation(
+            mut self,
+            segmentation: DictionarySegmentation,
+        ) -> Self {
+            self.inner.dictionary_segmentation = segmentation;
+            self.inner.generation = self.inner.generation.wrapping_add(1);
+            self
+        }
     }
 
     impl JapaneseExpander for RustMigemo {
@@ -367,6 +452,7 @@ mod migemo {
                 dictionary,
                 romaji,
                 reading_variants,
+                dictionary_segmentation,
                 ..
             } = &self.inner;
             let mut romaji_scratch = RomajiScratch::default();
@@ -390,13 +476,22 @@ mod migemo {
                         }
                         dictionary_key.clear();
                         dictionary_key.extend(reading.encode_utf16());
-                        dictionary_search(dictionary, &dictionary_key, &mut |encoded| {
+                        if !dictionary_search(dictionary, &dictionary_key, &mut |encoded| {
                             utf16_to_string_into(&encoded, &mut dictionary_word);
                             emit(Expansion::borrowed(
                                 &dictionary_word,
                                 InterpretationKind::DictionaryExact,
                             ))
-                        })
+                        })? {
+                            return Ok(false);
+                        }
+                        emit_two_part_dictionary_expansions(
+                            dictionary,
+                            reading,
+                            InterpretationKind::DictionaryExact,
+                            *dictionary_segmentation,
+                            emit,
+                        )
                     })
                 })?;
             match exact_flow {
@@ -434,7 +529,7 @@ mod migemo {
                             }
                             dictionary_key.clear();
                             dictionary_key.extend(reading.encode_utf16());
-                            dictionary_predictive_search(
+                            if !dictionary_predictive_search(
                                 dictionary,
                                 &dictionary_key,
                                 &mut |encoded| {
@@ -444,6 +539,15 @@ mod migemo {
                                         InterpretationKind::DictionaryPrefix,
                                     ))
                                 },
+                            )? {
+                                return Ok(false);
+                            }
+                            emit_two_part_dictionary_expansions(
+                                dictionary,
+                                reading,
+                                InterpretationKind::DictionaryPrefix,
+                                *dictionary_segmentation,
+                                emit,
                             )
                         },
                     )
@@ -531,6 +635,105 @@ mod migemo {
             Err(payload) if is_missing_edge_panic(&*payload) => Ok(true),
             Err(_) => Err(ExpansionError::new("rustmigemo dictionary lookup panicked")),
         }
+    }
+
+    fn emit_two_part_dictionary_expansions(
+        dictionary: &CompactDictionary,
+        reading: &str,
+        kind: InterpretationKind,
+        segmentation: DictionarySegmentation,
+        emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+    ) -> Result<bool, ExpansionError> {
+        if !segmentation.two_part {
+            return Ok(true);
+        }
+
+        let boundaries = reading
+            .char_indices()
+            .map(|(offset, _)| offset)
+            .chain(std::iter::once(reading.len()))
+            .collect::<Vec<_>>();
+        let char_count = boundaries.len().saturating_sub(1);
+        if char_count < 4 || char_count < segmentation.min_reading_chars {
+            return Ok(true);
+        }
+
+        let mut left_key = Vec::<u16>::new();
+        let mut right_key = Vec::<u16>::new();
+        let mut left_values = Vec::<String>::new();
+        let mut right_values = Vec::<String>::new();
+        let mut joined = String::new();
+        let mut emitted = 0usize;
+
+        for &split in boundaries[2..=char_count - 2].iter().rev() {
+            left_key.clear();
+            left_key.extend(reading[..split].encode_utf16());
+            right_key.clear();
+            right_key.extend(reading[split..].encode_utf16());
+
+            collect_dictionary_values(
+                dictionary,
+                &left_key,
+                segmentation.max_values_per_part,
+                &mut left_values,
+            )?;
+            if left_values.is_empty() {
+                continue;
+            }
+            collect_dictionary_values(
+                dictionary,
+                &right_key,
+                segmentation.max_values_per_part,
+                &mut right_values,
+            )?;
+
+            for left in &left_values {
+                for right in &right_values {
+                    if emitted >= segmentation.max_expansions_per_reading {
+                        return Err(ExpansionError::new(format!(
+                            "two-part dictionary segmentation exceeded its limit of {} expansions for one reading",
+                            segmentation.max_expansions_per_reading
+                        )));
+                    }
+                    joined.clear();
+                    joined.reserve(left.len().saturating_add(right.len()));
+                    joined.push_str(left);
+                    joined.push_str(right);
+                    emitted += 1;
+                    if !emit(
+                        Expansion::borrowed(&joined, kind)
+                            .additional_cost(segmentation.boundary_cost),
+                    ) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn collect_dictionary_values(
+        dictionary: &CompactDictionary,
+        key: &Vec<u16>,
+        limit: usize,
+        output: &mut Vec<String>,
+    ) -> Result<(), ExpansionError> {
+        output.clear();
+        let mut exceeded = false;
+        dictionary_search(dictionary, key, &mut |encoded| {
+            if output.len() >= limit {
+                exceeded = true;
+                return false;
+            }
+            output.push(String::from_utf16_lossy(&encoded));
+            true
+        })?;
+        if exceeded {
+            return Err(ExpansionError::new(format!(
+                "two-part dictionary segmentation exceeded its limit of {limit} values for one part"
+            )));
+        }
+        Ok(())
     }
 
     fn is_missing_edge_panic(payload: &(dyn std::any::Any + Send)) -> bool {
@@ -688,6 +891,19 @@ mod migemo {
                 })
                 .collect::<HashMap<_, _>>();
             compact_dictionary_builder::build(entries)
+        }
+
+        fn two_part_dictionary(left: Vec<&str>, right: Vec<&str>) -> Vec<u8> {
+            compact_dictionary_builder::build(HashMap::from([
+                (
+                    "しょうかき".to_owned(),
+                    left.into_iter().map(str::to_owned).collect(),
+                ),
+                (
+                    "ないか".to_owned(),
+                    right.into_iter().map(str::to_owned).collect(),
+                ),
+            ]))
         }
 
         #[test]
@@ -858,8 +1074,204 @@ mod migemo {
                     .contains("long-vowel spelling generation exceeded its limit of 1")
             );
         }
+
+        #[test]
+        fn two_part_segmentation_reaches_an_ordered_compound_without_a_whole_entry() {
+            let adapter =
+                RustMigemo::from_bytes(two_part_dictionary(vec!["消化器", "消火器"], vec!["内科"]))
+                    .expect("fixture dictionary")
+                    .with_dictionary_segmentation(
+                        DictionarySegmentation::TWO_PART.boundary_cost(7),
+                    );
+            let mut expansions = Vec::new();
+
+            adapter
+                .expand("syokakinaika", &mut |expansion| {
+                    expansions.push((
+                        expansion.text().to_owned(),
+                        expansion.kind(),
+                        expansion.cost(),
+                    ));
+                    true
+                })
+                .expect("expand");
+
+            assert!(expansions.contains(&(
+                "消化器内科".to_owned(),
+                InterpretationKind::DictionaryExact,
+                7,
+            )));
+            assert!(!expansions.iter().any(|(text, _, _)| text == "内科消化器"));
+        }
+
+        #[test]
+        fn two_part_segmentation_is_disabled_by_default() {
+            let adapter = RustMigemo::from_bytes(two_part_dictionary(vec!["消化器"], vec!["内科"]))
+                .expect("fixture dictionary");
+            let mut expansions = Vec::new();
+
+            adapter
+                .expand("syokakinaika", &mut |expansion| {
+                    expansions.push(expansion.text().to_owned());
+                    true
+                })
+                .expect("expand");
+
+            assert!(!expansions.iter().any(|text| text == "消化器内科"));
+        }
+
+        #[test]
+        fn two_part_segmentation_respects_minimum_reading_chars() {
+            let bytes = compact_dictionary_builder::build(HashMap::from([
+                ("あいう".to_owned(), vec!["閾値左".to_owned()]),
+                ("えおか".to_owned(), vec!["六文字右".to_owned()]),
+                ("えおかき".to_owned(), vec!["七文字右".to_owned()]),
+            ]));
+            let adapter = RustMigemo::from_bytes(bytes.clone())
+                .expect("fixture dictionary")
+                .with_reading_variants(ReadingVariants::NONE)
+                .with_dictionary_segmentation(DictionarySegmentation::TWO_PART);
+
+            let mut six_char_expansions = Vec::new();
+            adapter
+                .expand("aiueoka", &mut |expansion| {
+                    six_char_expansions.push(expansion.text().to_owned());
+                    true
+                })
+                .expect("six-character expansion");
+            assert!(
+                !six_char_expansions
+                    .iter()
+                    .any(|text| text == "閾値左六文字右")
+            );
+
+            let mut seven_char_expansions = Vec::new();
+            adapter
+                .expand("aiueokaki", &mut |expansion| {
+                    seven_char_expansions.push(expansion.text().to_owned());
+                    true
+                })
+                .expect("seven-character expansion");
+            assert!(
+                seven_char_expansions
+                    .iter()
+                    .any(|text| text == "閾値左七文字右")
+            );
+
+            let configured = RustMigemo::from_bytes(bytes)
+                .expect("fixture dictionary")
+                .with_reading_variants(ReadingVariants::NONE)
+                .with_dictionary_segmentation(
+                    DictionarySegmentation::TWO_PART.min_reading_chars(6),
+                );
+            let mut configured_expansions = Vec::new();
+            configured
+                .expand("aiueoka", &mut |expansion| {
+                    configured_expansions.push(expansion.text().to_owned());
+                    true
+                })
+                .expect("configured six-character expansion");
+            assert!(
+                configured_expansions
+                    .iter()
+                    .any(|text| text == "閾値左六文字右")
+            );
+        }
+
+        #[test]
+        fn two_part_segmentation_marks_a_completed_romaji_prefix() {
+            let adapter = RustMigemo::from_bytes(two_part_dictionary(vec!["消化器"], vec!["内科"]))
+                .expect("fixture dictionary")
+                .with_dictionary_segmentation(DictionarySegmentation::TWO_PART.boundary_cost(7));
+            let mut expansions = Vec::new();
+
+            adapter
+                .expand("syokakinaik", &mut |expansion| {
+                    expansions.push((
+                        expansion.text().to_owned(),
+                        expansion.kind(),
+                        expansion.cost(),
+                    ));
+                    true
+                })
+                .expect("expand");
+
+            assert!(expansions.contains(&(
+                "消化器内科".to_owned(),
+                InterpretationKind::DictionaryPrefix,
+                7,
+            )));
+        }
+
+        #[test]
+        fn two_part_segmentation_propagates_callback_stop() {
+            let adapter = RustMigemo::from_bytes(two_part_dictionary(
+                vec!["消化器", "消火器"],
+                vec!["内科", "内家"],
+            ))
+            .expect("fixture dictionary")
+            .with_reading_variants(ReadingVariants::NONE)
+            .with_dictionary_segmentation(DictionarySegmentation::TWO_PART);
+            let mut segmented = Vec::new();
+
+            adapter
+                .expand("syoukakinaika", &mut |expansion| {
+                    if expansion.cost() > 0 {
+                        segmented.push(expansion.text().to_owned());
+                        return false;
+                    }
+                    true
+                })
+                .expect("expand");
+
+            assert_eq!(segmented.len(), 1);
+        }
+
+        #[test]
+        fn two_part_segmentation_reports_dictionary_value_limit() {
+            let adapter =
+                RustMigemo::from_bytes(two_part_dictionary(vec!["消化器", "消火器"], vec!["内科"]))
+                    .expect("fixture dictionary")
+                    .with_reading_variants(ReadingVariants::NONE)
+                    .with_dictionary_segmentation(
+                        DictionarySegmentation::TWO_PART.max_values_per_part(1),
+                    );
+
+            let error = adapter
+                .expand("syoukakinaika", &mut |_| true)
+                .expect_err("dictionary value truncation must be explicit");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("exceeded its limit of 1 values for one part")
+            );
+        }
+
+        #[test]
+        fn two_part_segmentation_reports_per_reading_output_limit() {
+            let adapter = RustMigemo::from_bytes(two_part_dictionary(
+                vec!["消化器", "消火器"],
+                vec!["内科", "内家"],
+            ))
+            .expect("fixture dictionary")
+            .with_reading_variants(ReadingVariants::NONE)
+            .with_dictionary_segmentation(
+                DictionarySegmentation::TWO_PART.max_expansions_per_reading(1),
+            );
+
+            let error = adapter
+                .expand("syoukakinaika", &mut |_| true)
+                .expect_err("joined expansion truncation must be explicit");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("exceeded its limit of 1 expansions for one reading")
+            );
+        }
     }
 }
 
 #[cfg(feature = "migemo")]
-pub use migemo::{MigemoError, ReadingVariants, RustMigemo};
+pub use migemo::{DictionarySegmentation, MigemoError, ReadingVariants, RustMigemo};

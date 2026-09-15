@@ -1,0 +1,217 @@
+#![cfg(feature = "migemo")]
+
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use kasane_engine::{
+    Batch, Coverage, DictionarySegmentation, Engine, EngineConfig, Item, JapaneseExpander,
+    LiteralOnly, RustMigemo, SearchProfile, SourceState,
+};
+use rustmigemo::migemo::compact_dictionary_builder;
+
+const STEM_FIELD: &str = "stem";
+const NAME_FIELD: &str = "name";
+const PATH_FIELD: &str = "path";
+const READING_ROMAJI_FIELD: &str = "reading_romaji";
+
+#[test]
+fn input_side_segmentation_reaches_a_two_word_compound_without_a_whole_entry() {
+    let bytes = compound_dictionary();
+    let without_segmentation = search(
+        RustMigemo::from_bytes(bytes.clone()).expect("fixture dictionary"),
+        compound_candidates(false),
+        "syokakinaika",
+    );
+    let with_segmentation = search(
+        RustMigemo::from_bytes(bytes)
+            .expect("fixture dictionary")
+            .with_dictionary_segmentation(DictionarySegmentation::TWO_PART),
+        compound_candidates(false),
+        "syokakinaika",
+    );
+
+    assert!(!contains(&without_segmentation, "digestive"));
+    assert!(contains(&with_segmentation, "digestive"));
+    assert!(contains(&with_segmentation, "fire"));
+    assert!(!contains(&with_segmentation, "reversed"));
+}
+
+#[test]
+fn abc_fixture_records_the_current_reachability_boundary() {
+    let bytes = compound_dictionary();
+    let input_side = |query| {
+        search(
+            RustMigemo::from_bytes(bytes.clone())
+                .expect("fixture dictionary")
+                .with_dictionary_segmentation(DictionarySegmentation::TWO_PART),
+            compound_candidates(false),
+            query,
+        )
+    };
+    let candidate_side = |query| search(LiteralOnly, compound_candidates(true), query);
+    let hybrid = |query| {
+        search(
+            RustMigemo::from_bytes(bytes.clone())
+                .expect("fixture dictionary")
+                .with_dictionary_segmentation(DictionarySegmentation::TWO_PART),
+            compound_candidates(true),
+            query,
+        )
+    };
+
+    let input_compound = input_side("syokakinaika");
+    let candidate_compound = candidate_side("syokakinaika");
+    let hybrid_compound = hybrid("syokakinaika");
+    for results in [&input_compound, &candidate_compound, &hybrid_compound] {
+        assert!(contains(results, "digestive"));
+        assert!(contains(results, "fire"), "same reading stays ambiguous");
+        assert!(!contains(results, "reversed"));
+        assert_before(results, "digestive", "noise");
+    }
+
+    assert!(contains(&input_compound, "input-only"));
+    assert!(!contains(&candidate_compound, "input-only"));
+    assert!(contains(&hybrid_compound, "input-only"));
+
+    let input_typo = input_side("shkakinaika");
+    let candidate_typo = candidate_side("shkakinaika");
+    let hybrid_typo = hybrid("shkakinaika");
+    assert!(!contains(&input_typo, "digestive"));
+    assert!(!contains(&input_typo, "input-only"));
+    assert!(contains(&candidate_typo, "digestive"));
+    assert!(contains(&hybrid_typo, "digestive"));
+}
+
+#[test]
+fn dense_name_matches_rank_before_an_accidental_path_subsequence() {
+    let items = vec![
+        file_item("a-roman", "Downloads/tamitti.jpg"),
+        file_item("b-japanese", "Downloads/たみっち.jpg"),
+        file_item("z-noise", "Library/t-a-m-i-t-t-i/noise.txt"),
+    ];
+    let expander = || RustMigemo::from_bytes(compound_dictionary()).expect("fixture dictionary");
+    let results = search(expander(), items.clone(), "tamitti");
+
+    assert_before(&results, "a-roman", "z-noise");
+    assert_before(&results, "b-japanese", "z-noise");
+
+    let top_two = search_with_limit(
+        expander(),
+        items,
+        "tamitti",
+        NonZeroUsize::new(2).expect("non-zero fixture limit"),
+    );
+    assert_eq!(top_two, ["a-roman", "b-japanese"]);
+}
+
+fn search<E>(expander: E, items: Vec<Item>, query: &str) -> Vec<String>
+where
+    E: JapaneseExpander,
+{
+    search_with_limit(expander, items, query, EngineConfig::default().result_limit)
+}
+
+fn search_with_limit<E>(
+    expander: E,
+    items: Vec<Item>,
+    query: &str,
+    result_limit: NonZeroUsize,
+) -> Vec<String>
+where
+    E: JapaneseExpander,
+{
+    let config = EngineConfig {
+        profile: file_profile(),
+        result_limit,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::new(config, expander).expect("engine");
+    let source = engine.create_source("fixture").expect("source");
+    let batch = items
+        .into_iter()
+        .fold(Batch::new(), |batch, item| batch.upsert(item));
+    source.apply_batch(batch).expect("fixture candidates");
+    source.set_state(SourceState::Ready).expect("ready");
+    let revision = engine.set_query(query).expect("query");
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let snapshot = loop {
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        if snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete {
+            break snapshot;
+        }
+        assert!(Instant::now() < deadline, "search timed out for {query:?}");
+        thread::sleep(Duration::from_millis(1));
+    };
+    let results = snapshot
+        .results()
+        .iter()
+        .map(|result| result.item_id().key().to_owned())
+        .collect();
+    engine.shutdown().expect("engine shutdown");
+    results
+}
+
+fn assert_before(results: &[String], preferred: &str, lower: &str) {
+    let position = |id: &str| {
+        results
+            .iter()
+            .position(|candidate| candidate == id)
+            .unwrap_or_else(|| panic!("missing {id:?} in {results:?}"))
+    };
+    assert!(position(preferred) < position(lower));
+}
+
+fn contains(results: &[String], expected: &str) -> bool {
+    results.iter().any(|candidate| candidate == expected)
+}
+
+fn file_profile() -> SearchProfile {
+    SearchProfile::default()
+        .field_cost(STEM_FIELD, 0)
+        .field_cost(NAME_FIELD, 2)
+        .field_cost(PATH_FIELD, 8)
+        .field_cost(READING_ROMAJI_FIELD, 0)
+        .default_field_cost(8)
+}
+
+fn compound_dictionary() -> Vec<u8> {
+    compact_dictionary_builder::build(HashMap::from([
+        (
+            "しょうかき".to_owned(),
+            vec!["消化器".to_owned(), "消火器".to_owned()],
+        ),
+        ("ないか".to_owned(), vec!["内科".to_owned()]),
+    ]))
+}
+
+fn compound_candidates(with_readings: bool) -> Vec<Item> {
+    [
+        ("digestive", "消化器内科.txt"),
+        ("fire", "消火器内科.txt"),
+        ("input-only", "記録/消化器・内科.txt"),
+        ("reversed", "内科消化器.txt"),
+        ("noise", "s-y-o-k-a-k-i-n-a-i-k-a.txt"),
+    ]
+    .into_iter()
+    .map(|(id, path)| {
+        let item = file_item(id, path);
+        if with_readings && matches!(id, "digestive" | "fire") {
+            item.field_values(READING_ROMAJI_FIELD, ["syoukakinaika", "shoukakinaika"])
+        } else {
+            item
+        }
+    })
+    .collect()
+}
+
+fn file_item(id: &str, path: &str) -> Item {
+    let name = path.rsplit('/').next().expect("file name");
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    Item::new(id)
+        .field(STEM_FIELD, stem)
+        .field(NAME_FIELD, name)
+        .field(PATH_FIELD, path)
+}

@@ -18,31 +18,40 @@ MSRV は Rust 1.85 です。`rustmigemo` は upstream の特定 revision に固�
 
 ## CLI
 
-辞書を使わないことは明示します。
+`kasane` CLI は、カレントディレクトリ配下のファイルを入力中に絞り込む
+対話型のサンプルです。引数なしでは辞書を使わない fuzzy 検索になります。
 
 ```sh
-printf '%s\n' alpha beta alp | cargo run -p kasane-cli -- --literal-only
-printf '%s\n' alpha beta | cargo run -p kasane-cli -- --literal-only --query alp
+mise exec -- cargo run -p kasane-cli
 ```
 
-Migemo を有効にする場合は compact 辞書を指定します。
+ローマ字からかな・漢字への Migemo 展開を有効にする場合は compact 辞書を
+指定します。
 
 ```sh
-cargo run -p kasane-cli -- \
-  --dictionary /path/to/migemo-compact-dict \
-  --query kensaku
+mise exec -- cargo run -p kasane-cli -- \
+  --dictionary /path/to/migemo-compact-dict
 ```
 
-`--ndjson` は protocol `version: 1` の `create_source`, `upsert`, `remove`,
-`batch`, `query`, `source_state`, `begin_replace`, `replace_upsert`,
-`replace_remove`, `commit_replace`, `abort_replace`, `snapshot`, `shutdown` を
-受け付けます。正常な置換と失敗時の旧一覧維持は
-[fixtures/updates/atomic-replace.ndjson](fixtures/updates/atomic-replace.ndjson) と
-[fixtures/updates/atomic-replace-failure.ndjson](fixtures/updates/atomic-replace-failure.ndjson)
-で検証しています。
-`query` の応答は検索開始直後の Snapshot で、`coverage` が `partial` の場合があります。
-以後の段階的 Snapshot は `request_id: null` で届くため、入力を止めずに次の query を
-送って旧検索をキャンセルできます。
+入力編集には rustyline の Emacs モードを使います。上下キーまたは `Ctrl-P` / `Ctrl-N`
+で候補を移動し、Enter で選択した相対パスを出力します。Esc、`Ctrl-C`、空入力での
+`Ctrl-D` は選択せず終了します。`Ctrl-A` / `Ctrl-E`、`Alt-B` / `Alt-F`、kill、yank、
+undo など、その他の Emacs 風編集も利用できます。
+
+起動直後に入力画面を表示し、別スレッドで `.git`、`target`、`node_modules` を除外して
+ファイルを幅優先で再帰探索します。同じ深さのディレクトリを先に巡るため、大きな一つの
+ディレクトリへ潜って兄弟ディレクトリの登録が長時間遅れることを防ぎます。見つかった
+ファイルは探索完了を待たずに小さな batch で現在の検索へ追加され、探索中は `scanning…`
+と表示されます。シンボリックリンクは追跡しません。
+初回探索の完了後に作成・削除・名前変更されたファイルの監視は行いません。stdin と stdout
+の両方に端末が必要です。
+
+各ファイルは stem、ファイル名、相対パスを別の検索フィールドとして登録します。短い
+stem 上の密な一致を優先し、親ディレクトリをまたぐ広い部分列一致には追加コストを付けます。
+Migemo モードでは、辞書に複合語全体がない場合にも、左右がそれぞれ二文字以上の二語へ
+順序付きで分割します。例えば辞書に `しょうかき -> 消化器` と `ないか -> 内科` があれば、
+`syokakinaika` から `消化器内科` へ到達できます。入力が二文字以下の間は辞書展開の候補爆発を
+避けて literal 経路だけを検索し、三文字目から Migemo 展開を開始します。
 
 ## ライブラリ
 
@@ -75,8 +84,6 @@ engine.shutdown()?;
 更新メソッドは Tokio 等へ依存しない同期 API で、返却時点では single-writer の
 Coordinator への適用が完了しています。async runtime から使う場合は blocking task
 または専用入力スレッドに置き、Snapshot は `Subscription` の通知を受けて取得します。
-CLI の `--ndjson` も、長時間動く子プロセスへ更新を逐次送る同じモデルです。
-
 queryは `Engine::submit_query` で入力順に採番・enqueueし、返された`PendingQuery`を別の
 blocking taskで待てます。後続queryのsubmit時点で古いコンパイルと検索はpreemptされます。
 `Engine::set_query` は同じ経路で完了まで待つ同期用の薄いラッパーです。
@@ -90,7 +97,9 @@ blocking taskで待てます。後続queryのsubmit時点で古いコンパイ�
 ローマ字表は設定ファイル形式を要求せず、ホストがインメモリで構築して渡します。
 
 ```rust
-use kasane_engine::{ReadingVariants, RomajiTableBuilder, RustMigemo};
+use kasane_engine::{
+    DictionarySegmentation, ReadingVariants, RomajiTableBuilder, RustMigemo,
+};
 
 let table = RomajiTableBuilder::standard()
     .replace("si", ["すぃ", "し"])
@@ -99,7 +108,8 @@ let table = RomajiTableBuilder::standard()
     .build()?;
 
 let migemo = RustMigemo::load_with_romaji_table("/path/to/dict", table)?
-    .with_reading_variants(ReadingVariants::COMMON);
+    .with_reading_variants(ReadingVariants::COMMON)
+    .with_dictionary_segmentation(DictionarySegmentation::TWO_PART);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -121,39 +131,30 @@ let migemo = RustMigemo::load_with_romaji_table("/path/to/dict", table)?
 超える場合は黙って欠落させず、queryのコンパイルエラーとして通知します。
 永続化やJSON/TOMLへの変換はホスト側の責務です。
 
+`DictionarySegmentation::TWO_PART` は、ローマ字変換後の読みを、左右とも二文字以上の
+ちょうど二語へ分割します。短い入力で候補が爆発しないよう、既定では読みが七文字以上に
+なってから分割し、この閾値は `min_reading_chars` で変更できます。完成入力は辞書完全一致、
+未完のローマ字入力は既存の辞書前方一致として評価し、分割境界には追加コストを付けます。
+既定は `NONE` で、CLI の Migemo モードは `TWO_PART` を明示的に有効化します。各片の辞書値数と
+一つの読みに対する結合結果数には独立した上限があり、超えた場合は `ExpansionError` になります。
+三語以上の全分割は候補数が急増するため、この方式では扱いません。
+
 `Engine`, `Source`, `Snapshot`, `QueryProgram`, Item 本体は内部共有に `Arc` を使います。
 Coordinator が Store の唯一の writer で、worker には不変 Item を共有します。
 全 Item のキャッシュは `Score` だけを保持し、フィールド選択とトレースは Top-K
 確定後に限って再計算します。DP 行バッファは worker ごとに再利用され、公開済み
 Snapshot と Item revision は後続更新で変更されません。Compiler は展開文字列の一覧を
 保持せず callback から prefix arena へ直接挿入し、Aligner は到達中の状態だけを処理します。
-NDJSON 境界も入力値の所有権を Item へ移し、Snapshot は借用シリアライザから writer へ
-直接流すため、ネストしたフィールド値の複製や出力用の中間 `Value`／`Vec` を作りません。
-
 上限は `EngineConfig::{query_limits,store_limits}` で設定できます。入力は検索用
 前処理より先に検証され、DP 上限などに達した Item は Snapshot の `limitations`
 に理由を残します。`Coverage` と Source の `Loading`/`Ready`/`Failed` は独立です。
 
-## Vim / Neovim
-
-[autoload/kasane.vim](autoload/kasane.vim) は CLI を子プロセスとして扱う薄い
-アダプタです。runtimepath にこの repository を加えた後、Snapshot を受け取る
-callback を渡します。
-
-```vim
-call kasane#start({message -> execute('echo ' . string(message))})
-call kasane#send({'version': 1, 'type': 'create_source', 'source': 'buffers'})
-call kasane#query('readme')
-```
-
-描画、選択項目の実行、buffer 一覧の列挙はホスト側の責務です。
-
 ## 構成
 
 - `crates/engine`: 正規化、Compiler、DAG、Aligner、Store、Runtime
-- `crates/engine-cli`: 行入力と versioned NDJSON の検証用フロントエンド
-- `fixtures`: 順位と更新列の固定例
-- `autoload`: Vim/Neovim 向けの最小 child-process adapter
+- `crates/engine-cli`: rustyline を使う対話型ファイル検索サンプル
+- `fixtures`: 順位と辞書の固定例
 
 実測条件と再実行方法は [BENCHMARKS.md](BENCHMARKS.md) に記録しています。
-設計上の契約と段階的な完了条件は [plan.md](plan.md) にあります。
+設計上の契約と段階的な完了条件は [plan.md](plan.md) にあります。今回の混在検索改善と
+A/B/C 比較の実行状況は [search-quality-plan.md](search-quality-plan.md) にあります。

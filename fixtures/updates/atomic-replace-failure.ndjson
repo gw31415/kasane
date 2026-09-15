@@ -1,6 +1,0 @@
-{"version":1,"type":"create_source","request_id":"source","source":"files"}
-{"version":1,"type":"upsert","request_id":"old","source":"files","key":"old","fields":{"title":"preserved index"}}
-{"version":1,"type":"begin_replace","request_id":"begin","source":"files","mode":"atomic","session":"refresh"}
-{"version":1,"type":"replace_upsert","request_id":"staged","session":"refresh","item":{"key":"new","fields":{"title":"discarded index"}}}
-{"version":1,"type":"source_state","request_id":"failed","source":"files","state":"failed","message":"refresh failed"}
-{"version":1,"type":"query","request_id":"verify","query":"preserved"}

@@ -11,9 +11,9 @@ mod romaji;
 mod runtime;
 mod store;
 
-pub use japanese::{Expansion, ExpansionError, JapaneseExpander, LiteralOnly, StaticExpander};
 #[cfg(feature = "migemo")]
-pub use japanese::{MigemoError, ReadingVariants, RustMigemo};
+pub use japanese::{DictionarySegmentation, MigemoError, ReadingVariants, RustMigemo};
+pub use japanese::{Expansion, ExpansionError, JapaneseExpander, LiteralOnly, StaticExpander};
 pub use model::{
     AlignmentCosts, ApplyAck, Batch, Coverage, EngineConfig, FieldId, FieldInput, Highlight,
     InterpretationKind, Item, ItemId, ItemRevision, Limitation, Mutation, Normalization,
