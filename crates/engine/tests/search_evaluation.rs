@@ -1,7 +1,8 @@
 #![cfg(feature = "migemo")]
 
-//! A small, labelled search fixture. These numbers describe only this fixture;
-//! candidate-generation recall cannot be observed through the public Snapshot API.
+//! A small, labelled search fixture. These numbers describe only this fixture.
+//! The priority index schedules hints first, then all remaining candidates;
+//! the on-demand diagnostic distinguishes registered/unmatched/ranked/displayed.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -9,10 +10,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kasane_engine::{
-    Batch, Confidence, Coverage, DictionarySegmentation, Engine, EngineConfig, FieldId, Item,
-    ItemId, JapaneseExpander, LiteralOnly, OriginSpan, ProviderIdentity, RepresentationInput,
-    RepresentationKind, RepresentationState, RustMigemo, SearchProfile, Snapshot, SourceState,
-    TypoConfig, TypoExpanding,
+    Batch, CandidateDiagnostic, CandidateEvaluation, Confidence, Coverage, DictionarySegmentation,
+    Engine, EngineConfig, EngineError, FieldId, InterpretationKind, Item, ItemId, JapaneseExpander,
+    LiteralOnly, OriginSpan, ProviderIdentity, RepresentationInput, RepresentationKind,
+    RepresentationState, RustMigemo, SearchProfile, Snapshot, SourceId, SourceState, TypoConfig,
+    TypoExpanding,
 };
 use rustmigemo::migemo::compact_dictionary_builder;
 
@@ -64,13 +66,14 @@ const PROTECTED_TASKS: &[Task] = &[
 struct TaskOutcome {
     task: Task,
     ranking: Vec<String>,
+    diagnostics: Vec<(String, CandidateDiagnostic)>,
     reachable: usize,
     recall_at_k: f64,
     reciprocal_rank: f64,
 }
 
 impl TaskOutcome {
-    fn from_snapshot(task: Task, snapshot: &Snapshot) -> Self {
+    fn from_snapshot(task: Task, snapshot: &Snapshot, engine: &Engine, source: &SourceId) -> Self {
         let ranking = snapshot
             .results()
             .iter()
@@ -102,9 +105,47 @@ impl TaskOutcome {
             .take(TOP_K)
             .position(|candidate| task.relevant.contains(&candidate.as_str()))
             .map_or(0.0, |index| 1.0 / (index + 1) as f64);
+        let diagnostics = task
+            .relevant
+            .iter()
+            .map(|key| {
+                let id = ItemId::new(source.clone(), *key);
+                let diagnostic = engine
+                    .diagnose_candidate(&id, snapshot.query_revision())
+                    .expect("labelled candidate diagnostic");
+                assert!(diagnostic.snapshot_current);
+                assert_eq!(diagnostic.snapshot_coverage, Coverage::Complete);
+                assert!(diagnostic.limitations.is_empty());
+                assert!(
+                    diagnostic.item_revision.is_some(),
+                    "labelled item registered"
+                );
+                assert_eq!(diagnostic.source_state, Some(SourceState::Ready));
+                match diagnostic.evaluation {
+                    CandidateEvaluation::Matched {
+                        rank: Some(rank), ..
+                    } => {
+                        assert_eq!(
+                            Some(rank),
+                            ranking.iter().position(|candidate| candidate == key)
+                        );
+                        assert_eq!(diagnostic.displayed_rank, Some(rank));
+                    }
+                    CandidateEvaluation::Unmatched => {
+                        assert!(!ranking.iter().any(|candidate| candidate == key));
+                        assert_eq!(diagnostic.displayed_rank, None);
+                    }
+                    ref other => {
+                        panic!("complete fixture has unexpected candidate state {other:?}")
+                    }
+                }
+                ((*key).to_owned(), diagnostic)
+            })
+            .collect();
         Self {
             task,
             ranking,
+            diagnostics,
             reachable,
             recall_at_k: recalled as f64 / task.relevant.len() as f64,
             reciprocal_rank,
@@ -117,6 +158,15 @@ impl TaskOutcome {
 
     fn position(&self, key: &str) -> Option<usize> {
         self.ranking.iter().position(|candidate| candidate == key)
+    }
+
+    fn diagnostic(&self, key: &str) -> &CandidateDiagnostic {
+        &self
+            .diagnostics
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .expect("named relevant candidate")
+            .1
     }
 }
 
@@ -217,6 +267,52 @@ fn fixed_corpus_records_input_candidate_and_hybrid_reachability() {
     assert!(c.task("sakuramachi").contains("unknown-name"));
     assert!(b.task("shkakinaika").contains("digestive"));
     assert!(c.task("shkakinaika").contains("digestive"));
+    assert_eq!(
+        a.task("sakuramachi")
+            .diagnostic("unknown-name")
+            .representation_kinds,
+        Vec::<RepresentationKind>::new(),
+    );
+    assert_eq!(
+        a.task("sakuramachi").diagnostic("unknown-name").evaluation,
+        CandidateEvaluation::Unmatched,
+    );
+    assert!(
+        a.task("sakuramachi")
+            .diagnostic("unknown-name")
+            .query_interpretations[0]
+            .contains(&InterpretationKind::Literal)
+    );
+    assert!(
+        a.task("sakuramachi")
+            .diagnostic("unknown-name")
+            .query_interpretations[0]
+            .contains(&InterpretationKind::Kana)
+    );
+    assert!(
+        !a.task("sakuramachi")
+            .diagnostic("unknown-name")
+            .query_interpretations[0]
+            .contains(&InterpretationKind::DictionaryExact)
+    );
+    assert!(
+        b.task("sakuramachi")
+            .diagnostic("unknown-name")
+            .representation_kinds
+            .contains(&RepresentationKind::ReadingRomaji)
+    );
+    assert_eq!(
+        b.task("sakuramachi")
+            .diagnostic("unknown-name")
+            .query_interpretations,
+        vec![vec![InterpretationKind::Literal]],
+    );
+    assert_eq!(
+        b.task("syokakinaika")
+            .diagnostic("compound-with-separator")
+            .evaluation,
+        CandidateEvaluation::Unmatched,
+    );
     assert_eq!(c.totals().1, c.totals().0, "hybrid fixture reachability");
     assert_eq!(c.totals().2, 1.0, "hybrid fixture Recall@3");
 
@@ -238,6 +334,15 @@ fn fixed_corpus_records_input_candidate_and_hybrid_reachability() {
                 task.reciprocal_rank,
                 task.ranking
             );
+            for (key, diagnostic) in &task.diagnostics {
+                eprintln!(
+                    "    {key}: query={:?}, representations={:?}, evaluation={:?}, displayed_rank={:?}",
+                    diagnostic.query_interpretations,
+                    diagnostic.representation_kinds,
+                    diagnostic.evaluation,
+                    diagnostic.displayed_rank
+                );
+            }
         }
     }
 }
@@ -275,12 +380,19 @@ fn time_ordered_arrival_separates_original_discovery_from_reading_match() {
     assert_eq!(discovered.known_items(), 1);
     assert_eq!(discovered.evaluated_items(), 1);
     assert!(discovered.results().is_empty());
+    let id = ItemId::new(source.id().clone(), "late");
+    let before_diagnostic = engine
+        .diagnose_candidate(&id, query_revision)
+        .expect("before-reading candidate diagnosis");
+    assert_eq!(before_diagnostic.evaluation, CandidateEvaluation::Unmatched);
+    assert!(before_diagnostic.representation_kinds.is_empty());
+    assert!(before_diagnostic.snapshot_current);
+    assert_eq!(before_diagnostic.displayed_rank, None);
     assert!(matches!(
         discovered.representation_states()[0].1,
         RepresentationState::Building { pending: 1, .. }
     ));
 
-    let id = ItemId::new(source.id().clone(), "late");
     let epoch = source.producer().epoch();
     assert!(
         source
@@ -311,6 +423,19 @@ fn time_ordered_arrival_separates_original_discovery_from_reading_match() {
     assert_eq!(enriched.known_items(), 1);
     assert_eq!(enriched.evaluated_items(), 1);
     assert!(enriched.store_revision() > discovered.store_revision());
+    let after_diagnostic = engine
+        .diagnose_candidate(&id, query_revision)
+        .expect("after-reading candidate diagnosis");
+    assert!(
+        after_diagnostic
+            .representation_kinds
+            .contains(&RepresentationKind::ReadingRomaji)
+    );
+    assert!(matches!(
+        after_diagnostic.evaluation,
+        CandidateEvaluation::Matched { rank: Some(0), .. }
+    ));
+    assert_eq!(after_diagnostic.displayed_rank, Some(0));
 
     source.remove("late").expect("delete candidate");
     let next_query = engine
@@ -321,6 +446,17 @@ fn time_ordered_arrival_separates_original_discovery_from_reading_match() {
     });
     assert_eq!(deleted.known_items(), 0);
     assert!(deleted.results().is_empty());
+    let deleted_diagnostic = engine
+        .diagnose_candidate(&id, next_query)
+        .expect("deleted candidate diagnosis");
+    assert_eq!(
+        deleted_diagnostic.evaluation,
+        CandidateEvaluation::NotRegistered
+    );
+    assert!(matches!(
+        engine.diagnose_candidate(&id, query_revision),
+        Err(EngineError::StaleQueryRevision { .. })
+    ));
     assert!(
         !source
             .upsert_representations_if_current(
@@ -361,7 +497,7 @@ fn evaluate_route<E: JapaneseExpander>(
             snapshot.limitations().is_empty(),
             "{label}: comparison requires a search without model limits"
         );
-        TaskOutcome::from_snapshot(task, &snapshot)
+        TaskOutcome::from_snapshot(task, &snapshot, &engine, source.id())
     };
     let tasks = SEARCH_TASKS.iter().copied().map(run).collect();
     let protected = PROTECTED_TASKS.iter().copied().map(run).collect();

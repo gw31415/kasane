@@ -806,6 +806,15 @@ impl Store {
         self.items.get(id)
     }
 
+    pub(crate) fn source_status(
+        &self,
+        source: &SourceId,
+    ) -> Option<(&SourceState, &RepresentationState)> {
+        self.sources
+            .get(source)
+            .map(|record| (&record.state, &record.representation_state))
+    }
+
     /// Rebuilds an original candidate for enrichment without copying normalized data.
     pub fn rehydrate(&self, id: &ItemId) -> Option<Item> {
         let prepared = self.items.get(id)?;

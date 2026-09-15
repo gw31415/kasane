@@ -673,6 +673,25 @@ impl QueryProgram {
         &self.0.terms
     }
 
+    /// Interpretation kinds retained by each AND term after graph deduplication.
+    pub(crate) fn diagnostic_interpretations(&self) -> Vec<Vec<InterpretationKind>> {
+        self.0
+            .terms
+            .iter()
+            .map(|term| {
+                let mut kinds = Vec::new();
+                for state in &term.graph.states {
+                    if let Some(interpretation) = state.accepting
+                        && !kinds.contains(&interpretation.kind)
+                    {
+                        kinds.push(interpretation.kind);
+                    }
+                }
+                kinds
+            })
+            .collect()
+    }
+
     pub(crate) fn limits(&self) -> QueryLimits {
         self.0.limits
     }

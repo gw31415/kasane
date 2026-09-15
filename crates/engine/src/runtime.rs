@@ -16,13 +16,14 @@ use crate::align::{Cancellation, ScoreScratch};
 use crate::index::CandidateIndex;
 use crate::japanese::JapaneseExpander;
 use crate::model::{
-    ApplyAck, Batch, Coverage, EngineConfig, Item, ItemId, ItemRevision, Limitation,
-    MemoryDiagnostics, ProducerEpoch, QueryRevision, ReplaceMode, RepresentationState, Score,
-    SearchDiagnostics, SearchProfile, SearchResult, SessionId, Snapshot, SnapshotData,
+    ApplyAck, Batch, Coverage, EngineConfig, InterpretationKind, Item, ItemId, ItemRevision,
+    Limitation, MemoryDiagnostics, ProducerEpoch, QueryRevision, ReplaceMode, RepresentationState,
+    Score, SearchDiagnostics, SearchProfile, SearchResult, SessionId, Snapshot, SnapshotData,
     SnapshotSequence, SourceId, SourceState, StoreRevision,
 };
 use crate::query::{CompileError, QueryCompiler, QueryProgram};
 use crate::rank::{RankError, score_item_cancellable, trace_result_cancellable};
+use crate::representation::RepresentationKind;
 use crate::store::{PreparedItem, Store, StoreChange, StoreError};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -41,6 +42,57 @@ pub enum EngineError {
     Store(#[from] StoreError),
     #[error("search worker failed: {0}")]
     Worker(String),
+    #[error(
+        "query revision {requested} is stale or superseded (coordinator revision: {current:?})"
+    )]
+    StaleQueryRevision {
+        requested: QueryRevision,
+        current: Option<QueryRevision>,
+    },
+}
+
+/// The cached result of scoring one visible candidate under the active query plan.
+/// An unmatched result is not proof that the user's intended reading is known.
+/// `NotRegistered` means absent from the visible Store; discovery, deletion,
+/// and Atomic staging require source-event context to distinguish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CandidateEvaluation {
+    NotRegistered,
+    Pending,
+    Unmatched,
+    Matched { score: Score, rank: Option<usize> },
+    Error(Limitation),
+}
+
+/// On-demand evidence for locating a labelled candidate's search loss stage.
+/// `rank` is exact only after every current item has been scored without error.
+/// `displayed_rank` refers to the latest published Snapshot only when
+/// `snapshot_current` is true. This diagnostic walks the query graph and,
+/// when needed, the index and cache; it should not run on every keystroke.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CandidateDiagnostic {
+    pub query_revision: QueryRevision,
+    pub store_revision: StoreRevision,
+    pub item_revision: Option<ItemRevision>,
+    pub source_state: Option<SourceState>,
+    pub representation_state: Option<RepresentationState>,
+    pub representation_kinds: Vec<RepresentationKind>,
+    /// Retained query interpretation kinds per AND term, in input order. These
+    /// kinds do not reveal the full graph paths or why an alignment failed.
+    pub query_interpretations: Vec<Vec<InterpretationKind>>,
+    /// Whether the item entered the indexed priority batch at query start.
+    /// `None` means full-scan mode or a Store change after query start, when
+    /// reconstructing the old index selection would be unsafe. Indexed search
+    /// still scans all items.
+    pub priority_at_query_start: Option<bool>,
+    pub priority_snapshot_revision: Option<StoreRevision>,
+    pub evaluation: CandidateEvaluation,
+    pub snapshot_current: bool,
+    pub snapshot_coverage: Coverage,
+    pub displayed_rank: Option<usize>,
+    pub limitations: Vec<Limitation>,
 }
 
 #[derive(Clone)]
@@ -260,6 +312,21 @@ impl Engine {
     /// payload subtotal, rather than an RSS or allocator-heap measurement.
     pub fn memory_diagnostics(&self) -> Result<MemoryDiagnostics, EngineError> {
         self.request(|reply| Command::MemoryDiagnostics { reply })
+    }
+
+    /// Inspects one candidate against a specific active query generation.
+    /// The coordinator performs this read serially with corpus updates.
+    pub fn diagnose_candidate(
+        &self,
+        id: &ItemId,
+        query_revision: QueryRevision,
+    ) -> Result<CandidateDiagnostic, EngineError> {
+        let id = id.clone();
+        self.request(|reply| Command::DiagnoseCandidate {
+            id,
+            query_revision,
+            reply,
+        })
     }
 
     pub fn subscribe(&self) -> Result<Subscription, EngineError> {
@@ -695,6 +762,11 @@ enum Command {
     MemoryDiagnostics {
         reply: Reply<MemoryDiagnostics>,
     },
+    DiagnoseCandidate {
+        id: ItemId,
+        query_revision: QueryRevision,
+        reply: Reply<CandidateDiagnostic>,
+    },
     CreateSource {
         id: SourceId,
         reply: Reply<ProducerEpoch>,
@@ -882,6 +954,7 @@ struct ActiveSearch {
     token: Arc<SearchToken>,
     pending_jobs: usize,
     query_limitations: Vec<Limitation>,
+    priority_snapshot_revision: StoreRevision,
     published_progress: bool,
     next_progress_items: usize,
     started_at: Instant,
@@ -897,6 +970,18 @@ enum CacheOutcome {
 struct CachedEvaluation {
     item_revision: ItemRevision,
     outcome: CacheOutcome,
+}
+
+fn compare_candidates(
+    left: &PreparedItem,
+    left_score: Score,
+    right: &PreparedItem,
+    right_score: Score,
+) -> std::cmp::Ordering {
+    left_score
+        .cmp(&right_score)
+        .then_with(|| right.rank_hint.cmp(&left.rank_hint))
+        .then_with(|| left.id.cmp(&right.id))
 }
 
 struct Coordinator {
@@ -1031,6 +1116,13 @@ impl Coordinator {
         match command {
             Command::MemoryDiagnostics { reply } => {
                 let _ = reply.send(self.memory_diagnostics());
+            }
+            Command::DiagnoseCandidate {
+                id,
+                query_revision,
+                reply,
+            } => {
+                let _ = reply.send(self.candidate_diagnostic(&id, query_revision));
             }
             Command::CreateSource { id, reply } => {
                 let result = self.store.create_source(id).map_err(EngineError::from);
@@ -1388,6 +1480,139 @@ impl Coordinator {
         Ok(memory)
     }
 
+    fn candidate_diagnostic(
+        &self,
+        id: &ItemId,
+        requested: QueryRevision,
+    ) -> Result<CandidateDiagnostic, EngineError> {
+        let current = self.active.as_ref().map(|active| active.revision);
+        let Some(active) = self.active.as_ref() else {
+            return Err(EngineError::StaleQueryRevision { requested, current });
+        };
+        if active.revision != requested
+            || active.request != self.query_requests.load(Ordering::Acquire)
+        {
+            return Err(EngineError::StaleQueryRevision { requested, current });
+        }
+        let snapshot = {
+            let latest = self.latest.read().map_err(|_| EngineError::Poisoned)?;
+            Arc::clone(&*latest)
+        };
+        let store_revision = self.store.revision();
+        let snapshot_current =
+            snapshot.query_revision == requested && snapshot.store_revision == store_revision;
+        let (source_state, representation_state) = self
+            .store
+            .source_status(id.source())
+            .map_or((None, None), |(source, representation)| {
+                (Some(source.clone()), Some(representation.clone()))
+            });
+        let item = self.store.get(id);
+        let item_revision = item.map(|item| item.revision);
+        let representation_kinds = item.map_or_else(Vec::new, |item| {
+            item.representations
+                .iter()
+                .map(|representation| representation.kind)
+                .collect()
+        });
+        let evaluation = match item {
+            None => CandidateEvaluation::NotRegistered,
+            Some(item) => match self
+                .cache
+                .get(id)
+                .filter(|cached| cached.item_revision == item.revision)
+            {
+                None => CandidateEvaluation::Pending,
+                Some(CachedEvaluation {
+                    outcome: CacheOutcome::Unmatched,
+                    ..
+                }) => CandidateEvaluation::Unmatched,
+                Some(CachedEvaluation {
+                    outcome: CacheOutcome::Error(error),
+                    ..
+                }) => CandidateEvaluation::Error(error.clone()),
+                Some(CachedEvaluation {
+                    outcome: CacheOutcome::Matched(score),
+                    ..
+                }) => {
+                    let mut evaluated = 0usize;
+                    let mut errors = 0usize;
+                    let mut better = 0usize;
+                    for (other_id, cached) in &self.cache {
+                        let Some(other) = self.store.get(other_id) else {
+                            continue;
+                        };
+                        if other.revision != cached.item_revision {
+                            continue;
+                        }
+                        evaluated += 1;
+                        match &cached.outcome {
+                            CacheOutcome::Matched(other_score) => {
+                                if compare_candidates(other, *other_score, item, *score).is_lt() {
+                                    better += 1;
+                                }
+                            }
+                            CacheOutcome::Error(_) => errors += 1,
+                            CacheOutcome::Unmatched => {}
+                        }
+                    }
+                    let rank =
+                        (evaluated == self.store.len() && errors == 0 && active.pending_jobs == 0)
+                            .then_some(better);
+                    CandidateEvaluation::Matched {
+                        score: *score,
+                        rank,
+                    }
+                }
+            },
+        };
+        let displayed_rank = snapshot_current
+            .then(|| {
+                snapshot.results.iter().position(|result| {
+                    result.item.id == *id && Some(result.item.revision) == item_revision
+                })
+            })
+            .flatten();
+        let mut limitations = active.query_limitations.clone();
+        if snapshot_current {
+            for limitation in &snapshot.limitations {
+                if !limitations.contains(limitation) {
+                    limitations.push(limitation.clone());
+                }
+            }
+        }
+        if active.request != self.query_requests.load(Ordering::Acquire) {
+            return Err(EngineError::StaleQueryRevision { requested, current });
+        }
+        let (priority_at_query_start, priority_snapshot_revision) =
+            self.index.as_ref().map_or((None, None), |index| {
+                let selected = (store_revision == active.priority_snapshot_revision).then(|| {
+                    self.store.get(id).is_some()
+                        && index
+                            .priority_ids(&active.program)
+                            .iter()
+                            .any(|selected| selected == id)
+                });
+                (selected, Some(active.priority_snapshot_revision))
+            });
+        Ok(CandidateDiagnostic {
+            query_revision: requested,
+            store_revision,
+            item_revision,
+            source_state,
+            representation_state,
+            representation_kinds,
+            query_interpretations: active.program.diagnostic_interpretations(),
+            priority_at_query_start,
+            priority_snapshot_revision,
+            evaluation,
+            snapshot_current,
+            snapshot_coverage: snapshot.coverage,
+            displayed_rank,
+            limitations,
+        })
+    }
+
     #[cfg(test)]
     fn start_query(&mut self, program: QueryProgram) -> QueryRevision {
         let request = self.query_requests.load(Ordering::Acquire);
@@ -1413,6 +1638,7 @@ impl Coordinator {
             token,
             pending_jobs: 0,
             query_limitations,
+            priority_snapshot_revision: self.store.revision(),
             published_progress: false,
             next_progress_items: self.config.snapshot_batch.get(),
             started_at,
@@ -1704,10 +1930,7 @@ impl Coordinator {
         let compare =
             |(left_item, left_score): &(&Arc<PreparedItem>, Score),
              (right_item, right_score): &(&Arc<PreparedItem>, Score)| {
-                left_score
-                    .cmp(right_score)
-                    .then_with(|| right_item.rank_hint.cmp(&left_item.rank_hint))
-                    .then_with(|| left_item.id.cmp(&right_item.id))
+                compare_candidates(left_item, *left_score, right_item, *right_score)
             };
         let result_limit = self.config.result_limit.get();
         if ranked.len() > result_limit {
