@@ -294,10 +294,149 @@ struct Replacement {
     staging: BTreeMap<ItemId, Arc<PreparedItem>>,
 }
 
+const ITEM_CHUNK_TARGET: usize = 512;
+const ITEM_CHUNK_MAX: usize = ITEM_CHUNK_TARGET * 2;
+
+/// Immutable, ID-ordered candidate groups. Jobs keep an old version alive
+/// while the Store replaces only groups touched by visible mutations.
+#[derive(Debug, Default)]
+pub(crate) struct ItemChunks {
+    pub chunks: Vec<Arc<[Arc<PreparedItem>]>>,
+    pub len: usize,
+}
+
+impl ItemChunks {
+    fn affected_chunk(&self, id: &ItemId) -> usize {
+        self.chunks
+            .partition_point(|chunk| chunk.last().is_some_and(|last| last.id.cmp(id).is_lt()))
+    }
+
+    fn push_split(output: &mut Vec<Arc<[Arc<PreparedItem>]>>, mut items: Vec<Arc<PreparedItem>>) {
+        while items.len() > ITEM_CHUNK_MAX {
+            let remaining = items.split_off(ITEM_CHUNK_TARGET);
+            output.push(Arc::from(items));
+            items = remaining;
+        }
+        if !items.is_empty() {
+            output.push(Arc::from(items));
+        }
+    }
+
+    fn apply(&self, change: &StoreChange) -> Self {
+        let mut by_chunk = BTreeMap::<usize, BTreeMap<&ItemId, Option<&Arc<PreparedItem>>>>::new();
+        for id in &change.removed {
+            by_chunk
+                .entry(self.affected_chunk(id))
+                .or_default()
+                .insert(id, None);
+        }
+        for item in &change.changed {
+            by_chunk
+                .entry(self.affected_chunk(&item.id))
+                .or_default()
+                .insert(&item.id, Some(item));
+        }
+        let mut next = Vec::with_capacity(self.chunks.len() + by_chunk.len());
+        for (index, chunk) in self.chunks.iter().enumerate() {
+            let Some(mutations) = by_chunk.remove(&index) else {
+                next.push(Arc::clone(chunk));
+                continue;
+            };
+            let mut items = chunk.to_vec();
+            for (id, replacement) in mutations {
+                match items.binary_search_by(|item| item.id.cmp(id)) {
+                    Ok(position) => {
+                        if let Some(replacement) = replacement {
+                            items[position] = Arc::clone(replacement);
+                        } else {
+                            items.remove(position);
+                        }
+                    }
+                    Err(position) => {
+                        if let Some(replacement) = replacement {
+                            items.insert(position, Arc::clone(replacement));
+                        }
+                    }
+                }
+            }
+            Self::push_split(&mut next, items);
+        }
+        if let Some(mutations) = by_chunk.remove(&self.chunks.len()) {
+            let items = mutations
+                .into_values()
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>();
+            Self::push_split(&mut next, items);
+        }
+        debug_assert!(by_chunk.is_empty());
+
+        // Deletes can leave tiny neighboring groups. Merge them without
+        // touching the other groups or the PreparedItems they share.
+        let mut merged: Vec<Arc<[Arc<PreparedItem>]>> = Vec::with_capacity(next.len());
+        for chunk in next {
+            if let Some(previous) = merged.last_mut()
+                && (previous.len() < ITEM_CHUNK_TARGET / 2 || chunk.len() < ITEM_CHUNK_TARGET / 2)
+                && previous.len() + chunk.len() <= ITEM_CHUNK_MAX
+            {
+                let mut joined = previous.iter().cloned().collect::<Vec<_>>();
+                joined.extend(chunk.iter().cloned());
+                *previous = Arc::from(joined);
+            } else {
+                merged.push(chunk);
+            }
+        }
+        let len = merged.iter().map(|chunk| chunk.len()).sum();
+        Self {
+            chunks: merged,
+            len,
+        }
+    }
+
+    pub(crate) fn payload_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.chunks.capacity() * std::mem::size_of::<Arc<[Arc<PreparedItem>]>>()
+            + self
+                .chunks
+                .iter()
+                .map(|chunk| chunk.len() * std::mem::size_of::<Arc<PreparedItem>>())
+                .sum::<usize>()
+    }
+
+    fn pair_payload_bytes(&self, next: &Self) -> usize {
+        let mut previous_index = 0;
+        let mut next_index = 0;
+        let mut shared_bytes = 0;
+        while previous_index < self.chunks.len() && next_index < next.chunks.len() {
+            let previous = &self.chunks[previous_index];
+            let current = &next.chunks[next_index];
+            match previous
+                .last()
+                .expect("candidate group is nonempty")
+                .id
+                .cmp(&current.last().expect("candidate group is nonempty").id)
+            {
+                std::cmp::Ordering::Less => previous_index += 1,
+                std::cmp::Ordering::Greater => next_index += 1,
+                std::cmp::Ordering::Equal => {
+                    if Arc::ptr_eq(previous, current) {
+                        shared_bytes += previous.len() * std::mem::size_of::<Arc<PreparedItem>>();
+                    }
+                    previous_index += 1;
+                    next_index += 1;
+                }
+            }
+        }
+        self.payload_bytes() + next.payload_bytes() - shared_bytes
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Store {
     sources: BTreeMap<SourceId, SourceRecord>,
     items: BTreeMap<ItemId, Arc<PreparedItem>>,
+    item_chunks: Arc<ItemChunks>,
+    last_item_chunks_pair_payload_bytes: usize,
     store_revision: u64,
     item_revision: u64,
     replacement_id: u64,
@@ -505,6 +644,8 @@ impl Store {
             // the previous provider must not outlive its disabled identity.
             let stripped = self.clear_source_representations(source);
             change.changed.extend(stripped.changed);
+        } else {
+            self.refresh_item_chunks(&change);
         }
         change.revision = self.bump_store_revision();
         Ok((id, next_epoch, change))
@@ -570,11 +711,13 @@ impl Store {
         } else {
             self.bump_store_revision()
         };
-        Ok(StoreChange {
+        let change = StoreChange {
             revision,
             changed,
             removed,
-        })
+        };
+        self.refresh_item_chunks(&change);
+        Ok(change)
     }
 
     pub fn abort_replace(
@@ -733,11 +876,13 @@ impl Store {
         } else {
             self.bump_store_revision()
         };
-        StoreChange {
+        let change = StoreChange {
             revision,
             changed,
             removed: Vec::new(),
-        }
+        };
+        self.refresh_item_chunks(&change);
+        change
     }
 
     pub fn representation_provider(&self, source: &SourceId) -> Option<&ProviderIdentity> {
@@ -798,8 +943,8 @@ impl Store {
         )
     }
 
-    pub fn items_snapshot(&self) -> Arc<[Arc<PreparedItem>]> {
-        self.items.values().map(Arc::clone).collect()
+    pub fn items_snapshot(&self) -> Arc<ItemChunks> {
+        Arc::clone(&self.item_chunks)
     }
 
     pub fn get(&self, id: &ItemId) -> Option<&Arc<PreparedItem>> {
@@ -842,6 +987,9 @@ impl Store {
                 + self.items.len() * std::mem::size_of::<(ItemId, Arc<PreparedItem>)>(),
             ..MemoryDiagnostics::default()
         };
+        memory.candidate_order_payload_bytes = self.item_chunks.payload_bytes();
+        memory.candidate_order_last_update_pair_payload_bytes =
+            self.last_item_chunks_pair_payload_bytes;
         let mut counted = BTreeSet::<usize>::new();
         for item in self.items.values() {
             if counted.insert(Arc::as_ptr(item) as usize) {
@@ -951,11 +1099,44 @@ impl Store {
         } else {
             self.bump_store_revision()
         };
-        StoreChange {
+        let change = StoreChange {
             revision,
             changed,
             removed,
+        };
+        self.refresh_item_chunks(&change);
+        change
+    }
+
+    fn refresh_item_chunks(&mut self, change: &StoreChange) {
+        let touched = change.changed.len() + change.removed.len();
+        if touched == 0 {
+            return;
         }
+        let previous = Arc::clone(&self.item_chunks);
+        if touched > ITEM_CHUNK_MAX * 4 && touched > self.items.len() / 4 {
+            // Atomic replacements and provider-wide invalidation touch many
+            // groups; rebuild once instead of holding a huge mutation map.
+            let mut chunks = Vec::new();
+            let mut current = Vec::with_capacity(ITEM_CHUNK_TARGET);
+            for item in self.items.values() {
+                current.push(Arc::clone(item));
+                if current.len() == ITEM_CHUNK_TARGET {
+                    chunks.push(Arc::from(std::mem::take(&mut current)));
+                }
+            }
+            if !current.is_empty() {
+                chunks.push(Arc::from(current));
+            }
+            self.item_chunks = Arc::new(ItemChunks {
+                chunks,
+                len: self.items.len(),
+            });
+        } else {
+            self.item_chunks = Arc::new(self.item_chunks.apply(change));
+        }
+        self.last_item_chunks_pair_payload_bytes = previous.pair_payload_bytes(&self.item_chunks);
+        debug_assert_eq!(self.item_chunks.len, self.items.len());
     }
 
     fn take_replacement(
@@ -1048,6 +1229,100 @@ mod tests {
             Confidence::CERTAIN,
             4,
         ))
+    }
+
+    #[test]
+    fn candidate_chunks_keep_id_order_and_share_untouched_groups_across_updates() {
+        let mut store = Store::default();
+        let source = SourceId::new("files");
+        let epoch = store.create_source(source.clone()).expect("source");
+        for start in (0..3200).step_by(256) {
+            let batch = (start..(start + 256).min(3200)).fold(Batch::new(), |batch, index| {
+                batch.upsert(item(&format!("item-{index:04}"), "alpha"))
+            });
+            store
+                .apply_batch(&source, epoch, None, batch, Normalization::default())
+                .expect("ingest");
+        }
+        let old = store.items_snapshot();
+        assert!(old.chunks.len() >= 3);
+        assert!(Arc::ptr_eq(&old, &store.items_snapshot()));
+        let middle = old.chunks[1][old.chunks[1].len() / 2].id.clone();
+        let old_revision = store.get(&middle).expect("old item").revision;
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(item(&middle.key().to_string_lossy(), "xxalpha")),
+                Normalization::default(),
+            )
+            .expect("update middle group");
+        let updated = store.items_snapshot();
+        assert!(!Arc::ptr_eq(&old, &updated));
+        assert!(Arc::ptr_eq(&old.chunks[0], &updated.chunks[0]));
+        assert!(Arc::ptr_eq(
+            old.chunks.last().expect("old tail"),
+            updated.chunks.last().expect("new tail")
+        ));
+        assert_ne!(store.get(&middle).expect("new item").revision, old_revision);
+        assert_eq!(
+            old.chunks[1]
+                .iter()
+                .find(|item| item.id == middle)
+                .expect("old group keeps item")
+                .revision,
+            old_revision
+        );
+        assert!(
+            store.last_item_chunks_pair_payload_bytes
+                < old.payload_bytes() + updated.payload_bytes(),
+            "shared groups should not be counted twice"
+        );
+
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new()
+                    .remove("item-0512")
+                    .upsert(item("item-0511a", "alpha")),
+                Normalization::default(),
+            )
+            .expect("delete and insert across an ID boundary");
+        let current = store.items_snapshot();
+        let grouped = current
+            .chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().map(|item| (&item.id, item.revision)))
+            .collect::<Vec<_>>();
+        let oracle = store
+            .items
+            .iter()
+            .map(|(id, item)| (id, item.revision))
+            .collect::<Vec<_>>();
+        assert_eq!(grouped, oracle);
+
+        let (replace_id, next_epoch, _) = store
+            .begin_replace(&source, epoch, ReplaceMode::Atomic)
+            .expect("begin atomic replace");
+        store
+            .apply_batch(
+                &source,
+                next_epoch,
+                Some(replace_id),
+                Batch::new().upsert(item("replacement", "replacement")),
+                Normalization::default(),
+            )
+            .expect("stage replacement");
+        assert!(Arc::ptr_eq(&current, &store.items_snapshot()));
+        store
+            .commit_replace(&source, next_epoch, replace_id)
+            .expect("commit replacement");
+        assert_eq!(store.items_snapshot().len, 1);
+        assert_eq!(current.len, 3200);
+        assert_eq!(old.len, 3200);
     }
 
     #[test]

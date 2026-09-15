@@ -30,7 +30,9 @@ use crate::representation::{
     CandidateText, RepresentationError, RepresentationInput, RepresentationKind,
     RepresentationLimits,
 };
-use crate::store::{PreparedItem, PreparedRepresentation, Store, StoreChange, StoreError};
+use crate::store::{
+    ItemChunks, PreparedItem, PreparedRepresentation, Store, StoreChange, StoreError,
+};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum EngineError {
@@ -1180,6 +1182,16 @@ enum WorkerJob {
         query_revision: QueryRevision,
         program: QueryProgram,
         items: Arc<[Arc<PreparedItem>]>,
+        range: std::ops::Range<usize>,
+        token: Arc<SearchToken>,
+        profile: Arc<SearchProfile>,
+        result_batch: NonZeroUsize,
+        skip_ids: Option<Arc<std::collections::BTreeSet<ItemId>>>,
+    },
+    SearchChunks {
+        query_revision: QueryRevision,
+        program: QueryProgram,
+        chunks: Arc<ItemChunks>,
         range: std::ops::Range<usize>,
         token: Arc<SearchToken>,
         profile: Arc<SearchProfile>,
@@ -2487,10 +2499,9 @@ impl Coordinator {
         self.publish();
     }
 
-    fn schedule_indexed_query(&mut self, items: Arc<[Arc<PreparedItem>]>) {
+    fn schedule_indexed_query(&mut self, items: Arc<ItemChunks>) {
         let Some(index) = &self.index else {
-            let len = items.len();
-            self.schedule(items, 0..len);
+            self.schedule_chunks(items, None);
             return;
         };
         let Some(active) = &self.active else {
@@ -2502,8 +2513,7 @@ impl Coordinator {
             if let Some(active) = &mut self.active {
                 active.diagnostics.priority_selection = priority_started.elapsed();
             }
-            let len = items.len();
-            self.schedule(items, 0..len);
+            self.schedule_chunks(items, None);
             return;
         }
 
@@ -2520,7 +2530,7 @@ impl Coordinator {
         }
         let priority: Arc<[Arc<PreparedItem>]> = Arc::from(priority);
         let priority_len = priority.len();
-        let full_len = items.len();
+        let full_len = items.len;
         if let Some(active) = &mut self.active {
             active.diagnostics.priority_selection = priority_started.elapsed();
             active.diagnostics.priority_items = priority_len;
@@ -2542,10 +2552,39 @@ impl Coordinator {
         if selected.len() == full_len {
             return;
         }
-        // Reuse the complete immutable snapshot and skip the small priority
-        // set in workers. This avoids allocating a second O(N) pointer array
-        // on every keystroke while still evaluating each item exactly once.
-        self.schedule_skipping(items, 0..full_len, Some(Arc::new(selected)));
+        // Reuse the complete immutable chunk set and skip the small priority
+        // set in workers. No O(N) pointer array is made on this keystroke.
+        self.schedule_chunks(items, Some(Arc::new(selected)));
+    }
+
+    fn schedule_chunks(
+        &mut self,
+        chunks: Arc<ItemChunks>,
+        skip_ids: Option<Arc<std::collections::BTreeSet<ItemId>>>,
+    ) {
+        let total = chunks.chunks.len();
+        if total == 0 {
+            return;
+        }
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let jobs = self.config.worker_count.get().min(total);
+        let group = total.div_ceil(jobs);
+        for start in (0..total).step_by(group) {
+            let job = WorkerJob::SearchChunks {
+                query_revision: active.revision,
+                program: active.program.clone(),
+                chunks: Arc::clone(&chunks),
+                range: start..(start + group).min(total),
+                token: Arc::clone(&active.token),
+                profile: Arc::clone(&self.profile),
+                result_batch: self.config.snapshot_batch,
+                skip_ids: skip_ids.clone(),
+            };
+            self.job_backlog.push_back(job);
+            active.pending_jobs += 1;
+        }
     }
 
     fn schedule(&mut self, items: Arc<[Arc<PreparedItem>]>, full_range: std::ops::Range<usize>) {
@@ -2913,14 +2952,111 @@ impl Coordinator {
     }
 }
 
+struct WorkerSearch<'a> {
+    query_revision: QueryRevision,
+    program: &'a QueryProgram,
+    token: &'a SearchToken,
+    profile: &'a SearchProfile,
+    result_batch: NonZeroUsize,
+    skip_ids: Option<&'a BTreeSet<ItemId>>,
+}
+
+/// Returns `Ok(true)` after a scoring panic and `Err(())` if the event
+/// channel closes. Each progress event borrows its item IDs through the same
+/// immutable group instead of cloning one Arc per evaluated candidate.
+fn evaluate_item_group(
+    search: &WorkerSearch<'_>,
+    items: Arc<[Arc<PreparedItem>]>,
+    range: std::ops::Range<usize>,
+    scratch: &mut ScoreScratch,
+    events: &Sender<WorkerEvent>,
+    gauge: &WorkerMemoryGauge,
+) -> Result<bool, ()> {
+    let dictionary_generation = search.program.dictionary_generation();
+    let mut evaluations = Vec::with_capacity(search.result_batch.get());
+    let mut batch_score_elapsed = Duration::ZERO;
+    for index in range {
+        if search.token.cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        if search
+            .skip_ids
+            .is_some_and(|ids| ids.contains(&items[index].id))
+        {
+            continue;
+        }
+        let score_started = Instant::now();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            score_item_cancellable(
+                scratch,
+                search.program,
+                &items[index],
+                search.profile,
+                search.token,
+            )
+        }));
+        batch_score_elapsed += score_started.elapsed();
+        let result = match result {
+            Ok(result) => result,
+            Err(_) => {
+                let _ = events.send(WorkerEvent::Failed {
+                    query_revision: search.query_revision,
+                    dictionary_generation,
+                    detail: "search worker panicked while evaluating an item".to_owned(),
+                });
+                return Ok(true);
+            }
+        };
+        evaluations.push(Evaluation {
+            item_index: index,
+            result,
+        });
+        if evaluations.len() == search.result_batch.get() {
+            gauge
+                .scratch_capacity_bytes
+                .store(scratch.retained_capacity_bytes(), Ordering::Release);
+            events
+                .send(WorkerEvent::Progress {
+                    query_revision: search.query_revision,
+                    dictionary_generation,
+                    items: Arc::clone(&items),
+                    evaluations: std::mem::take(&mut evaluations),
+                    score_elapsed: std::mem::take(&mut batch_score_elapsed),
+                })
+                .map_err(|_| ())?;
+        }
+    }
+    gauge
+        .scratch_capacity_bytes
+        .store(scratch.retained_capacity_bytes(), Ordering::Release);
+    if !evaluations.is_empty() {
+        events
+            .send(WorkerEvent::Progress {
+                query_revision: search.query_revision,
+                dictionary_generation,
+                items,
+                evaluations,
+                score_elapsed: batch_score_elapsed,
+            })
+            .map_err(|_| ())?;
+    }
+    Ok(false)
+}
+
 fn worker_loop(
     jobs: &Receiver<WorkerJob>,
     events: &Sender<WorkerEvent>,
     gauge: &WorkerMemoryGauge,
 ) {
+    enum JobItems {
+        Flat(Arc<[Arc<PreparedItem>]>, std::ops::Range<usize>),
+        Chunks(Arc<ItemChunks>, std::ops::Range<usize>),
+    }
+
     let mut scratch = ScoreScratch::default();
     while let Ok(job) = jobs.recv() {
-        match job {
+        let (query_revision, program, job_items, token, profile, result_batch, skip_ids) = match job
+        {
             WorkerJob::Search {
                 query_revision,
                 program,
@@ -2930,97 +3066,81 @@ fn worker_loop(
                 profile,
                 result_batch,
                 skip_ids,
-            } => {
-                let dictionary_generation = program.dictionary_generation();
-                let mut evaluations = Vec::with_capacity(result_batch.get());
-                let mut batch_score_elapsed = Duration::ZERO;
+            } => (
+                query_revision,
+                program,
+                JobItems::Flat(items, range),
+                token,
+                profile,
+                result_batch,
+                skip_ids,
+            ),
+            WorkerJob::SearchChunks {
+                query_revision,
+                program,
+                chunks,
+                range,
+                token,
+                profile,
+                result_batch,
+                skip_ids,
+            } => (
+                query_revision,
+                program,
+                JobItems::Chunks(chunks, range),
+                token,
+                profile,
+                result_batch,
+                skip_ids,
+            ),
+        };
+        let search = WorkerSearch {
+            query_revision,
+            program: &program,
+            token: &token,
+            profile: &profile,
+            result_batch,
+            skip_ids: skip_ids.as_deref(),
+        };
+        let failed = match job_items {
+            JobItems::Flat(items, range) => {
+                match evaluate_item_group(&search, items, range, &mut scratch, events, gauge) {
+                    Ok(failed) => failed,
+                    Err(()) => return,
+                }
+            }
+            JobItems::Chunks(chunks, range) => {
                 let mut failed = false;
                 for index in range {
                     if token.cancelled.load(Ordering::Acquire) {
                         break;
                     }
-                    if skip_ids
-                        .as_ref()
-                        .is_some_and(|ids| ids.contains(&items[index].id))
-                    {
-                        continue;
-                    }
-                    let score_started = Instant::now();
-                    let result = catch_unwind(AssertUnwindSafe(|| {
-                        score_item_cancellable(
-                            &mut scratch,
-                            &program,
-                            &items[index],
-                            &profile,
-                            &*token,
-                        )
-                    }));
-                    batch_score_elapsed += score_started.elapsed();
-                    let result = match result {
-                        Ok(result) => result,
-                        Err(_) => {
-                            let _ = events.send(WorkerEvent::Failed {
-                                query_revision,
-                                dictionary_generation,
-                                detail: "search worker panicked while evaluating an item"
-                                    .to_owned(),
-                            });
-                            failed = true;
-                            break;
+                    let items = Arc::clone(&chunks.chunks[index]);
+                    let len = items.len();
+                    match evaluate_item_group(&search, items, 0..len, &mut scratch, events, gauge) {
+                        Ok(panicked) => {
+                            if panicked {
+                                failed = true;
+                                break;
+                            }
                         }
-                    };
-                    evaluations.push(Evaluation {
-                        item_index: index,
-                        result,
-                    });
-                    if evaluations.len() == result_batch.get() {
-                        gauge
-                            .scratch_capacity_bytes
-                            .store(scratch.retained_capacity_bytes(), Ordering::Release);
-                    }
-                    if evaluations.len() == result_batch.get()
-                        && events
-                            .send(WorkerEvent::Progress {
-                                query_revision,
-                                dictionary_generation,
-                                items: Arc::clone(&items),
-                                evaluations: std::mem::take(&mut evaluations),
-                                score_elapsed: std::mem::take(&mut batch_score_elapsed),
-                            })
-                            .is_err()
-                    {
-                        return;
+                        Err(()) => return,
                     }
                 }
-                gauge
-                    .scratch_capacity_bytes
-                    .store(scratch.retained_capacity_bytes(), Ordering::Release);
-                if failed {
-                    continue;
-                }
-                if !evaluations.is_empty()
-                    && events
-                        .send(WorkerEvent::Progress {
-                            query_revision,
-                            dictionary_generation,
-                            items,
-                            evaluations,
-                            score_elapsed: batch_score_elapsed,
-                        })
-                        .is_err()
-                {
-                    return;
-                }
-                if events
-                    .send(WorkerEvent::Done {
-                        query_revision,
-                        dictionary_generation,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
+                failed
             }
+        };
+        if failed {
+            continue;
+        }
+        if events
+            .send(WorkerEvent::Done {
+                query_revision,
+                dictionary_generation: program.dictionary_generation(),
+            })
+            .is_err()
+        {
+            return;
         }
     }
     gauge.scratch_capacity_bytes.store(0, Ordering::Release);
@@ -4081,20 +4201,37 @@ mod tests {
 
         let mut scheduled = std::collections::BTreeSet::new();
         for job in &coordinator.job_backlog {
-            let WorkerJob::Search {
-                items,
-                range,
-                skip_ids,
-                ..
-            } = job;
-            for item in &items[range.clone()] {
-                if skip_ids.as_ref().is_some_and(|ids| ids.contains(&item.id)) {
-                    continue;
+            let mut check = |item: &Arc<PreparedItem>, skip_ids: &Option<Arc<BTreeSet<ItemId>>>| {
+                if !skip_ids.as_ref().is_some_and(|ids| ids.contains(&item.id)) {
+                    assert!(
+                        scheduled.insert(item.id.clone()),
+                        "candidate scheduled twice"
+                    );
                 }
-                assert!(
-                    scheduled.insert(item.id.clone()),
-                    "candidate scheduled twice"
-                );
+            };
+            match job {
+                WorkerJob::Search {
+                    items,
+                    range,
+                    skip_ids,
+                    ..
+                } => {
+                    for item in &items[range.clone()] {
+                        check(item, skip_ids);
+                    }
+                }
+                WorkerJob::SearchChunks {
+                    chunks,
+                    range,
+                    skip_ids,
+                    ..
+                } => {
+                    for chunk in &chunks.chunks[range.clone()] {
+                        for item in chunk.iter() {
+                            check(item, skip_ids);
+                        }
+                    }
+                }
             }
         }
         assert_eq!(scheduled.len(), coordinator.store.len());
@@ -4102,7 +4239,10 @@ mod tests {
             items: priority_items,
             range: priority_range,
             ..
-        } = coordinator.job_backlog.front().expect("priority job");
+        } = coordinator.job_backlog.front().expect("priority job")
+        else {
+            panic!("first job must contain priority items");
+        };
         assert_eq!(
             priority_items[priority_range.start].id.key_utf8(),
             Some("z")

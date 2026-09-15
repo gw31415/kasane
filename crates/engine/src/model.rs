@@ -809,6 +809,11 @@ pub struct MemoryDiagnostics {
     pub prepared_char_capacity_bytes: usize,
     pub origin_span_capacity_bytes: usize,
     pub corpus_header_payload_bytes: usize,
+    pub candidate_order_payload_bytes: usize,
+    /// Distinct pointer-array payload in the previous and current candidate
+    /// order versions during the last visible item update; not counted again
+    /// in `counted_payload_bytes` because the previous version may be gone.
+    pub candidate_order_last_update_pair_payload_bytes: usize,
     pub index_tracking_payload_bytes: usize,
     pub index_key_capacity_bytes: usize,
     pub index_posting_payload_bytes: usize,
@@ -831,6 +836,7 @@ impl MemoryDiagnostics {
             + self.prepared_char_capacity_bytes
             + self.origin_span_capacity_bytes
             + self.corpus_header_payload_bytes
+            + self.candidate_order_payload_bytes
             + self.index_tracking_payload_bytes
             + self.index_key_capacity_bytes
             + self.index_posting_payload_bytes

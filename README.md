@@ -190,6 +190,10 @@ let migemo = RustMigemo::load_with_romaji_table("/path/to/dict", table)?
 
 `Engine`, `Source`, `Snapshot`, `QueryProgram`, Item 本体は内部共有に `Arc` を使います。
 Coordinator が Store の唯一の writer で、worker には不変 Item を共有します。
+Storeは候補ID順の不変chunk列も保持し、検索開始時にはその列を `Arc` で共有します。
+通常の追加・更新・削除では変更が入ったchunkだけを作り直し、大量のAtomic置換では
+一度だけ全列を作り直します。実行中workerは旧列を使い、結果受信時には現行Item版を
+確認します。
 全 Item の評価キャッシュは `Score` と制限情報を保持し、表示対象のMatchEvidenceと
 Highlightは候補版・クエリ版ごとに共有して進捗公開で再利用します。`Engine::set_result_limit`
 は評価済み候補を再検索せずに表示上限を変え、追加された候補だけをトレースします。

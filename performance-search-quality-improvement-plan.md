@@ -356,3 +356,17 @@ P12着手時のP11版release Engine benchを、独立process・1万件・full/in
 一度に保持上限より大きく順位が下がった選択ID、照合制限で結果から欠けたID、未到着候補の最終順位までは、このP12方式だけでは保証しない。結果から外れた選択IDの誤確定は止めるが、まだ有効な選択IDが遠い順位へ移った際に自動で復元する方式は追加比較が必要である。P13の全候補配列構築、P19の通知・描画、P10の追加oracle、規模別測定を続ける。
 
 P11/P12の現在の差分は `cargo test --workspace`、`cargo test --workspace --no-default-features`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`、`python3 -m py_compile scripts/bench_cli_pty.py`、`git diff --check` を通した。P12の上記限界と残る計画項目は未完了として保持する。
+
+## 16. P13候補順Snapshotの共有とchunk更新（2026-09-16）
+
+P13では [store.rs](crates/engine/src/store.rs) のquery開始ごとの全件 `Arc<[Arc<PreparedItem>]>` 生成を、候補ID順の不変chunk列へ置き換えた。Storeの唯一のwriterが可視の追加・更新・削除をbatch単位で反映し、変更が入ったchunkだけをコピーする。大量のAtomic commitやprovider全体無効化は全列を一度再構築する。Atomic staging中は可視列を変えない。[runtime.rs](crates/engine/src/runtime.rs) のfull scanは共有chunk列をworker数に近いjobへ分け、index優先候補と進行中の少数更新は従来の小さいflat配列を使う。worker eventは該当chunkを共有して候補ごとの `Arc` コピーを増やさず、Coordinatorは受信時にStoreの現行Item版を再確認する。旧chunk列は実行中jobが保持でき、Store変更後も不変である。
+
+変更前の同一release Engineベンチ、1万/10万候補・full/indexed各3標本では、検索開始の全候補配列生成 `item_snapshot_us` は1万でfull 56–109/indexed 56–77 μs、10万でfull 573–915/indexed 572–604 μsだった。変更後の小chunk版では12標本すべて0 μs表示となったが、これは1 μs未満を切り捨てる計測であり実時間0の意味ではない。10万件の登録中央値は変更前full 359.627/indexed 536.547 ms、小chunk版full 370.586/indexed 536.126 ms。検索完了中央値は変更前full 126.239/indexed 124.630 ms、小chunk版full 106.361/indexed 113.198 msだった。fullの変更前に253.457 msの遅い1標本があり、方式がworkerの分割順も変えるため、この少数標本の完了時間差を候補配列の削減だけへ帰属させない。両方式の最終Top-K `(ItemId, Score)` は各規模3/3で一致した。
+
+小さいchunkを隣接chunkへ積極的に結合する実験も同じ課題で行った。最大1,024候補まで結合する版の10万件登録中央値はfull 704.812/indexed 912.987 ms、検索完了中央値は175.880/175.211 msで、小chunk版より悪かった。この結合条件は戻した。どのchunk複製とworker分割が時間差を生んだかのcall-site計測は未実施なので、一般corpusでの最適chunkサイズとは主張しない。
+
+`Engine::memory_diagnostics()` とmemoryベンチには、現在の候補順pointer列payloadと、直前・現在の版の間で共有chunkを一度だけ数える更新pair payloadを追加した。10万件・1標本の最終小chunk版では登録後の現在値803,056 B、最後の登録batchにおけるpair 812,304 B、散在する256候補の更新後の現在値803,040 B、pair 1,272,528 B、全候補を入れ替えるAtomic commit後の現在値804,128 B、pair 1,607,168 Bだった。これは候補pointer列だけの算術的部分集計であり、更新中の一時Vec、旧Item本体、さらに古いjob版、allocator、process RSS peakを含まない。RSS checkpointはAtomic stagingの全Item複製も含むので、このpair値を全プロセスの更新peakとは呼ばない。Storeの実試験ではID順がMap oracleと一致し、未変更chunkを共有し、原文更新後に旧版を保持し、Atomic staging/commitで可視版を一度に切り替えることを確かめた。10万件のbatch/Atomic/event replayのfull/indexed間では16 checkpointすべて最終Top-Kが一致した。
+
+Store変更ごとに全件共有配列を作り直す対案は、探索・読みbatchが多数到着するこのCLIでは各batchにO(N)のpointer複製を移すため採用しなかった。ただしこの対案の実装・実測比較、更新中の実RSS peak、10万/100万件の十分な反復、Snapshotを長く保持する利用者のメモリ費用は残る。P13の現在の測定は固定Darwin arm64・合成英字corpusであり、日本語混在の初回正解とCLI描画p95には外挿しない。M3のP19、P10の追加oracleと残る比較へ進む。
+
+最終release CLI SHA-256 `2c2642c4357b1c80a29907feba0abc799234c36bc578f3ff03ebe637b99f3db0` を実PTYで回帰した。ローカルMigemo辞書、1,030雑音、即時paste `konkai`→`今回.txt` は3/3で対象が表示され、入力→対象byteは41.019/23.258/23.063 ms、trace破棄0だった。60候補の `project` で55回Downする課題も3/3で56位へ到達し、全操作4.508/2.945/3.471 ms、trace破棄0だった。いずれも合成課題のPTY byteであり、画面frame完了やp95の根拠ではない。現在の差分は `cargo test --workspace`、`cargo test --workspace --no-default-features`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`、Python構文検査、`git diff --check` を通した。P13の対案・peak比較と計画全体は未完了として保持する。

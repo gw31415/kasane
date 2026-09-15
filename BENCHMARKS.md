@@ -27,6 +27,13 @@ Search samples now include `item_snapshot_us`, `priority_selection_us` and
 `cache_scan_last_us`, `top_k_selection_last_us`, `top_k_trace_last_us`, and
 `publish_build_last_us`, plus publication and cache counts. Worker score time
 is summed across concurrent workers, so it can exceed wall-clock search time.
+Since P13, `item_snapshot_us` times sharing the current immutable candidate
+chunks at query start, rather than constructing one pointer array per query.
+Values below one microsecond are printed as zero; zero does not mean that the
+operation took no time. Search jobs traverse chunk groups, while priority and
+live-update jobs still use small flat groups. Compare `ingest_us` and whole
+search time alongside the snapshot time because maintaining chunks has an
+update cost.
 Since P10, `cache_scan_last_us` measures collection of cached limitations;
 evaluation and match counts are maintained incrementally, and Top-K selection
 reads the ordered match set. It no longer represents a scan of every evaluated
@@ -47,18 +54,38 @@ For on-demand memory accounting, set `KASANE_BENCH_MEMORY=1`. This emits
 opt-in Atomic-rebuild checkpoint. The normal timing run leaves the setting
 off, since walking every candidate and index posting would perturb later
 measurements. The public `Engine::memory_diagnostics()` API counts known
-retained payload: candidate
-keys, original and derived `String` capacities, normalized `PreparedChar`
-capacities (including source ranges), origin spans, corpus headers, index
-tracking/key/posting payload, cache entry payload, queued-job headers, the
+retained payload: candidate keys, original and derived `String` capacities,
+normalized `PreparedChar` capacities (including source ranges), origin spans,
+corpus headers, candidate order chunks, index tracking/key/posting payload,
+cache entry payload, queued-job headers, the
 latest Snapshot payload, and dictionary payload when the expander can report
 it. The count does not duplicate candidates held by `Arc` in the cache or
 Snapshot. It is a **partial payload subtotal**, not a mathematical lower
 bound on allocated heap or an RSS measurement:
+`candidate_order_payload_bytes` counts the current outer chunk list and its
+candidate pointer arrays. `candidate_order_last_update_pair_payload_bytes`
+counts distinct pointer-array payload across the previous and current versions
+at the last visible item update. That pair is a copy-pressure estimate and is
+not added to the current subtotal: temporary update vectors, old item bodies,
+allocator metadata, and process-wide peak RSS are outside it.
 BTree node overhead, allocator metadata/rounding, old Snapshots held by
 clients, in-flight worker scratch and channels, and RustMigemo's private
 dictionary structures are not counted. A `null` dictionary value means
 unknown; literal-only reports zero.
+
+For the P13 query-start comparison, run the same command at commit `8b524d3`
+and at the candidate-chunk implementation, keeping the host and release build
+settings fixed:
+
+```sh
+KASANE_BENCH_SIZES=10000,100000 KASANE_BENCH_SAMPLES=3 \
+  KASANE_BENCH_SCENARIOS=search KASANE_BENCH_MODES=full,indexed \
+  cargo bench -p kasane-engine --bench runtime
+KASANE_BENCH_SIZES=100000 KASANE_BENCH_SAMPLES=1 \
+  KASANE_BENCH_SCENARIOS=batch,rebuild,replay \
+  KASANE_BENCH_MODES=full,indexed KASANE_BENCH_MEMORY=1 \
+  cargo bench -p kasane-engine --bench runtime
+```
 
 To profile actual requests to Rust's global allocator, build the bench with
 the optional `bench-heap-profile` feature. It uses
