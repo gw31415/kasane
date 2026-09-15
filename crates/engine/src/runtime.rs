@@ -21,8 +21,10 @@ use crate::model::{
     Score, SearchDiagnostics, SearchProfile, SearchResult, SessionId, Snapshot, SnapshotData,
     SnapshotSequence, SourceId, SourceState, StoreRevision,
 };
-use crate::query::{CompileError, QueryCompiler, QueryProgram};
-use crate::rank::{RankError, score_item_cancellable, trace_result_cancellable};
+use crate::query::{CompileError, QueryCompiler, QueryProgram, TermMatch};
+use crate::rank::{
+    ProbeSurface, RankError, probe_item_terms, score_item_cancellable, trace_result_cancellable,
+};
 use crate::representation::RepresentationKind;
 use crate::store::{PreparedItem, Store, StoreChange, StoreError};
 
@@ -65,6 +67,37 @@ pub enum CandidateEvaluation {
     Error(Limitation),
 }
 
+/// Which kind of candidate value won one AND term's on-demand matcher probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CandidateSurface {
+    Original,
+    Representation(RepresentationKind),
+}
+
+/// Matcher result for one AND term. The optional interpretation is `None` for
+/// a bounded romaji typing correction, reported by `typing_correction`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CandidateTermOutcome {
+    Unmatched,
+    Matched {
+        surface: CandidateSurface,
+        interpretation: Option<InterpretationKind>,
+        typing_correction: bool,
+        cost: u32,
+    },
+    Error(Limitation),
+}
+
+/// An AND term's exact matching mode and result against one candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CandidateTermDiagnostic {
+    pub match_kind: TermMatch,
+    pub outcome: CandidateTermOutcome,
+}
+
 /// On-demand evidence for locating a labelled candidate's search loss stage.
 /// `rank` is exact only after every current item has been scored without error.
 /// `displayed_rank` refers to the latest published Snapshot only when
@@ -82,6 +115,12 @@ pub struct CandidateDiagnostic {
     /// Retained query interpretation kinds per AND term, in input order. These
     /// kinds do not reveal the full graph paths or why an alignment failed.
     pub query_interpretations: Vec<Vec<InterpretationKind>>,
+    /// On-demand rechecks of all AND terms against the current item. The normal
+    /// scorer stops at its first unmatched term, while this probe continues.
+    /// Empty for an absent or not-yet-evaluated candidate. A term's `Unmatched`
+    /// means no path in the retained model reached this candidate; it does not
+    /// identify the user's intended missing reading or rule.
+    pub term_evaluations: Vec<CandidateTermDiagnostic>,
     /// Whether the item entered the indexed priority batch at query start.
     /// `None` means full-scan mode or a Store change after query start, when
     /// reconstructing the old index selection would be unsafe. Indexed search
@@ -1566,6 +1605,47 @@ impl Coordinator {
                 }
             },
         };
+        let term_evaluations = if let Some(item) = item
+            && !matches!(
+                &evaluation,
+                CandidateEvaluation::NotRegistered | CandidateEvaluation::Pending
+            ) {
+            let cancellation = PublicationCancellation {
+                token: active.token.as_ref(),
+                requests: self.query_requests.as_ref(),
+                request: active.request,
+            };
+            let probes =
+                probe_item_terms(&active.program, item, &self.config.profile, &cancellation);
+            if cancellation.is_cancelled() {
+                return Err(EngineError::StaleQueryRevision { requested, current });
+            }
+            probes
+                .into_iter()
+                .map(|probe| CandidateTermDiagnostic {
+                    match_kind: probe.match_kind,
+                    outcome: match probe.outcome {
+                        Ok(None) => CandidateTermOutcome::Unmatched,
+                        Ok(Some(found)) => CandidateTermOutcome::Matched {
+                            surface: match found.surface {
+                                ProbeSurface::Original => CandidateSurface::Original,
+                                ProbeSurface::Representation(kind) => {
+                                    CandidateSurface::Representation(kind)
+                                }
+                            },
+                            interpretation: found.interpretation,
+                            typing_correction: found.typing_correction,
+                            cost: found.cost,
+                        },
+                        Err(error) => CandidateTermOutcome::Error(Limitation::ResourceLimit {
+                            detail: error.to_string(),
+                        }),
+                    },
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let displayed_rank = snapshot_current
             .then(|| {
                 snapshot.results.iter().position(|result| {
@@ -1603,6 +1683,7 @@ impl Coordinator {
             representation_state,
             representation_kinds,
             query_interpretations: active.program.diagnostic_interpretations(),
+            term_evaluations,
             priority_at_query_start,
             priority_snapshot_revision,
             evaluation,

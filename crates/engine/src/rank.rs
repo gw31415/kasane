@@ -79,6 +79,26 @@ impl ChoiceAlignment {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeSurface {
+    Original,
+    Representation(RepresentationKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeMatch {
+    pub cost: u32,
+    pub surface: ProbeSurface,
+    pub interpretation: Option<InterpretationKind>,
+    pub typing_correction: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TermProbe {
+    pub match_kind: TermMatch,
+    pub outcome: Result<Option<ProbeMatch>, RankError>,
+}
+
 #[derive(Debug)]
 pub(crate) struct TracedResult {
     pub highlights: Vec<Highlight>,
@@ -132,6 +152,63 @@ where
             .ok_or(RankError::ScoreOverflow)?;
     }
     Ok(Some(Score::ranked(score_tier, total)))
+}
+
+/// Rechecks every AND term against one prepared item using the same matcher as
+/// normal scoring. Normal scoring stops at the first unmatched term; this
+/// on-demand probe deliberately continues so other missing terms are visible.
+pub(crate) fn probe_item_terms<C: Cancellation>(
+    program: &QueryProgram,
+    item: &PreparedItem,
+    profile: &SearchProfile,
+    cancellation: &C,
+) -> Vec<TermProbe> {
+    let mut scratch = ScoreScratch::default();
+    let single_term = program.terms().len() == 1;
+    program
+        .terms()
+        .iter()
+        .map(|term| {
+            let outcome = best_field(
+                &mut scratch,
+                term,
+                program,
+                item,
+                profile,
+                single_term,
+                cancellation,
+            )
+            .map(|choice| {
+                choice.map(|(cost, choice)| {
+                    let surface = match choice.target {
+                        ChoiceTarget::Original { .. } => ProbeSurface::Original,
+                        ChoiceTarget::Representation {
+                            representation_index,
+                        } => ProbeSurface::Representation(
+                            item.representations[representation_index].kind,
+                        ),
+                    };
+                    let (interpretation, typing_correction) = match choice.alignment {
+                        ChoiceAlignment::Graph(summary)
+                        | ChoiceAlignment::ReadingLiteral(summary) => {
+                            (Some(summary.interpretation), false)
+                        }
+                        ChoiceAlignment::Typo { .. } => (None, true),
+                    };
+                    ProbeMatch {
+                        cost,
+                        surface,
+                        interpretation,
+                        typing_correction,
+                    }
+                })
+            });
+            TermProbe {
+                match_kind: term.match_kind,
+                outcome,
+            }
+        })
+        .collect()
 }
 
 fn best_field<C>(

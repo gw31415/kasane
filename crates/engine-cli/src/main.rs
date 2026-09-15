@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use kasane_engine::{
     Batch, CandidateText, Coverage, DictionarySegmentation, Engine, EngineConfig, EnrichmentQueue,
-    Expansion, ExpansionError, Item, JapaneseExpander, LiteralOnly, PendingQuery, ProviderIdentity,
-    QueryRevision, RepresentationError, RepresentationInput, RepresentationProvider,
-    RepresentationState, RustMigemo, SearchProfile, SearchResult, Snapshot, Source, SourceState,
-    TypoExpanding,
+    Expansion, ExpansionError, Item, ItemId, ItemRevision, JapaneseExpander, LiteralOnly,
+    PendingQuery, ProviderIdentity, QueryRevision, RepresentationError, RepresentationInput,
+    RepresentationProvider, RepresentationState, RustMigemo, SearchProfile, SearchResult, Snapshot,
+    Source, SourceId, SourceState, TypoExpanding,
 };
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
@@ -46,7 +46,7 @@ const EXCLUDED_DIRECTORIES: [&str; 3] = [".git", "target", "node_modules"];
 mod diagnostics;
 mod reading;
 
-use diagnostics::{CliTrace, Phase};
+use diagnostics::{CliTrace, Phase, TargetPhase};
 
 const HELP: &str = r#"kasane - interactive fuzzy file finder
 
@@ -142,7 +142,16 @@ fn cli_engine_config() -> EngineConfig {
 
 fn run_editor(engine: &Engine, root: PathBuf, with_readings: bool) -> Result<RunOutcome, String> {
     let trace_path = env::var_os("KASANE_CLI_TRACE_PATH").map(PathBuf::from);
-    let trace = trace_path.as_ref().map(|_| Arc::new(CliTrace::new()));
+    let target_key = if trace_path.is_some() {
+        trace_target_key(&root)?
+    } else if env::var_os("KASANE_CLI_TRACE_TARGET_PATH").is_some() {
+        return Err("KASANE_CLI_TRACE_TARGET_PATH requires KASANE_CLI_TRACE_PATH".to_owned());
+    } else {
+        None
+    };
+    let trace = trace_path
+        .as_ref()
+        .map(|_| Arc::new(CliTrace::new(target_key)));
     let source = engine
         .create_source(SOURCE_ID)
         .map_err(|error| format!("cannot create file source: {error}"))?;
@@ -226,6 +235,31 @@ fn run_editor(engine: &Engine, root: PathBuf, with_readings: bool) -> Result<Run
     outcome
 }
 
+fn trace_target_key(root: &Path) -> Result<Option<OsString>, String> {
+    let Some(raw) = env::var_os("KASANE_CLI_TRACE_TARGET_PATH") else {
+        return Ok(None);
+    };
+    normalize_trace_target_key(root, Path::new(&raw)).map(Some)
+}
+
+fn normalize_trace_target_key(root: &Path, requested: &Path) -> Result<OsString, String> {
+    let relative = if requested.is_absolute() {
+        requested
+            .strip_prefix(root)
+            .map_err(|_| "trace target must be under the search root".to_owned())?
+    } else {
+        requested
+    };
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err("trace target must be a file path relative to the search root".to_owned());
+    }
+    Ok(relative.as_os_str().to_os_string())
+}
+
 fn bind_keys(editor: &mut Editor<FinderHelper, DefaultHistory>, shared: &Arc<Shared>) {
     for key in [KeyEvent(KeyCode::Up, Modifiers::NONE), KeyEvent::ctrl('P')] {
         editor.bind_sequence(
@@ -262,6 +296,11 @@ fn bind_keys(editor: &mut Editor<FinderHelper, DefaultHistory>, shared: &Arc<Sha
 
 fn search_loop(engine: Engine, shared: Arc<Shared>, repaint_tx: SyncSender<()>) {
     let mut active: Option<ActiveSearch> = None;
+    let target_id = shared.trace.as_ref().and_then(|trace| {
+        trace
+            .target_key()
+            .map(|key| ItemId::new(SourceId::new(SOURCE_ID), key.to_os_string()))
+    });
 
     loop {
         if shared.is_stopped() {
@@ -284,6 +323,7 @@ fn search_loop(engine: Engine, shared: Arc<Shared>, repaint_tx: SyncSender<()>) 
                         pending: Some(pending),
                         revision: None,
                         last_sequence: None,
+                        target_last_visible_revision: None,
                         submitted_at: submit_started,
                     });
                 }
@@ -343,6 +383,46 @@ fn search_loop(engine: Engine, shared: Arc<Shared>, repaint_tx: SyncSender<()>) 
                                 publish_started.elapsed(),
                                 snapshot.results().len(),
                             );
+                            if let (Some(trace), Some(id)) = (&shared.trace, &target_id) {
+                                let visible_revision = snapshot
+                                    .results()
+                                    .iter()
+                                    .find(|result| result.item_id() == id)
+                                    .map(SearchResult::item_revision);
+                                let newly_visible = visible_revision.is_some()
+                                    && visible_revision != search.target_last_visible_revision;
+                                let terminal = snapshot.coverage() == Coverage::Complete
+                                    && shared.discovery_is_terminal()
+                                    && snapshot.representation_states().iter().all(|(_, state)| {
+                                        !matches!(state, RepresentationState::Building { .. })
+                                    });
+                                if newly_visible || terminal {
+                                    // A large on-demand probe must not hold back the repaint
+                                    // whose Snapshot triggered this diagnostic.
+                                    if repaint_needed {
+                                        let queued = repaint_tx.try_send(()).is_ok();
+                                        shared.record_current(
+                                            Phase::RepaintQueue,
+                                            Duration::ZERO,
+                                            usize::from(queued),
+                                        );
+                                        repaint_needed = false;
+                                    }
+                                    let diagnostic_started = Instant::now();
+                                    if let Ok(diagnostic) = engine.diagnose_candidate(id, revision)
+                                        && diagnostic.snapshot_current
+                                    {
+                                        trace.record_target_diagnostic(
+                                            search.request.generation,
+                                            &diagnostic,
+                                            diagnostic_started.elapsed(),
+                                        );
+                                        if newly_visible {
+                                            search.target_last_visible_revision = visible_revision;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         stop_active_search = snapshot.coverage() == Coverage::Complete
                             && shared.discovery_is_terminal()
@@ -399,6 +479,9 @@ impl<P: RepresentationProvider> RepresentationProvider for TimedProvider<P> {
         &self,
         candidate: CandidateText<'_>,
     ) -> Result<Vec<RepresentationInput>, RepresentationError> {
+        let is_target = candidate
+            .item_id()
+            .is_some_and(|id| self.trace.is_target_key(id.key()));
         let started = Instant::now();
         let result = self.inner.representations(candidate);
         self.trace.record(
@@ -407,6 +490,20 @@ impl<P: RepresentationProvider> RepresentationProvider for TimedProvider<P> {
             started.elapsed(),
             result.as_ref().map_or(0, Vec::len),
         );
+        if is_target {
+            self.trace.record_target(
+                if result.is_ok() {
+                    TargetPhase::ReadingAnalysis
+                } else {
+                    TargetPhase::ReadingAnalysisFailed
+                },
+                0,
+                started.elapsed(),
+                result.as_ref().map_or(0, Vec::len),
+                None,
+                None,
+            );
+        }
         result
     }
 }
@@ -566,17 +663,22 @@ fn apply_discovery_batch(
     let build_started = Instant::now();
     let mut batch = Batch::new();
     let mut eligible = HashMap::<OsString, Item>::new();
+    let mut target_registered = false;
+    let mut target_eligible = false;
     for path in paths.drain(..) {
         let item = file_item(path);
-        if queue.is_some()
+        let is_target = trace.is_some_and(|trace| trace.is_target_key(item.key()));
+        target_registered |= is_target;
+        let needs_reading = queue.is_some()
             && item.fields().iter().any(|field| {
                 field.id().as_str() == STEM_FIELD
                     && field
                         .values()
                         .first()
                         .is_some_and(|stem| reading::contains_han(stem))
-            })
-        {
+            });
+        if needs_reading {
+            target_eligible |= is_target;
             eligible.insert(item.key().to_os_string(), item.clone());
         }
         batch = batch.upsert(item);
@@ -591,7 +693,7 @@ fn apply_discovery_batch(
     }
     if let Some(queue) = queue {
         let register_started = Instant::now();
-        let (_ack, epoch, revisions) = source
+        let (ack, epoch, revisions) = source
             .apply_batch_with_item_revisions(batch)
             .map_err(|error| format!("cannot index files: {error}"))?;
         if let Some(trace) = trace {
@@ -601,15 +703,47 @@ fn apply_discovery_batch(
                 register_started.elapsed(),
                 applied,
             );
+            if target_registered {
+                trace.record_target(
+                    TargetPhase::OriginalRegistered,
+                    0,
+                    register_started.elapsed(),
+                    1,
+                    Some(ack.store_revision.get()),
+                    None,
+                );
+                if !target_eligible {
+                    trace.record_target(
+                        TargetPhase::ReadingIneligible,
+                        0,
+                        Duration::ZERO,
+                        0,
+                        Some(ack.store_revision.get()),
+                        None,
+                    );
+                }
+            }
         }
         let enqueue_started = Instant::now();
         let mut queued = 0;
         for (id, revision) in revisions {
             if let Some(item) = eligible.remove(id.key()) {
+                let is_target = trace.is_some_and(|trace| trace.is_target_key(id.key()));
+                let ticket_started = Instant::now();
                 queue
                     .enqueue_registered_blocking(&item, id, revision, epoch)
                     .map_err(|error| format!("cannot queue Japanese readings: {error}"))?;
                 queued += 1;
+                if is_target && let Some(trace) = trace {
+                    trace.record_target(
+                        TargetPhase::ReadingQueued,
+                        0,
+                        ticket_started.elapsed(),
+                        1,
+                        Some(ack.store_revision.get()),
+                        None,
+                    );
+                }
             }
         }
         if let Some(trace) = trace {
@@ -622,7 +756,7 @@ fn apply_discovery_batch(
         }
     } else {
         let register_started = Instant::now();
-        source
+        let ack = source
             .apply_batch(batch)
             .map_err(|error| format!("cannot index files: {error}"))?;
         if let Some(trace) = trace {
@@ -632,6 +766,24 @@ fn apply_discovery_batch(
                 register_started.elapsed(),
                 applied,
             );
+            if target_registered {
+                trace.record_target(
+                    TargetPhase::OriginalRegistered,
+                    0,
+                    register_started.elapsed(),
+                    1,
+                    Some(ack.store_revision.get()),
+                    None,
+                );
+                trace.record_target(
+                    TargetPhase::ReadingDisabled,
+                    0,
+                    Duration::ZERO,
+                    0,
+                    Some(ack.store_revision.get()),
+                    None,
+                );
+            }
         }
     }
     Ok(applied)
@@ -834,6 +986,18 @@ fn walk_files(
                 .strip_prefix(root)
                 .expect("read_dir entries remain below the search root")
                 .to_owned();
+            if let Some(trace) = trace
+                && trace.is_target_key(relative.as_os_str())
+            {
+                trace.record_target(
+                    TargetPhase::FileDiscovered,
+                    0,
+                    Duration::ZERO,
+                    1,
+                    None,
+                    None,
+                );
+            }
             let visit_started = Instant::now();
             let keep_walking = visit(relative);
             visit_elapsed += visit_started.elapsed();
@@ -1148,6 +1312,11 @@ impl Shared {
             .iter()
             .filter_map(Candidate::from_result)
             .collect::<Vec<_>>();
+        let target_rank = self.trace.as_ref().and_then(|trace| {
+            candidates
+                .iter()
+                .position(|candidate| trace.is_target_key(&candidate.key))
+        });
         let reading_pending = snapshot
             .representation_states()
             .iter()
@@ -1190,6 +1359,16 @@ impl Shared {
         };
         self.wake.notify_all();
         drop(state);
+        if let (Some(trace), Some(rank)) = (&self.trace, target_rank) {
+            trace.record_target(
+                TargetPhase::SnapshotPublished,
+                request.generation,
+                Duration::ZERO,
+                1,
+                Some(snapshot.store_revision().get()),
+                Some(rank),
+            );
+        }
         for (phase, count) in [
             (Phase::SnapshotKnown, snapshot.known_items()),
             (Phase::SnapshotEvaluated, snapshot.evaluated_items()),
@@ -1329,6 +1508,7 @@ impl Shared {
             .view
             .selected
             .saturating_sub(DISPLAY_LIMIT.saturating_sub(1));
+        let mut target_rendered = false;
         for (index, candidate) in state
             .view
             .candidates
@@ -1344,6 +1524,22 @@ impl Shared {
                 "  "
             });
             output.push_str(&candidate.render_path());
+            target_rendered |= self
+                .trace
+                .as_ref()
+                .is_some_and(|trace| trace.is_target_key(&candidate.key));
+        }
+        let generation = state.generation;
+        drop(state);
+        if target_rendered && let Some(trace) = &self.trace {
+            trace.record_target(
+                TargetPhase::HintRendered,
+                generation,
+                Duration::ZERO,
+                1,
+                None,
+                None,
+            );
         }
         output
     }
@@ -1377,6 +1573,7 @@ struct ActiveSearch {
     pending: Option<PendingQuery>,
     revision: Option<QueryRevision>,
     last_sequence: Option<u64>,
+    target_last_visible_revision: Option<ItemRevision>,
     submitted_at: Instant,
 }
 
@@ -1512,6 +1709,34 @@ mod tests {
         assert_eq!(
             parse_args([OsString::from("--query")]).unwrap_err(),
             "unknown argument `--query`; try --help"
+        );
+    }
+
+    #[test]
+    fn target_trace_keys_use_the_same_root_relative_os_name_as_discovery() {
+        let root = Path::new("/tmp/kasane-target-root");
+        let key = Path::new("sub/目的.txt");
+        assert_eq!(
+            normalize_trace_target_key(root, key).expect("relative target"),
+            key.as_os_str()
+        );
+        assert_eq!(
+            normalize_trace_target_key(root, &root.join(key)).expect("absolute target"),
+            key.as_os_str()
+        );
+        assert!(normalize_trace_target_key(root, Path::new("../outside.txt")).is_err());
+        assert!(normalize_trace_target_key(root, Path::new("/tmp/elsewhere.txt")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_trace_key_preserves_a_non_utf8_file_name() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = OsString::from_vec(b"non-utf8-\xff".to_vec());
+        assert_eq!(
+            normalize_trace_target_key(Path::new("/tmp/root"), Path::new(&raw))
+                .expect("OS-native target key"),
+            raw
         );
     }
 

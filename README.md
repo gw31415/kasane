@@ -54,6 +54,29 @@ undo など、その他の Emacs 風編集も利用できます。
 初回探索の完了後に作成・削除・名前変更されたファイルの監視は行いません。stdin と stdout
 の両方に端末が必要です。
 
+個別の探索失敗をローカルで調べる場合は、任意の段階トレースと追跡対象を環境変数で指定できます。
+追跡対象は起動ディレクトリからの相対パス、またはその配下の絶対パスです。
+
+```sh
+KASANE_CLI_TRACE_PATH=/tmp/kasane-phase.ndjson \
+KASANE_CLI_TRACE_TARGET_PATH='sub/目的.txt' \
+  kasane --dictionary /path/to/migemo-compact-dict
+```
+
+トレースは指定ファイルの発見・登録・読み解析・評価・候補表示を時刻と状態で結び付けます。
+ファイル名と入力本文はトレースへ書きません。候補診断は追跡を指定した実行だけで行い、
+通常の速度測定には使いません。合成ファイルを使うPTY再生は
+`scripts/bench_cli_pty.py --target-trace` で肯定例、`--expect-absent` を加えて
+不一致例を調べられます。PTYのsampleには `cli_target_terminal_stage` と最終入力世代の
+診断を載せます。raw traceの `representation_mask` のbit 1/2/4/8は
+ReadingKana/ReadingRomaji/Alias/Typing、`query_term_masks` の同じbitは
+literal/kana/辞書完全一致/辞書前方一致です。
+節ごとの再照合は raw trace の `term_modes`（0 fuzzy、1 連続）、
+`term_outcomes`（0 不一致、1 元表記、2 読みかな、3 読みローマ字、4 別名、
+5 打鍵列、7 制限）、`term_interpretations`（0 なし、1 literal、2 かな、
+3 辞書完全、4 辞書前方）と `term_typing_corrections` に記録します。
+PTYのsampleではこれらを `term_evaluations_by_term` の名前へ展開します。
+
 各ファイルは stem、ファイル名、相対パスを別の検索フィールドとして登録します。短い
 stem 上の密な一致を優先し、親ディレクトリをまたぐ広い部分列一致には追加コストを付けます。
 Migemo モードでは、辞書に複合語全体がない場合にも、左右がそれぞれ二文字以上の二語へ

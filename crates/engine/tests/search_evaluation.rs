@@ -10,11 +10,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kasane_engine::{
-    Batch, CandidateDiagnostic, CandidateEvaluation, Confidence, Coverage, DictionarySegmentation,
-    Engine, EngineConfig, EngineError, FieldId, InterpretationKind, Item, ItemId, JapaneseExpander,
-    LiteralOnly, OriginSpan, ProviderIdentity, RepresentationInput, RepresentationKind,
-    RepresentationState, RustMigemo, SearchProfile, Snapshot, SourceId, SourceState, TypoConfig,
-    TypoExpanding,
+    Batch, CandidateDiagnostic, CandidateEvaluation, CandidateSurface, CandidateTermOutcome,
+    Confidence, Coverage, DictionarySegmentation, Engine, EngineConfig, EngineError, FieldId,
+    InterpretationKind, Item, ItemId, JapaneseExpander, LiteralOnly, OriginSpan, ProviderIdentity,
+    RepresentationInput, RepresentationKind, RepresentationState, RustMigemo, SearchProfile,
+    Snapshot, SourceId, SourceState, TypoConfig, TypoExpanding,
 };
 use rustmigemo::migemo::compact_dictionary_builder;
 
@@ -277,6 +277,13 @@ fn fixed_corpus_records_input_candidate_and_hybrid_reachability() {
         a.task("sakuramachi").diagnostic("unknown-name").evaluation,
         CandidateEvaluation::Unmatched,
     );
+    assert_eq!(
+        a.task("sakuramachi")
+            .diagnostic("unknown-name")
+            .term_evaluations[0]
+            .outcome,
+        CandidateTermOutcome::Unmatched,
+    );
     assert!(
         a.task("sakuramachi")
             .diagnostic("unknown-name")
@@ -307,6 +314,18 @@ fn fixed_corpus_records_input_candidate_and_hybrid_reachability() {
             .query_interpretations,
         vec![vec![InterpretationKind::Literal]],
     );
+    assert!(matches!(
+        b.task("sakuramachi")
+            .diagnostic("unknown-name")
+            .term_evaluations[0]
+            .outcome,
+        CandidateTermOutcome::Matched {
+            surface: CandidateSurface::Representation(RepresentationKind::ReadingRomaji),
+            interpretation: Some(InterpretationKind::Literal),
+            typing_correction: false,
+            ..
+        }
+    ));
     assert_eq!(
         b.task("syokakinaika")
             .diagnostic("compound-with-separator")

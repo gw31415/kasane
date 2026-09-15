@@ -3,8 +3,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kasane_engine::{
-    Batch, CandidateEvaluation, Coverage, Engine, EngineConfig, EngineError, Item, ItemId,
-    LiteralOnly, QueryLimits, Snapshot, SourceState, StoreRevision,
+    Batch, CandidateEvaluation, CandidateSurface, CandidateTermOutcome, Coverage, Engine,
+    EngineConfig, EngineError, InterpretationKind, Item, ItemId, LiteralOnly, QueryLimits,
+    Snapshot, SourceState, StoreRevision, TermMatch,
 };
 
 #[test]
@@ -79,6 +80,7 @@ fn diagnostic_separates_a_ranked_match_from_a_displayed_match_after_updates() {
         .diagnose_candidate(&ItemId::new(source.id().clone(), "a"), query_revision)
         .expect("removed candidate diagnosis");
     assert_eq!(a.evaluation, CandidateEvaluation::NotRegistered);
+    assert!(a.term_evaluations.is_empty());
 
     let next_query = engine.set_query("different").expect("next query");
     let _ = wait_for(&engine, next_query, removed.store_revision, 2);
@@ -119,6 +121,87 @@ fn diagnostic_reports_a_scoring_limit_instead_of_calling_it_no_match() {
     ));
     assert!(!diagnostic.limitations.is_empty());
     assert!(diagnostic.snapshot_current);
+    assert!(matches!(
+        diagnostic.term_evaluations[0].outcome,
+        CandidateTermOutcome::Error(_)
+    ));
+    engine.shutdown().expect("shutdown");
+}
+
+#[test]
+fn diagnostic_rechecks_all_and_terms_and_preserves_contiguous_numeric_rules() {
+    let engine = Engine::new(EngineConfig::default(), LiteralOnly).expect("engine");
+    let source = engine.create_source("terms").expect("source");
+    source
+        .upsert(Item::new("partial").field("title", "alpha gamma"))
+        .expect("partial candidate");
+    source
+        .upsert(Item::new("complete").field("title", "alpha beta"))
+        .expect("complete candidate");
+    let ready = source.set_state(SourceState::Ready).expect("source ready");
+    let query_revision = engine.set_query("alpha beta").expect("AND query");
+    let snapshot = wait_for(&engine, query_revision, ready, 2);
+    assert_eq!(snapshot.matched_items(), 1);
+    let partial = engine
+        .diagnose_candidate(&ItemId::new(source.id().clone(), "partial"), query_revision)
+        .expect("partial diagnosis");
+    assert_eq!(partial.evaluation, CandidateEvaluation::Unmatched);
+    assert_eq!(partial.term_evaluations.len(), 2);
+    assert_eq!(partial.term_evaluations[0].match_kind, TermMatch::Fuzzy);
+    assert!(matches!(
+        partial.term_evaluations[0].outcome,
+        CandidateTermOutcome::Matched {
+            surface: CandidateSurface::Original,
+            interpretation: Some(InterpretationKind::Literal),
+            typing_correction: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        partial.term_evaluations[1].outcome,
+        CandidateTermOutcome::Unmatched
+    );
+    let complete = engine
+        .diagnose_candidate(
+            &ItemId::new(source.id().clone(), "complete"),
+            query_revision,
+        )
+        .expect("complete diagnosis");
+    assert!(matches!(
+        complete.evaluation,
+        CandidateEvaluation::Matched { rank: Some(0), .. }
+    ));
+    assert!(
+        complete
+            .term_evaluations
+            .iter()
+            .all(|term| matches!(term.outcome, CandidateTermOutcome::Matched { .. }))
+    );
+
+    let added = source
+        .upsert(Item::new("numeric").field("title", "20mg"))
+        .expect("numeric candidate");
+    let numeric_query = engine.set_query("2mg").expect("protected numeric query");
+    let numeric_snapshot = wait_for(&engine, numeric_query, added.store_revision, 3);
+    assert!(
+        !numeric_snapshot
+            .results()
+            .iter()
+            .any(|result| { result.item_id().key_utf8() == Some("numeric") })
+    );
+    let numeric = engine
+        .diagnose_candidate(&ItemId::new(source.id().clone(), "numeric"), numeric_query)
+        .expect("numeric diagnosis");
+    assert_eq!(numeric.evaluation, CandidateEvaluation::Unmatched);
+    assert_eq!(numeric.term_evaluations.len(), 1);
+    assert_eq!(
+        numeric.term_evaluations[0].match_kind,
+        TermMatch::Contiguous
+    );
+    assert_eq!(
+        numeric.term_evaluations[0].outcome,
+        CandidateTermOutcome::Unmatched
+    );
     engine.shutdown().expect("shutdown");
 }
 

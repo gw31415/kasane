@@ -18,6 +18,40 @@ from pathlib import Path
 
 SCHEMA = "kasane.cli-pty-benchmark.v1"
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+REPRESENTATION_BITS = ((1, "reading_kana"), (2, "reading_romaji"), (4, "alias"), (8, "typing"))
+QUERY_BITS = ((1, "literal"), (2, "kana"), (4, "dictionary_exact"), (8, "dictionary_prefix"))
+TERM_MODES = {0: "fuzzy", 1: "contiguous"}
+TERM_OUTCOMES = {
+    0: "unmatched",
+    1: "matched_original",
+    2: "matched_reading_kana",
+    3: "matched_reading_romaji",
+    4: "matched_alias",
+    5: "matched_typing",
+    6: "matched_other_representation",
+    7: "error",
+    8: "other",
+}
+TERM_INTERPRETATIONS = {
+    0: None,
+    1: "literal",
+    2: "kana",
+    3: "dictionary_exact",
+    4: "dictionary_prefix",
+}
+EXCLUDED_DIRECTORIES = frozenset((".git", "target", "node_modules"))
+
+
+def decode_mask(mask, bits):
+    return [name for bit, name in bits if mask & bit]
+
+
+def discoverable_file_count(root):
+    return sum(
+        1 for entry in root.rglob("*")
+        if entry.is_file()
+        and not EXCLUDED_DIRECTORIES.intersection(entry.relative_to(root).parts[:-1])
+    )
 
 
 def percentile(sorted_values, percent):
@@ -44,6 +78,7 @@ def summarize_phase_trace(path):
     records = [json.loads(line) for line in path.read_text().splitlines()]
     header = records[0]
     events = [record for record in records[1:] if record.get("type") == "event"]
+    target_events = [record for record in records[1:] if record.get("type") == "target_event"]
     inputs = [event for event in events if event["phase"] == "input"]
     final_generation = max((event["generation"] for event in inputs), default=None)
     phase_totals = {}
@@ -77,6 +112,46 @@ def summarize_phase_trace(path):
         ),
         default=None,
     )
+    target_global_first_at = {}
+    target_final_first_at = {}
+    for event in target_events:
+        phase = event["phase"]
+        if event["generation"] == 0:
+            target_global_first_at[phase] = min(target_global_first_at.get(phase, event["at_us"]), event["at_us"])
+        if event["generation"] == final_generation:
+            target_final_first_at[phase] = min(target_final_first_at.get(phase, event["at_us"]), event["at_us"])
+    hint_at = min(
+        (event["at_us"] for event in target_events
+         if event["phase"] == "hint_rendered" and event["generation"] == final_generation),
+        default=None,
+    )
+    final_target_diagnostics = [
+        event for event in target_events
+        if event["phase"] == "diagnostic" and event["generation"] == final_generation
+    ]
+    final_target_diagnostic = final_target_diagnostics[-1].copy() if final_target_diagnostics else None
+    if final_target_diagnostic is not None:
+        final_target_diagnostic["representation_kinds"] = decode_mask(final_target_diagnostic["representation_mask"], REPRESENTATION_BITS)
+        final_target_diagnostic["query_interpretations_by_term"] = [
+            decode_mask(mask, QUERY_BITS) for mask in final_target_diagnostic["query_term_masks"]
+        ]
+        term_vectors = (
+            final_target_diagnostic["term_modes"],
+            final_target_diagnostic["term_outcomes"],
+            final_target_diagnostic["term_interpretations"],
+            final_target_diagnostic["term_typing_corrections"],
+        )
+        if len({len(values) for values in term_vectors}) != 1:
+            raise ValueError("CLI target term vectors have different lengths")
+        final_target_diagnostic["term_evaluations_by_term"] = [
+            {
+                "mode": TERM_MODES.get(mode, "other"),
+                "outcome": TERM_OUTCOMES.get(outcome, "other"),
+                "interpretation": TERM_INTERPRETATIONS.get(interpretation, None),
+                "typing_correction": correction,
+            }
+            for mode, outcome, interpretation, correction in zip(*term_vectors)
+        ]
     return {
         "cli_trace_events": header["events"],
         "cli_trace_dropped": header["dropped"],
@@ -86,7 +161,47 @@ def summarize_phase_trace(path):
         "cli_final_generation_phase_total_us": final_phase_totals,
         "cli_global_phase_total_us": global_phase_totals,
         "cli_final_snapshot_counts": snapshot_counts,
+        "cli_target_tracking": header.get("target_tracking", False),
+        "cli_target_trace_events": header.get("target_events", 0),
+        "cli_target_trace_dropped": header.get("target_dropped", 0),
+        "cli_target_global_first_phase_at_us": target_global_first_at,
+        "cli_target_final_generation_first_phase_at_us": target_final_first_at,
+        "cli_input_to_target_hint_api_us": hint_at - last_input_at if hint_at is not None and last_input_at is not None else None,
+        "cli_target_final_diagnostic": final_target_diagnostic,
     }
+
+
+def target_terminal_stage(sample):
+    """Report the observed stage, without inferring the user's intended reading."""
+    if not sample.get("cli_target_tracking"):
+        return None
+    global_phases = sample["cli_target_global_first_phase_at_us"]
+    final_phases = sample["cli_target_final_generation_first_phase_at_us"]
+    if "file_discovered" not in global_phases:
+        return "discovery"
+    if "original_registered" not in global_phases:
+        return "registration"
+    diagnostic = sample.get("cli_target_final_diagnostic")
+    if diagnostic is None:
+        return "diagnostic_unobserved"
+    evaluation = diagnostic["evaluation"]
+    if evaluation == "not_registered":
+        return "removed_or_unregistered"
+    if evaluation == "pending":
+        return "evaluation_pending"
+    if evaluation == "error":
+        return "evaluation_limited"
+    if evaluation == "unmatched":
+        return "model_unmatched"
+    if evaluation != "matched":
+        return "evaluation_unknown"
+    if diagnostic["displayed_rank"] is None:
+        return "matched_outside_snapshot"
+    if "snapshot_published" not in final_phases:
+        return "snapshot_not_delivered"
+    if "hint_rendered" not in final_phases:
+        return "hint_window_or_render"
+    return "pty_visible" if sample["target_found"] else "terminal_output"
 
 
 def read_available(master, timeout):
@@ -105,8 +220,19 @@ def visible_text(data):
     return ANSI.sub("", data.decode("utf-8", errors="replace"))
 
 
-def wait_for(master, deadline, accepts, label):
-    captured = bytearray()
+def latest_prompt_segment(text, query):
+    # A selected result can begin with the query (e.g. needlemark.txt), so
+    # substring search for "> needlemark" would mistake the candidate for the
+    # input prompt. Require a complete prompt line.
+    prompt = re.compile(rf"(?:^|[\r\n])> {re.escape(query)}(?=[\r\n]|$)")
+    matches = list(prompt.finditer(text))
+    return text[matches[-1].end():] if matches else None
+
+
+def wait_for(master, deadline, accepts, label, initial=b""):
+    captured = bytearray(initial)
+    if captured and accepts(visible_text(captured)):
+        return bytes(captured)
     while time.monotonic() < deadline:
         chunk = read_available(master, min(0.05, max(0.0, deadline - time.monotonic())))
         if chunk:
@@ -116,7 +242,7 @@ def wait_for(master, deadline, accepts, label):
     raise TimeoutError(f"timed out waiting for {label}; last PTY output: {visible_text(captured)[-500:]!r}")
 
 
-def one_sample(binary, root, query, target, dictionary, timeout, sample, key_delay, input_mode, start_mode, cli_trace):
+def one_sample(binary, root, file_count, query, target, dictionary, timeout, sample, key_delay, input_mode, start_mode, cli_trace, target_trace, expect_absent):
     command = [str(binary)]
     if dictionary is not None:
         command.extend(["--dictionary", str(dictionary)])
@@ -130,6 +256,8 @@ def one_sample(binary, root, query, target, dictionary, timeout, sample, key_del
         os.environ["TERM"] = "xterm-256color"
         if trace_path is not None:
             os.environ["KASANE_CLI_TRACE_PATH"] = str(trace_path)
+            if target_trace:
+                os.environ["KASANE_CLI_TRACE_TARGET_PATH"] = target
         try:
             os.execv(str(binary), command)
         except OSError as error:
@@ -141,7 +269,6 @@ def one_sample(binary, root, query, target, dictionary, timeout, sample, key_del
         initial = wait_for(master, deadline, lambda text: "> " in text, "CLI prompt")
         ready_us = None
         if start_mode == "ready":
-            file_count = sum(1 for entry in root.iterdir() if entry.is_file())
             ready_pattern = re.compile(rf"\d+ matches · {file_count} files")
             if not ready_pattern.search(visible_text(initial)):
                 wait_for(master, deadline, lambda text: bool(ready_pattern.search(text)), "completed file discovery")
@@ -153,24 +280,51 @@ def one_sample(binary, root, query, target, dictionary, timeout, sample, key_del
             pass
         input_started = time.monotonic_ns()
         last_key_started = input_started
+        captured_during_input = bytearray()
         if input_mode == "typed":
             for index, character in enumerate(query):
                 if index:
                     time.sleep(key_delay)
+                # A real terminal consumes each redraw while the user types.
+                # Without draining the PTY here, its small output buffer can
+                # block rustyline and turn later timed keys into a byte burst.
+                while chunk := read_available(master, 0):
+                    captured_during_input.extend(chunk)
                 last_key_started = time.monotonic_ns()
                 os.write(master, character.encode("utf-8"))
         elif input_mode == "paste":
             os.write(master, b"\x1b[200~" + query.encode("utf-8") + b"\x1b[201~")
         else:
             os.write(master, query.encode("utf-8"))
-        observed = wait_for(
-            master,
-            time.monotonic() + timeout,
-            lambda text: (index := text.rfind(f"> {query}")) >= 0 and target in text[index:],
-            "target after query input",
-        )
-        visible_us = (time.monotonic_ns() - input_started) // 1000
-        last_key_visible_us = (time.monotonic_ns() - last_key_started) // 1000
+        complete_pattern = re.compile(rf"\d+ matches · {file_count} files[^\n]*")
+        if expect_absent:
+            def search_complete(text):
+                segment = latest_prompt_segment(text, query)
+                if segment is None:
+                    return False
+                statuses = list(complete_pattern.finditer(segment))
+                return bool(statuses) and "scanning" not in statuses[-1].group() and "readings" not in statuses[-1].group()
+
+            observed = wait_for(master, time.monotonic() + timeout, search_complete, "completed search with no target", captured_during_input)
+            if target in latest_prompt_segment(visible_text(observed), query):
+                raise RuntimeError("target appeared even though --expect-absent was requested")
+        else:
+            def target_visible_after_query(text):
+                segment = latest_prompt_segment(text, query)
+                if segment is None:
+                    return False
+                status = re.search(r"\d+ matches ·", segment)
+                return status is not None and target in segment[status.end():]
+
+            observed = wait_for(
+                master,
+                time.monotonic() + timeout,
+                target_visible_after_query,
+                "target after query input",
+                captured_during_input,
+            )
+        observed_us = (time.monotonic_ns() - input_started) // 1000
+        last_key_observed_us = (time.monotonic_ns() - last_key_started) // 1000
         os.write(master, b"\x03")
         exit_deadline = time.monotonic() + timeout
         while time.monotonic() < exit_deadline:
@@ -189,14 +343,17 @@ def one_sample(binary, root, query, target, dictionary, timeout, sample, key_del
             "type": "sample",
             "sample": sample,
             "ready_us": ready_us,
-            "input_to_target_pty_us": visible_us,
-            "last_key_to_target_pty_us": last_key_visible_us,
+            "target_found": not expect_absent,
+            "input_to_target_pty_us": None if expect_absent else observed_us,
+            "last_key_to_target_pty_us": None if expect_absent else last_key_observed_us,
+            "input_to_complete_pty_us": observed_us if expect_absent else None,
             "exit_code": exit_code,
         }
         if trace_path is not None:
             if not trace_path.is_file():
                 raise RuntimeError("CLI exited without writing its requested phase trace")
             result.update(summarize_phase_trace(trace_path))
+            result["cli_target_terminal_stage"] = target_terminal_stage(result)
         return result
     finally:
         if not reaped:
@@ -220,9 +377,14 @@ def main():
     parser.add_argument("--input-mode", choices=("typed", "paste", "burst"), default="typed")
     parser.add_argument("--start-mode", choices=("ready", "immediate"), default="ready")
     parser.add_argument("--cli-trace", action="store_true", help="record CLI phase times without queries or file names")
+    parser.add_argument("--target-trace", action="store_true", help="also follow the synthetic target by ID; no name is written to the CLI phase trace")
+    parser.add_argument("--expect-absent", action="store_true", help="wait for the final no-reading-pending search instead of requiring the target to appear")
     args = parser.parse_args()
     if args.samples < 1 or args.noise_files < 0 or args.timeout <= 0 or args.key_delay_ms < 0:
         parser.error("samples must be positive, noise-files/key-delay nonnegative, and timeout positive")
+    target_path = Path(args.target)
+    if target_path.is_absolute() or not target_path.parts or any(part in (".", "..") for part in target_path.parts):
+        parser.error("target must be a root-relative file path")
     binary = args.binary.resolve()
     if not binary.is_file():
         parser.error(f"binary {binary} is missing; build with cargo build --release -p kasane-cli")
@@ -230,11 +392,15 @@ def main():
     if dictionary is not None and not dictionary.is_file():
         parser.error(f"dictionary {dictionary} is missing")
 
+    cli_trace = args.cli_trace or args.target_trace
     with tempfile.TemporaryDirectory(prefix="kasane-cli-pty-") as temporary:
         root = Path(temporary)
         for index in range(args.noise_files):
             (root / f"project-{index:07}-検索.txt").touch()
-        (root / args.target).touch()
+        synthetic_target = root / target_path
+        synthetic_target.parent.mkdir(parents=True, exist_ok=True)
+        synthetic_target.touch()
+        file_count = discoverable_file_count(root)
         config = {
             "schema": SCHEMA,
             "type": "config",
@@ -250,7 +416,9 @@ def main():
             "key_delay_ms": args.key_delay_ms,
             "input_mode": args.input_mode,
             "start_mode": args.start_mode,
-            "cli_trace": args.cli_trace,
+            "cli_trace": cli_trace,
+            "target_trace": args.target_trace,
+            "expect_absent": args.expect_absent,
             "system": platform.system(),
             "machine": platform.machine(),
             "cpu": platform.processor(),
@@ -263,14 +431,14 @@ def main():
         print(json.dumps(config, ensure_ascii=False), flush=True)
         values = []
         for sample in range(args.samples):
-            result = one_sample(binary, root, args.query, args.target, dictionary, args.timeout, sample, args.key_delay_ms / 1000, args.input_mode, args.start_mode, args.cli_trace)
-            values.append(result["last_key_to_target_pty_us"])
+            result = one_sample(binary, root, file_count, args.query, args.target, dictionary, args.timeout, sample, args.key_delay_ms / 1000, args.input_mode, args.start_mode, cli_trace, args.target_trace, args.expect_absent)
+            values.append(result["input_to_complete_pty_us"] if args.expect_absent else result["last_key_to_target_pty_us"])
             print(json.dumps(result, ensure_ascii=False), flush=True)
         values.sort()
         print(json.dumps({
             "schema": SCHEMA,
             "type": "summary",
-            "metric": "last_key_to_target_pty_us",
+            "metric": "input_to_complete_pty_us" if args.expect_absent else "last_key_to_target_pty_us",
             "unit": "us",
             "samples": len(values),
             "min": values[0],

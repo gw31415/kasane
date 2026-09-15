@@ -43,8 +43,9 @@ pub use representation::{
 #[cfg(feature = "migemo")]
 pub use romaji::{RomajiTable, RomajiTableBuilder, RomajiTableError};
 pub use runtime::{
-    CandidateDiagnostic, CandidateEvaluation, Engine, EngineError, PendingQuery, Producer,
-    ReplaceSession, Source, Subscription,
+    CandidateDiagnostic, CandidateEvaluation, CandidateSurface, CandidateTermDiagnostic,
+    CandidateTermOutcome, Engine, EngineError, PendingQuery, Producer, ReplaceSession, Source,
+    Subscription,
 };
 pub use store::StoreError;
 pub use typo::{
