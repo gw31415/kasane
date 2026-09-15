@@ -1,0 +1,190 @@
+# kasane の性能・検索品質改善計画
+
+調査日: 2026-09-15。対象: 現在の main とサンプル対話 CLI、および kasane-engine。これは実装の採否を決めるための調査・実行計画であり、新方式の性能や一般的な検索品質を実証した報告ではない。前回列挙した改善点を、検索経路、発見・登録、実行時処理、索引・メモリ、評価・運用まで含める。
+
+## 1. 現状と問題の境界
+
+検索失敗を、(1) ファイル発見、(2) 原表記の登録、(3) 読み・別名の付与、(4) 第一段の候補優先評価、(5) 変換・照合、(6) 順位と結果上限、(7) 画面更新に分ける。第一段で早く評価されなかった候補は、現在は後続の全走査に入るため、最終結果からは除外されない。一方、読みがない候補や変換経路がない候補は、順位の調整では救えない。
+
+コードで確認した状態:
+
+| 領域 | 現行の事実 | 根拠 |
+|---|---|---|
+| CLI の検索起動 | 常に Engine::new_indexed。辞書なしは LiteralOnly、辞書ありは RustMigemo と入力側 TypoExpanding。読み付与も辞書指定時だけ起動する | [main.rs](crates/engine-cli/src/main.rs) の run、load_expander、discover_files |
+| CLI の読み | Lindera/IPADIC は漢字を含む stem を対象とし、長さ512 byte以下、派生表現8件以下。生成する種類は ReadingKana。未知の漢字読みは推測しない | [reading.rs](crates/engine-cli/src/reading.rs) |
+| 入力側誤りと候補側誤り | 辞書モードの TypoExpanding は動く。候補側 ReadingRomaji 専用の有界 OSA はエンジンにあるが、CLI の provider は ReadingRomaji を出さず、CLI profile に romaji_typo が設定されていない | [input_typo.rs](crates/engine/src/input_typo.rs)、[rank.rs](crates/engine/src/rank.rs)、[main.rs](crates/engine-cli/src/main.rs) |
+| 発見・読み付与 | ファイルは FIFO ディレクトリキューから幅優先で列挙し、256件ずつ原表記を登録。読みキューは容量1024・worker 1件で、満杯になると発見スレッドの blocking enqueue が待つ | [main.rs](crates/engine-cli/src/main.rs)、[enrich.rs](crates/engine/src/enrich.rs) |
+| 検索中の更新 | 同じ query generation の Snapshot に原表記と遅れて到着した読みを反映。Coverage と SourceState と RepresentationState は別の状態 | [runtime.rs](crates/engine/src/runtime.rs)、[search-quality-plan.md](search-quality-plan.md) |
+| 優先索引 | 原文・正規化 stem、接頭辞、境界略称、読みローマ字子音、文字、2/3-gramを使い、上位最大512件程度を先行評価。漏れは全走査で補う。可変 BTreeMap/BTreeSet posting であり、圧縮基底ではない | [index.rs](crates/engine/src/index.rs) |
+| 結果公開 | 各 query の評価キャッシュを消去し、Store の候補 Arc 配列を再作成。公開ごとに評価済みキャッシュを走査し、結果上限50件の Top-K を選び、表示対象を再照合して根拠とハイライトを作る。CLI 表示は10件、検索ループは活動中8 ms間隔で起床 | [store.rs](crates/engine/src/store.rs)、[runtime.rs](crates/engine/src/runtime.rs)、[main.rs](crates/engine-cli/src/main.rs) |
+| 検索契約 | literal 経路、AND、引用、数字・記号の保護、原 OS 名の ID、原文ハイライト、同点 ID 順、キャンセルと世代管理をすでに持つ | [README.md](README.md)、[plan.md](plan.md) |
+
+既存の [BENCHMARKS.md](BENCHMARKS.md) は、Apple M3/macOS の release profile で、主に英字 literal の全一致候補群を測った。10万件・3標本の中央値は full scan が登録351.5 ms、初回結果11.7 ms、完了88.9 ms、indexed が登録520.7 ms、初回結果11.2 ms、完了86.0 msだった。別プロセスの100万件一標本では indexed の初回結果・完了が遅かった。これらは初回正解・端末描画・読み付与・冷起動・混在 corpus の数値ではない。少数標本の p95/p99 や、RSS 差を索引だけの費用と解釈しない。
+
+既存の受入れ観測として、実辞書付きの tamitti → たみっち.jpg、syokakinaika / shkakinaika → 消化器内科、IPADIC の候補読みを使う konkai → 今回.txt は成功している。これは対象例の成功であり、未知名・医療語・正解なし入力の一般的品質を保証しない。A/B/C の手保証読み corpus は14候補、正例7件と小さい。[search-quality-plan.md](search-quality-plan.md)
+
+## 2. 外部調査から使える根拠と適用範囲
+
+| ID | 一次資料・公式資料 | 本計画に使う知見 | kasane で未確認の部分 |
+|---|---|---|---|
+| R1 | [Kaji, LPED, EMNLP 2023](https://aclanthology.org/2023.emnlp-industry.24/) | 日本語のローマ字化を一意に決めず、複数経路のラティスで誤入力の距離を扱う | 実証は検索ログの訂正ペア抽出。動的 Top-K、CLI の速度と Recall を保証しない |
+| R2 | [Brill–Moore, ACL 2000](https://aclanthology.org/P00-1037/) | 誤入力モデルを文字列片の対応まで拡張できる | 日本語・IME・パス検索での重みは移植できない |
+| R3 | [Takaoka ほか, Sudachi, LREC 2018](https://aclanthology.org/L18-1355/) | 日本語複合語の分割粒度と正規化を比較対象にできる | 最良の形態素解析が最良の検索表現とは限らない |
+| R4 | [Lindera 公式ドキュメント](https://lindera.github.io/lindera/) と [ユーザー辞書・N-best のCLI説明](https://lindera.github.io/lindera/lindera-cli/commands.html) | ユーザー辞書、解析モード、複数解析を候補読みの比較方式にできる | 固定している Lindera 6、辞書 asset、固有名詞の精度、登録遅延は実測・ライセンス確認が必要 |
+| R5 | [Unicode UAX #15](https://www.unicode.org/reports/tr15/) と [UAX #29](https://www.unicode.org/reports/tr29/) | 正規化と表示書記素境界を別契約として扱う | 読み・漢字の原文対応は Unicode 規則だけでは得られない |
+| R6 | [Mohri–Pereira–Riley, WFST 2002](https://research.google/pubs/weighted-finite-state-transducers-in-speech-recognition-3/) | 型を分けた変換の合成・共有グラフ・遅延探索の設計基礎 | 汎用 WFST への移行がこのコードで高速になる根拠ではない |
+| R7 | [Broder ほか, 二段階検索/WAND, CIKM 2003](https://research.ibm.com/publications/efficient-query-evaluation-using-a-two-level-retrieval-process) | 安い候補生成と正確な再評価、スコア上界による枝刈りの比較対象 | 任意のDAG照合スコアや読み・補正に、そのまま WAND の上界を使えない |
+| R8 | [Rust fst Map API](https://docs.rs/fst/latest/fst/map/struct.Map.html) | 静的語彙を圧縮・mmapして検索できる。不変で更新層が別途必要 | 読みラティスの汎用重み付き変換器ではなく、posting 構造も別途必要 |
+| R9 | [Rust std::fs::read_dir](https://doc.rust-lang.org/std/fs/fn.read_dir.html) | ディレクトリ内の返却順は保証されない | 幅優先でも巨大な一ディレクトリが兄弟の到着を遅らせる程度は実測が必要 |
+| R10 | [notify 公式 API](https://docs.rs/notify/latest/notify/) | 初回探索後の変更通知を取り込む候補 | バックエンドごとの差と取りこぼしを再走査で補う設計が必要 |
+| R11 | [Criterion.rs 公式 API](https://docs.rs/criterion/latest/criterion/) | 小さな照合器・索引・正規化を反復測定する選択肢 | end-to-end 端末遅延や動的イベント再生を Criterion だけでは測れない |
+| R12 | [Microsoft Research, LambdaMART 概説](https://www.microsoft.com/en-us/research/publication/from-ranknet-to-lambdarank-to-lambdamart-an-overview/) | 関連度付き課題と特徴が十分集まった後の学習順位の候補 | 現在の小 corpus から学習順位の一般化はできない |
+| R13 | [Nakano–Kaji, 読み推定の対応検査, EMNLP 2025](https://aclanthology.org/2025.emnlp-industry.40/) | 将来、未知語の生成読みを提案する際に原文対応・脱落を検査する根拠 | 対応が存在しても正しい読みの保証ではない |
+| R14 | [nucleo-matcher の照合 API](https://docs.rs/nucleo-matcher/latest/nucleo_matcher/struct.Matcher.html) と [nucleo Snapshot API](https://docs.rs/nucleo/latest/nucleo/struct.Snapshot.html) | 一般 fuzzy finder の照合費用、結果位置、段階的 Snapshot の比較器 | Migemo、読み出典、OS ID、動的削除まで満たす証拠にはならない |
+| R15 | [fst の Levenshtein automaton](https://docs.rs/fst/latest/fst/automaton/struct.Levenshtein.html) と [levenshtein_automata API](https://docs.rs/levenshtein-automata/) | 少数の単位編集で静的語彙を絞る比較方式 | 長いパス部分列、読み変換、任意の方向付き重みを自動で扱えない |
+| R16 | [SymSpell 参照実装](https://github.com/wolfgarbe/symspell) | 辞書語の少数編集候補を削除キーから作る比較方式 | 宣伝上の速度値を本システムの性能根拠にせず、長いパス全体の代替にしない |
+| R17 | [RapidFuzz の Damerau–Levenshtein/OSA 説明](https://docs.rs/rapidfuzz/latest/rapidfuzz/distance/damerau_levenshtein/index.html) | 転置を含む距離の定義と適合テストを分ける | 任意の検索Scoreや複数読み最小値の距離性は別問題 |
+| R18 | [rustfst Lazy Compose API](https://docs.rs/rustfst/latest/rustfst/algorithms/compose/struct.ComposeFst.html) | 複数変換を遅延合成する試作の候補 | 状態爆発、由来範囲、協調キャンセル、更新構造の適合は未確認 |
+
+学術・ライブラリの性能値は、この製品の採否目標へ直接転記しない。採用判断は同一候補・同一検索契約・同一評価器を使った差分で行う。
+
+技術の置き場所も先に限定する。LPED風の経路比較と重み付き変換は、打鍵/かな/読みの変換経路を保持するための候補である。Levenshtein automatonやSymSpellは、短い辞書語の補正候補を作る比較器になる。一般的なファイル名・パスの部分列照合と原文ハイライトは別の検証が必要である。n-gram、境界署名、子音列は第一段の優先順位には使えるが、現在の長いgapや補正経路を安全に除外する条件ではない。BK-treeは距離の公理が確認できた粗い索引に限定する。例えば読み集合A={a}, B={a,b}, C={b}の要素間最小距離はA-B=0、B-C=0、A-C=1となり、三角不等式を満たさない。現行の方向付き誤り費用・フィールド加点を含む総合Scoreもそのまま距離とは扱わない。
+
+## 3. 比較に共通の評価基盤
+
+最初の実装スライスは計測である。固定スナップショット試験で照合器の品質と費用を測り、イベント再生試験で発見・原表記登録・読み到着・更新・削除・キャンセルの時間差を測る。基準器は小 corpus では上限に触れない全走査とし、候補生成だけ、順位だけ、読み provider だけを切り替えられるようにする。元の Item ID、候補版、query generation、Source epoch、辞書・解析・規則・normalizer・順位版を結果と診断に残す。
+
+評価課題は手保証の仕様 fixture、実名に近い正解付き課題、入力方式を明記した合成誤入力、動的イベント再生の四層に分ける。同じファイルの別名、接頭辞、誤字派生を train/test の両側へ漏らさない。必須の正例は tamitti、syokakinaika、shkakinaika、konkai、通常の英字略記、IME別綴り、未完入力、未知漢字を挟む混在名。難しい負例は長い英字パスの偶然一致、同音語、逆順語、短い英単語、読み誤登録、正解なし、2mg/20mg、v1.2/v1.3、C/C++、NFC/NFD、全半角、非UTF-8名、複数AND語が別フィールド値へ分かれる例とする。人名・地名・医学語・未知表記・未知読み・複合語未知を別群で集計する。
+
+記録する値は表現到達率、第一段 Candidate Recall@M、最終 Recall@K/MRR/nDCG@K、正解なし誤提示率、正入力改悪率、数字・記号の保護違反、ハイライト原文範囲の正確さ、初回結果/初回正解/完了、入力から描画までの p50/p95/p99、キャンセル応答、発見遅延、読み待ち・解析時間、索引更新費用、peak RSS と内訳割当量である。候補到着による正当な順位変化と、固定集合上のちらつきは別に数える。完全性には Coverage::Complete、空の limitations、発見完了、読み付与完了をそれぞれ確認する。未来に到着する候補を含む Top-K は保証対象にしない。
+
+既存の [runtime ベンチ](crates/engine/benches/runtime.rs) は継続するが、英字全一致だけで採用を判断しない。1万/10万/100万候補で、選択性が低い・高い課題、日英混在、長いパス、短入力、読み到着、更新、cold/warmを追加する。モードは別プロセスでも測り、モード順を入れ替え、CPU・RAM・OS・release設定・辞書版・worker数・平均/最大名前長を固定記録する。小さな関数は Criterion 等で別測定し、端末の end-to-end は PTY の入力時刻と描画完了を直接記録する。三標本の percentile を製品目標達成とは扱わない。
+
+既存の [search-quality-plan.md](search-quality-plan.md) が示す p95 初回表示50 ms、最終表示150 ms、キャンセル10 ms は暫定試験目標であり、ユーザーが指定した性能要件ではない。実機と課題を固定してから可否を判定し、速度向上のために候補を切った場合は同時に Recall と打切り状態を報告する。
+
+## 4. 検索経路と読みの改善
+
+以下の Q 番号は「品質に効く可能性がある実装案」である。各案は仕様 fixture、正例・難負例、追加処理時間・表現数を同時に比較する。
+
+| ID・優先 | 問題と実装案 | 比較・完了条件 |
+|---|---|---|
+| Q01 P0 | CLI provider の ReadingKana に加え、出典・原文範囲付き ReadingRomaji/打鍵列を少数作る。IME の ta+mi+tt+i、shi/si、chi/ti などを一意な標準綴りに固定せず扱う。CLI profile に有界 romaji_typo を接続する。最初は制御した少数経路、必要なら共有ラティスに進む | 手保証読みと実 provider の両方で補正種別ごとの到達を確認。通常英語の誤一致、短入力、数字・符号の改悪なし。表現8件制限が経路漏れを起こすならグラフ方式へ進む |
+| Q02 P0 | Migemoの compact 辞書指定は残し、候補側IPADIC読みと入力の標準ローマ字→かな変換を独立させる。引数なしでも辞書語の漢字展開をせずに konkai→こんかい→今回へ到達できる方式を比較する。現状の RomajiTable は migemo feature 配下なので、辞書なしの標準変換を汎用化するなら feature 境界も整理する | 辞書なしでも literal を残し、短い英単語を勝手にかな化しない。辞書あり/なしの起動費用・短入力の誤提示と no-default-features の契約を測る |
+| Q03 P1 | Linderaの一つの解析だけに依存せず、明示別名・ユーザー辞書・複数解析を同じ RepresentationProvider で比較する。辞書固有名詞・医学語・連濁・熟字訓・複数読みは語単位で管理する | 既知読み/未知読み/辞書外群の到達率、候補当たり表現数、登録p95。辞書・assetの版とライセンスを確認 |
+| Q04 P1 | 未知漢字が一語あると全文読みを作れないので、既知読み＋未知区間の原表記＋既知読みを順序付き混在表現にする。未知漢字の正読を捏造しない | 消化器X内科、固有名を挟む例、原文範囲、負例を確認。混在経路の順位は「推定読み完全一致」と表示しない |
+| Q05 P1 | 読み対象をstemから必要なname、親ディレクトリへ広げ、かなだけの名前にはかな種検索用表現を付ける。親ディレクトリはファイルごとに解析せず共有する | basename/stem/parent/extension別の到達率、登録時間、メモリ。検索フィールドと原文範囲を混同しない |
+| Q06 P1 | 512 byte超のstemと8表現上限で漏れを生まないよう、長い名前は原文範囲付き区間に分け、表現は先着順でなく被覆率・信頼度・検索価値で選ぶ | 上限に触れた件数と、末尾側の語でのRecall。切り捨ては limitations または読み状態へ理由を残す |
+| Q07 P1 | 表記・かな・打鍵列を異なる層として保持し、複数ローマ字経路の共同照合を小さく試作する。原literalとIME正規規則を残し、1-best変換で失う経路を復活させる | R1の適用仮説として1-best/N-best/共有グラフを比較。品質増分に対するクエリ構築・照合時間・状態数を測る |
+| Q08 P1 | 長音省略 ou/oo/ei/ee、促音、小書きかな、撥音 n/nn/n' と未完 n を別の重み付き変換として追加・校正する | syokakiとshoukakiを救い、ビル/ビールや kani/kan'i を安易に同値化しない |
+| Q09 P1 | 既存の「ちょうど二語・左右二文字以上・読み七文字以上」の入力側辞書分割を、辞書trieと分割ラティスの遅延探索と比較する。三語以上や短い構成語も必要箇所から扱う | 全完成文字列の直積列挙はしない。分割別Recallと状態数、短入力の爆発、逆順への誤一致を測る |
+| Q10 P1 | sh、n、未完の辞書語の保留状態を持ち、確定区間のみ再利用する。予測接尾辞は削除誤りと別コストにする | 入力接頭辞ごとの初回正解時刻と、追加入力で解釈が変わる例の整合性 |
+| Q11 P1 | 二文字以下のMigemo停止による遅れに対し、実在候補のかな/ローマ字接頭辞索引から早期提示する | 短い英字・同音語の誤提示率、初回正解時刻。原literal完全一致を守る |
+| Q12 P1 | ReadingRomaji専用訂正に加え、英語識別子用の限定編集経路を比較する。文字挿入・削除・置換・転置・重複を短語・保護spanへ無制限に適用しない | 正入力改悪率、正解なし誤提示率、数字/符号保護違反を採否条件にする |
+| Q13 P1 | 子音略記と偶発的な脱字を別の入力理由・コストで扱い、ReadingRomaji由来の子音索引と共同評価する | shkakinaika と長い英単語の難負例を比較。略記を英字パス全般へ適用しない |
+| Q14 P2 | 旧字体・異体字・送り仮名・専門略語・明示同義別名を信頼度付き索引として試す | 別名由来を表示し、異なるファイルIDや数字・否定の意味を同一視しない |
+| Q15 P2 | 入力方式が分かる評価データが揃ったら、QWERTY・かな・フリック別の混同コストと可変長の誤り片を比較する | R2をモデル候補として扱い、実ログ由来の群別Recallと誤提示で採否。入力方式不明なら一般コストを維持 |
+| Q16 P2 | 未知語に生成読みを使う試作は別経路とし、原文との対応検査と明示的な低信頼度を付ける | R13の限界を守り、人名の正読を保証と表示しない。辞書・ユーザー別名で救える割合を先に測る |
+
+Q01とQ02は接続不足の解消として先に試す。Q07・Q09の大きなグラフ変更は、制限済み経路で現実の正解がどれだけ落ちるかを確認してから進む。BK-treeに現在の複数読み最小コストや方向付き総合スコアを直接入れない。OSA、非制限Damerau–Levenshtein、可変長モデルは定義上も結果も分けて測る。
+
+## 5. 順位・フィールド・表示の改善
+
+| ID・優先 | 問題と案 | 比較・守る条件 |
+|---|---|---|
+| R01 P1 | 複数AND語では一語の完全一致順位区分が働かない。全語被覆、最悪品質、同じフィールド値への密集度、stem/name/pathのまとまりを使う集約規則を比較する | 明示ANDは複数フィールド値でもよい。引用した一語と空白なし複合語は一つの値内で順序を守る。foo fooの意味を固定 |
+| R02 P1 | stem全文の原文/正規化/読み完全一致、語単位読み一致、接頭辞、補正、一般部分列を区別してコストを校正する | tamitti.jpg の原文完全一致と、たみっち.jpgの密なIME読み、偶然長いpathの順位関係を固定。辞書の経路が多い候補に重複加点しない |
+| R03 P1 | 現行の読み信頼度90/88%と固定由来コスト180/230は未校正。明示別名、既知辞書読み、曖昧解析、未知区間を別特徴として実課題で調整する | provider間で同じ尺度へ校正。少数fixtureだけで最適値と主張しない |
+| R04 P1 | basename、stem、extension、親ディレクトリ、パス境界を仮想フィールドとして比較する。camelCase/snake_case/頭字語境界は元表記由来とする | 意図的なパス略記を残し、長いpathの偶然一致は抑える。複合拡張子と除外規則を仕様化 |
+| R05 P1 | report2026などの混在語を、必要なら保護する数値/記号区間と曖昧な文字区間に分ける | 2mg/20mg、v1.2/v1.3、C/C++を改悪しない。現行の連続厳密経路も保持 |
+| R06 P1 | MatchEvidenceを任意の詳細表示に接続し、読み、辞書分割、子音略記、誤字補正、親path一致を示す | 原文の文字一致がない別名へ偽の文字ハイライトを作らず、元書記素範囲を使う |
+| R07 P2 | 利用履歴・ディレクトリ文脈を有界な補助スコアとして試す | 原文完全一致、数値/記号保護、同点ID順を覆さず、履歴なしの基準を維持 |
+| R08 P2 | 関連度付き実課題が十分集まれば線形/木/ペア比較の学習順位を評価する | 第一段候補集合を固定して再順位付けだけ比較。候補生成の漏れを学習器の効果に混ぜない |
+
+原文字列、OSネイティブID、Unicode正規化由来、書記素境界は順位・表示変更でも保持する。互換正規化や同音語を原文byte完全一致の区分へ入れない。否定や医学上の極性は文字列一致と意味同一視を分ける。
+
+## 6. 発見・登録・読み付与の性能
+
+| ID・優先 | 現行の負担と案 | 実測・正しさの条件 |
+|---|---|---|
+| P01 P0 | IPADIC初期化の後に発見が始まる。原表記探索とprovider初期化を並行し、読み待ちだけ別状態にする | 起動→最初の原表記、起動→最初の正解を比較。初期化失敗でも原表記を検索可能にし、読み失敗を明示 |
+| P02 P0 | 読みキュー満杯時のblocking enqueueが発見を止める。Store内に未処理のID/revision/epoch ticketを管理し、workerが引き取る方式、または独立した短いticket送出workerを比較する | jobを静かに捨てず、原表記upsertと発見を進め、終了・キャンセル・stale削除・provider変更も正しい。Itemの二重clone量を測る |
+| P03 P0 | 読み結果とRepresentationStateの更新が1候補単位。候補ごとの条件付きrevisionを保ったまま、結果upsert・状態・進捗を短い時間窓または件数でbatch化する | 原文の即時登録は維持。読みの初回正解時刻、writer待ち、表示ちらつき、stale更新拒否を測る |
+| P04 P1 | 読みworker 1件の解析が遅い群で待ち行列が伸びる。検索用CPUを確保した小poolとworkerごとの解析作業領域を比較する | 登録p95、検索p95、RAM、キャンセルを同時に測る。解析器の内部作業領域を無条件に共有しない |
+| P05 P1 | 同じstemを別ファイルで繰り返し解析する。stem＋辞書版＋ユーザー辞書版＋読み規則版でcacheし、原文範囲は各候補へ張り替える | cold/warm、cache命中率、ピークRAM、版変更時の無効化を測る |
+| P06 P1 | 幅優先でも巨大な一ディレクトリの列挙中は兄弟が待つ。ディレクトリごとの巡回処理量、または少数の並列列挙を比較する | std::fs::read_dir の順序を仮定しない。ファイルFD数、I/O費用、各深さの初回登録時刻、停止応答を測る |
+| P07 P1 | blocking待機と終了時のキュー全件処理が遅くなり得る。キャンセル可能なticket待機、未開始ジョブ破棄、起動中ジョブの協調停止を導入する | 古いqueryの検索結果は公開せず、読みjobはItem/epoch条件を守る。入力を終了した時のjoin時間を測る |
+| P08 P2 | 起動ごとにファイル探索と読み解析をやり直す。原OS名とファイルメタデータ、辞書/規則版に基づく永続cacheを比較する | 更新/削除/名前変更/権限変更で旧候補を出さない。cold/warmの初回正解とcache検証費用を測る |
+| P09 P2 | 探索後に新しいファイルを監視しない。notifyで変更を検知し、イベント欠落時は範囲再走査で再同期する | このCLIを常時実行する用途に価値があるか先に測る。イベントだけを完全な台帳と扱わない |
+
+P02のticket方式では、workerが必要な原文を引き取る際にItem revisionとSource epochを再確認する。Storeの rehydrate API は元フィールドの再構成に使えるが、読み付与に必要な原文範囲・provider版の保持量も測る。[store.rs](crates/engine/src/store.rs)、[enrich.rs](crates/engine/src/enrich.rs)
+
+## 7. 検索実行・公開・メモリ
+
+| ID・優先 | 現行の負担と案 | 実測・不変条件 |
+|---|---|---|
+| P10 P0 | Snapshot公開ごとに評価済みcache全体を再走査する。候補版付きの差分で評価件数・一致件数・limitationsを更新し、Top-K用の順序構造も増分更新する | 削除時に次点を昇格し、同点ID順を保つ。毎イベントの結果を既存全再集計のoracleと同値検証 |
+| P11 P0 | 公開ごとに表示Top-Kを再照合する。query generation、Item revision、profile/規則/辞書版をkeyにMatchEvidence/ハイライトを保持し、進捗だけの公開では再利用する | 原文・候補版の変更後は旧rangeを使わない。trace失敗時のlimitationも更新 |
+| P12 P1 | CLI表示10件に対しEngine result_limit既定50件。表示数、選択維持、追加取得の余裕を測って上限を調整する | 11位以下にある選択中IDや更新後の繰上がりを失わない。描画/trace時間の差を測る |
+| P13 P1 | queryごとにStore全候補のArc配列を作る。Store変更時に共有の候補順スナップショットを再構築する方式、または安定したchunk列を比較する | immutable SnapshotとAtomic置換の意味を守り、更新時の複製ピークを含めて測る |
+| P14 P1 | 入力変更時に評価cacheを全消去する。確定したAND節の結果、辞書照会、許容的な探索フロンティアだけ再利用する | n/sh の保留で追加入力により解釈が変わる例を検証。前回Top-Kだけを次回候補へ使わない |
+| P15 P1 | 完全一致・連続literal・ASCIIなど安い経路に専用fast pathを比較する。一般DAGは必要な候補へ残す | 小規模基準器とのScore/根拠の同値、非ASCII、保護span、複数ANDを検証 |
+| P16 P1 | AND節を入力順に評価する。安く不一致を見つけやすい節から試す | 全節を満たす意味と、各節の最良経路/フィールド値束縛を保つ。順序で順位が変わらない |
+| P17 P1 | stem/name/pathと正規化文字列の複製量を測り、共有の原文バッファとoffset付きの検索ビューへ移す方式を比較する | fieldごとのコストと原文byte rangeを保ち、非UTF-8 IDを表示文字列で同一視しない |
+| P18 P1 | 利用可能CPU数を検索worker数とする既定を、読みworker・I/O・端末描画と同時に調整する | p50だけでなくp95/p99、登録、キャンセル、RAMを測り、OS別に固定値と比較 |
+| P19 P1 | CLIの8 ms活動中pollをSubscription通知やcondvarで起こす方式と比較し、必要な描画だけcoalesceする | 新queryと遅い読み到着を取り逃がさない。アイドルCPU、入力→描画p95、表示ちらつきを測る |
+| P20 P2 | 最終Top-Kより悪い到達コストの安全な下界が作れる状態だけ枝刈りする | 順位区分と残りの最大bonusを下界へ含め、全走査oracleと同値。安全でない近似予算はlimitationsへ記録 |
+
+P10は全走査そのものとは別の費用である。進捗公開は一定量で間引かれているが、原表記や読みの更新でも公開される。各公開のcache走査時間とTop-K再照合時間を別に計測し、実測した支配項から着手する。[runtime.rs](crates/engine/src/runtime.rs)
+
+## 8. 第一段索引と規模構造
+
+| ID・優先 | 改善案 | 品質・費用の採否 |
+|---|---|---|
+| I01 P1 | かな読み・ローマ字読みの原文範囲付き完全一致/接頭辞索引を追加する | 辞書なし短入力と日本語混在の初回正解を測る。provider更新/削除のpostingを掃除 |
+| I02 P1 | 各索引段階の固定件数とposting ID順から、希少度、名前での密度、全AND節との整合に基づく優先候補選択を比較する | Candidate Recall@M、初回正解、先行候補の照合時間を同時に測り、最終全走査Top-Kを保つ |
+| I03 P1 | CLIが常にindexedを使う状態をfull scanとの自動選択へ変える候補を評価する | 1万/10万/100万、全一致/少数一致/正解なし/日本語、登録費用で選択域を決める |
+| I04 P1 | BTree postingを内部整数ID・連続配列・圧縮bitmap/postingへ変える比較器を作る | 更新・削除・Atomic置換の費用、追加byte/候補、first correct、完了、再構築peakを測る |
+| I05 P1 | 原表記postingと読み・別名postingを別層にし、読み到着時は派生索引だけ差分更新する | stale表示なし、Source epochとprovider generation一致、writer待ちと更新割当量の減少 |
+| I06 P2 | 最終走査を安全な索引必要条件で削減できるモデルだけ比較する。部分列・長音・補正・未知読みがあるときは安易に除外しない | 全経路について必要条件または最終Scoreの上界/下界を証明。証明外の制限は近似扱い |
+| I07 P2 | 安定した大規模語彙を静的FST/圧縮基底、追加更新を小可変層、削除をtombstoneで管理する | fstは不変語彙構造で汎用WFSTではない。cold start、更新、再構築中peak、100万件RSSを測る |
+| I08 P2 | nucleo等を一般的な英字fuzzy照合の比較基準に使う | 原文ハイライト、数字/記号、AND、候補更新/削除、読み一致の意味を同条件で評価 |
+
+第一段の候補数M、Kは候補ID単位で数える。異なる読み・辞書経路が同じ候補を何度出しても加点しない。学習順位や再照合で第一段の漏れを救えないので、最終除外へ切り替える前に Candidate Recall@M と近似状態の表示を固定する。
+
+## 9. 診断・運用・品質維持
+
+| ID・優先 | 実施内容 | 完了条件 |
+|---|---|---|
+| E01 P0 | 発見、原表記登録、読み付与、候補優先評価、照合、順位、描画の時刻・件数・脱落理由を別々に記録する | 目的ファイルが出ない一例を七段階のどこで失ったか説明できる |
+| E02 P0 | runtimeベンチへ混在・少数一致・正解なし・短入力・長path・読み到着を追加し、固定snapshot/イベント再生を分ける | 同一結果と、A/B/C・索引有無の費用を同じ課題で比較できる |
+| E03 P0 | 初回結果、初回正解、最終完了、入力から端末描画完了を分けて測る | PTYの時刻付きreplayでp50/p95/p99を出し、CPU/OS/辞書条件を記録 |
+| E04 P1 | 実providerによる人名・地名・医学語・複数読み・未知表記/未知読みの群別正解付き corpus を用意する | 小fixtureの一般化をせず、辞書/解析器の変更によるReachabilityを比較 |
+| E05 P1 | 正しい入力を補正で壊す率、正解なし誤提示率、数字/記号/Unicode/field束縛の違反を測る | P0仕様 fixtureは違反0。訂正採用は改善と副作用を並記 |
+| E06 P1 | 辞書、原文、PreparedChar由来範囲、索引、cache、worker作業領域、Snapshotの割当量を分ける | RSSだけで索引費用を主張せず、cold/warmと再構築中peakを報告 |
+| E07 P1 | 高速入力、発見、読み更新、削除、provider交換、Atomic置換、キャンセルをイベント再生する | 旧query/候補版/辞書版が再表示されず、待ちキューが最後まで収束する |
+| E08 P1 | 読みticketを成功、未知読み、対象外、制限、登録拒否、provider失敗、再試行待ちで管理する | Failedの保守的な残留と、完了を誤表示する事象を分ける |
+| E09 P1 | 既存 [search-quality-plan.md](search-quality-plan.md) のA/B/Cと外部解析器の記述を、実装済み/CLI接続済み/測定済みの三状態に整理する | 計画間に「CLIへ自動読みを入れない」と導入済みの矛盾を残さない |
+| E10 P1 | 辞書、ルール、normalizer、順位設定の版変更ごとのcache無効化範囲を設計する | 同じSnapshotで別版表現を混用せず、不要な全再登録も避ける |
+| E11 P2 | 利用者の同意がある実検索課題・選好・入力方式を集め、合成課題と分ける | プライベートなファイル名やクエリを無断で外部送信・ログ保存しない |
+
+E09はこの計画を実装に移す際に行う。既存計画の歴史的な測定と受入れ例を消さず、現行コードの状態に合わせる。
+
+## 10. 実行順と各段階の出口
+
+| 段階 | 実装・比較の単位 | 次へ進む条件 |
+|---|---|---|
+| M0 計測 | E01–E03、E06–E07を追加。既存のfull scan、indexed、辞書あり/なし、読みあり/なしを同一課題で測る | 初回正解と描画時刻、発見と読み待ち、publish内訳、候補メモリを説明できる |
+| M1 検索接続 | Q01–Q02、I01の最小形を実装。IME経路とReadingRomajiを有界に比較 | konkaiと読み由来の誤字群で到達増分を確認し、英字・短語・保護条件の副作用を測る |
+| M2 到着処理 | P01–P03、P07、E08を実装し、P04–P06を比較 | 読みキューが満杯でも原表記探索が進み、ticketを失わず、読み後に同じqueryが更新される |
+| M3 公開費用 | P10–P13、P19を独立に比較 | snapshotごとの再集計・再trace・O(N)配列構築の費用が測定上減り、全再集計oracleと同値 |
+| M4 読み範囲 | Q03–Q06、Q16、P05、E04を比較 | 固有名詞・未知語の群別Reachabilityとメモリ/登録p95のParetoを示せる |
+| M5 入力品質 | Q07–Q15、I02を小さな方式から比較 | 各誤入力群のRecall増分と正入力改悪・誤提示・展開状態数を説明できる |
+| M6 順位 | R01–R06、必要ならR07–R08を固定候補集合で比較 | tamitti等の順位関係、複数AND、保護条件、ハイライトの仕様を保つ |
+| M7 規模 | P14–P20、I03–I08、P08–P09を用途に応じて比較 | 10万/100万件のp95/p99、cold start、更新、peak RAM、Candidate Recallを同時に報告 |
+| M8 採否整理 | E09–E11と計画書/READMEの現行状態を更新 | 採用方式と見送った方式の効果・費用・残る検索漏れが第三者に再現可能 |
+
+各段階では一つの意味変更を一度に比較する。登録や索引を速くしても正解を第一段から落とすなら採用しない。逆に品質向上が小さく、登録待ちやRAMが大きく増える方式は限定用途へ留める。すべての正解が固定Kへ入ること、読み情報がない未知漢字名の正読、未到着候補を含む最終順位、無制限の曖昧さを固定時間で完全探索することは保証対象外とする。
+
+## 11. 最初のレビュー可能な作業
+
+M0ではまず [runtime.rs](crates/engine/src/runtime.rs) の query開始・Store候補配列生成・priority選択・worker評価・publish再集計・Top-K traceへ時刻と件数を入れ、[main.rs](crates/engine-cli/src/main.rs) の発見・登録・読み待ち・検索Snapshot取得・repaintに対応する時刻を付ける。[runtimeベンチ](crates/engine/benches/runtime.rs) には、少数一致の実名相当 corpus、正解付き日本語混在入力、読み到着イベントを追加する。まず既存のbaselineと同値のまま新しい観測値を出し、その結果でM1・M2・M3の順序を微調整する。新しい測定を実行するまでは、この計画の「速くなる」「Recallが上がる」は検証仮説として扱う。
