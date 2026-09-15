@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufWriter, Write};
 use std::num::NonZeroUsize;
+#[cfg(feature = "bench-heap-profile")]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -14,6 +16,10 @@ use kasane_engine::{
 const SCHEMA: &str = "kasane.runtime-benchmark.v3";
 const INGEST_BATCH: usize = 4_000;
 const UPDATE_BATCH: usize = 256;
+
+#[cfg(feature = "bench-heap-profile")]
+#[global_allocator]
+static BENCH_HEAP_ALLOC: dhat::Alloc = dhat::Alloc;
 
 #[derive(Debug)]
 struct Config {
@@ -48,6 +54,7 @@ enum Scenario {
     Batch,
     Sparse,
     ReadingArrival,
+    AtomicRebuild,
     EventReplay,
 }
 
@@ -59,6 +66,7 @@ impl Scenario {
             Self::Batch => "batch_update_256",
             Self::Sparse => "sparse_mixed",
             Self::ReadingArrival => "reading_arrival",
+            Self::AtomicRebuild => "atomic_rebuild",
             Self::EventReplay => "event_replay",
         }
     }
@@ -111,6 +119,7 @@ struct ModeSamples {
     batch: Vec<BatchMeasurement>,
     sparse: BTreeMap<&'static str, Vec<TaskMeasurement>>,
     reading_arrival: Vec<ArrivalMeasurement>,
+    atomic_rebuild: BTreeMap<&'static str, Vec<ReplayCheckpoint>>,
     event_replay: BTreeMap<&'static str, Vec<ReplayCheckpoint>>,
 }
 
@@ -122,6 +131,7 @@ struct ModeOutcome {
     batch: Option<TopK>,
     sparse: Option<Vec<(&'static str, TopK)>>,
     reading_arrival: Option<TopK>,
+    atomic_rebuild: Option<Vec<(&'static str, TopK)>>,
     event_replay: Option<Vec<(&'static str, TopK)>>,
 }
 
@@ -198,10 +208,45 @@ struct ReplayCheckpoint {
     dictionary_generation: u64,
     final_top_k: TopK,
     memory: Option<MemoryDiagnostics>,
+    heap: Option<HeapSample>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeapSample {
+    current_bytes: usize,
+    peak_bytes: usize,
+    total_bytes: u64,
+    total_blocks: u64,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env()?;
+    #[cfg(feature = "bench-heap-profile")]
+    let _heap_profiler = {
+        if !config.memory_enabled {
+            return Err(
+                "bench-heap-profile requires KASANE_BENCH_MEMORY=1; profiled time samples are not speed baselines"
+                    .into(),
+            );
+        }
+        let path = std::env::var_os("KASANE_BENCH_HEAP_PROFILE_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target")
+                    .join(format!("bench-heap-{}.json", std::process::id()))
+            });
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        dhat::Profiler::builder()
+            .file_name(path)
+            .trim_backtraces(Some(8))
+            .build()
+    };
     let stdout = io::stdout();
     let mut output = BufWriter::new(stdout.lock());
 
@@ -229,6 +274,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut outcomes = Vec::with_capacity(ordered_modes.len());
 
             for mode in ordered_modes {
+                #[cfg(feature = "bench-heap-profile")]
+                emit_heap_sample(
+                    &mut output,
+                    item_count,
+                    top_k,
+                    mode,
+                    sample,
+                    "before_ingest",
+                    process_heap_sample().expect("heap profiler runs during the benchmark"),
+                    process_rss_kib(),
+                )?;
                 let fixture = Fixture::new(item_count, top_k, mode)?;
                 let mode_samples = samples_by_mode.get_mut(&mode).expect("configured mode");
                 mode_samples.ingest.push(fixture.ingest_us);
@@ -242,6 +298,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     process_rss_kib(),
                 )?;
                 if config.memory_enabled {
+                    let heap = process_heap_sample();
+                    let memory = fixture.engine.memory_diagnostics()?;
                     emit_memory_sample(
                         &mut output,
                         item_count,
@@ -249,7 +307,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         mode,
                         sample,
                         "after_ingest",
-                        fixture.engine.memory_diagnostics()?,
+                        memory,
+                        heap,
                         process_rss_kib(),
                     )?;
                 }
@@ -260,6 +319,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     batch: None,
                     sparse: None,
                     reading_arrival: None,
+                    atomic_rebuild: None,
                     event_replay: None,
                 };
 
@@ -282,6 +342,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )?;
                     mode_samples.search.push(measurement);
                     if config.memory_enabled {
+                        let heap = process_heap_sample();
+                        let memory = fixture.engine.memory_diagnostics()?;
                         emit_memory_sample(
                             &mut output,
                             item_count,
@@ -289,7 +351,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             mode,
                             sample,
                             "after_search",
-                            fixture.engine.memory_diagnostics()?,
+                            memory,
+                            heap,
                             process_rss_kib(),
                         )?;
                     }
@@ -382,6 +445,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )?;
                     mode_samples.reading_arrival.push(measurement);
                 }
+                if config.scenarios.contains(&Scenario::AtomicRebuild) {
+                    let checkpoints = measure_atomic_rebuild(
+                        &fixture.engine,
+                        &fixture.subscription,
+                        &fixture.source,
+                        item_count,
+                        config.timeout,
+                    )?;
+                    outcome.atomic_rebuild = Some(
+                        checkpoints
+                            .iter()
+                            .map(|checkpoint| (checkpoint.name, checkpoint.final_top_k.clone()))
+                            .collect(),
+                    );
+                    for checkpoint in checkpoints {
+                        emit_checkpoint_sample(
+                            &mut output,
+                            "atomic_rebuild",
+                            item_count,
+                            top_k,
+                            mode,
+                            sample,
+                            &checkpoint,
+                            process_rss_kib(),
+                        )?;
+                        emit_memory_sample(
+                            &mut output,
+                            item_count,
+                            top_k,
+                            mode,
+                            sample,
+                            checkpoint.name,
+                            checkpoint.memory.expect("rebuild always captures memory"),
+                            checkpoint.heap,
+                            process_rss_kib(),
+                        )?;
+                        mode_samples
+                            .atomic_rebuild
+                            .entry(checkpoint.name)
+                            .or_default()
+                            .push(checkpoint);
+                    }
+                }
                 if config.scenarios.contains(&Scenario::EventReplay) {
                     let checkpoints = measure_event_replay(
                         &fixture.engine,
@@ -397,8 +503,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .collect(),
                     );
                     for checkpoint in checkpoints {
-                        emit_replay_sample(
+                        emit_checkpoint_sample(
                             &mut output,
+                            "event_replay",
                             item_count,
                             top_k,
                             mode,
@@ -415,6 +522,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 sample,
                                 checkpoint.name,
                                 memory,
+                                checkpoint.heap,
                                 process_rss_kib(),
                             )?;
                         }
@@ -436,6 +544,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 drop(subscription);
                 drop(source);
                 engine.shutdown()?;
+                drop(engine);
+                #[cfg(feature = "bench-heap-profile")]
+                emit_heap_sample(
+                    &mut output,
+                    item_count,
+                    top_k,
+                    mode,
+                    sample,
+                    "after_shutdown",
+                    process_heap_sample().expect("heap profiler runs during the benchmark"),
+                    process_rss_kib(),
+                )?;
                 outcomes.push(outcome);
             }
 
@@ -479,6 +599,9 @@ impl Config {
         let scenarios = parse_scenarios()?;
         let modes = parse_modes()?;
         let memory_enabled = env_flag("KASANE_BENCH_MEMORY")?;
+        if scenarios.contains(&Scenario::AtomicRebuild) && !memory_enabled {
+            return Err("atomic_rebuild requires KASANE_BENCH_MEMORY=1".into());
+        }
 
         Ok(Self {
             sizes,
@@ -751,6 +874,156 @@ fn measure_reading_arrival(
         }
         wait_for_notification(subscription, deadline, query_revision)?;
     }
+}
+
+fn measure_atomic_rebuild(
+    engine: &Engine,
+    subscription: &Subscription,
+    source: &Source,
+    item_count: usize,
+    timeout: Duration,
+) -> Result<Vec<ReplayCheckpoint>, Box<dyn std::error::Error>> {
+    const OLD_QUERY: &str = "project";
+    const NEW_QUERY: &str = "freshxx-target";
+
+    let old_started = Instant::now();
+    let old_revision = engine.submit_query(OLD_QUERY)?.wait()?;
+    let old_observation = wait_for_query(
+        engine,
+        subscription,
+        old_revision,
+        old_started,
+        timeout,
+        true,
+        None,
+    )?;
+    let old_top_k = old_observation.final_top_k;
+    let before = static_rebuild_checkpoint(
+        engine,
+        old_revision,
+        &old_top_k,
+        "rebuild_before",
+        old_started,
+        old_started.elapsed().as_micros(),
+    )?;
+    if before.memory.expect("rebuild captures memory").corpus_items < item_count {
+        return Err("rebuild baseline lost source candidates".into());
+    }
+
+    let replacement = source.begin_replace(ReplaceMode::Atomic)?;
+    let stage_started = Instant::now();
+    let mut stage_revision = before.store_revision;
+    for start in (0..item_count).step_by(INGEST_BATCH) {
+        let end = (start + INGEST_BATCH).min(item_count);
+        let mut batch = Batch::new();
+        for index in start..end {
+            let title = if index == 0 {
+                format!("{NEW_QUERY}-検索-document.md")
+            } else {
+                format!("freshxx-{index:07}-検索-document.md")
+            };
+            batch = batch.upsert(
+                Item::new(index.to_string())
+                    .field("title", title)
+                    .field_values("keywords", ["rust", "editor", "search"]),
+            );
+        }
+        stage_revision = replacement.apply_batch(batch)?.store_revision;
+    }
+    let stage_ack_us = stage_started.elapsed().as_micros();
+    let _ = wait_for_store_revision(
+        engine,
+        subscription,
+        old_revision,
+        stage_revision,
+        stage_started,
+        timeout,
+    )?;
+    let staged = static_rebuild_checkpoint(
+        engine,
+        old_revision,
+        &old_top_k,
+        "rebuild_staged",
+        stage_started,
+        stage_ack_us,
+    )?;
+    let before_memory = before.memory.expect("rebuild captures memory");
+    let staged_memory = staged.memory.expect("rebuild captures memory");
+    if staged.store_revision <= before.store_revision
+        || staged_memory.corpus_items != before_memory.corpus_items
+        || staged_memory.staged_items != item_count
+    {
+        return Err("Atomic staging lost the old corpus or staged candidates".into());
+    }
+
+    let commit_started = Instant::now();
+    let commit_ack = replacement.commit()?;
+    let commit_ack_us = commit_started.elapsed().as_micros();
+    let committed = replay_checkpoint(
+        engine,
+        subscription,
+        old_revision,
+        commit_ack.store_revision,
+        commit_started,
+        commit_ack_us,
+        timeout,
+        true,
+        "rebuild_committed",
+        &[],
+    )?;
+    let committed_memory = committed.memory.expect("rebuild captures memory");
+    if committed_memory.corpus_items != item_count || committed_memory.staged_items != 0 {
+        return Err("Atomic commit did not replace the old corpus exactly".into());
+    }
+
+    let target_started = Instant::now();
+    let target_revision = engine.submit_query(NEW_QUERY)?.wait()?;
+    let target = replay_checkpoint(
+        engine,
+        subscription,
+        target_revision,
+        commit_ack.store_revision,
+        target_started,
+        target_started.elapsed().as_micros(),
+        timeout,
+        true,
+        "rebuild_target",
+        &["0"],
+    )?;
+    Ok(vec![before, staged, committed, target])
+}
+
+fn static_rebuild_checkpoint(
+    engine: &Engine,
+    query_revision: QueryRevision,
+    expected_top_k: &TopK,
+    name: &'static str,
+    started: Instant,
+    ack_us: u128,
+) -> Result<ReplayCheckpoint, Box<dyn std::error::Error>> {
+    let snapshot = engine.latest_snapshot()?;
+    if snapshot.query_revision() != query_revision
+        || snapshot.coverage() != Coverage::Complete
+        || !snapshot.limitations().is_empty()
+        || &snapshot_top_k(&snapshot) != expected_top_k
+    {
+        return Err(format!("Atomic staging changed checkpoint {name}").into());
+    }
+    let visible_us = started.elapsed().as_micros();
+    let heap = process_heap_sample();
+    let memory = engine.memory_diagnostics()?;
+    Ok(ReplayCheckpoint {
+        name,
+        ack_us,
+        visible_us,
+        query_revision,
+        store_revision: snapshot.store_revision(),
+        candidate_index_generation: snapshot.versions().candidate_index(),
+        dictionary_generation: snapshot.versions().dictionary(),
+        final_top_k: snapshot_top_k(&snapshot),
+        memory: Some(memory),
+        heap,
+    })
 }
 
 fn measure_event_replay(
@@ -1091,6 +1364,11 @@ fn replay_checkpoint(
                     return Err(format!("event replay checkpoint {name} had limitations").into());
                 }
                 let visible_us = started.elapsed().as_micros();
+                let heap = if memory_enabled {
+                    process_heap_sample()
+                } else {
+                    None
+                };
                 let memory = if memory_enabled {
                     Some(engine.memory_diagnostics()?)
                 } else {
@@ -1106,6 +1384,7 @@ fn replay_checkpoint(
                     dictionary_generation: snapshot.versions().dictionary(),
                     final_top_k: snapshot_top_k(&snapshot),
                     memory,
+                    heap,
                 });
             }
         }
@@ -1378,11 +1657,12 @@ fn parse_scenarios() -> Result<BTreeSet<Scenario>, Box<dyn std::error::Error>> {
             "batch" | "batch_update_256" => Scenario::Batch,
             "sparse" | "sparse_mixed" => Scenario::Sparse,
             "arrival" | "reading_arrival" => Scenario::ReadingArrival,
+            "rebuild" | "atomic_rebuild" => Scenario::AtomicRebuild,
             "replay" | "event_replay" => Scenario::EventReplay,
             "" => continue,
             other => {
                 return Err(format!(
-                    "unknown KASANE_BENCH_SCENARIOS entry {other:?}; use search,cancel,batch,sparse,arrival,replay"
+                    "unknown KASANE_BENCH_SCENARIOS entry {other:?}; use search,cancel,batch,sparse,arrival,rebuild,replay"
                 )
                 .into());
             }
@@ -1440,6 +1720,47 @@ fn optional_rss_json(value: Option<u64>) -> String {
     value.map_or_else(|| "null".to_owned(), |value| value.to_string())
 }
 
+fn process_heap_sample() -> Option<HeapSample> {
+    #[cfg(feature = "bench-heap-profile")]
+    {
+        let stats = dhat::HeapStats::get();
+        Some(HeapSample {
+            current_bytes: stats.curr_bytes,
+            peak_bytes: stats.max_bytes,
+            total_bytes: stats.total_bytes,
+            total_blocks: stats.total_blocks,
+        })
+    }
+    #[cfg(not(feature = "bench-heap-profile"))]
+    {
+        None
+    }
+}
+
+#[cfg(feature = "bench-heap-profile")]
+#[allow(clippy::too_many_arguments)]
+fn emit_heap_sample(
+    output: &mut impl Write,
+    items: usize,
+    top_k: NonZeroUsize,
+    mode: Mode,
+    sample: usize,
+    checkpoint: &str,
+    heap: HeapSample,
+    rss_kib: Option<u64>,
+) -> io::Result<()> {
+    let rss_kib = optional_rss_json(rss_kib);
+    writeln!(
+        output,
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"heap\",\"checkpoint\":\"{checkpoint}\",\"mode\":\"{}\",\"base_items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"heap_current_requested_bytes\":{},\"heap_peak_requested_bytes\":{},\"heap_total_requested_bytes\":{},\"heap_total_blocks\":{},\"process_rss_kib\":{rss_kib}}}",
+        mode.as_str(),
+        heap.current_bytes,
+        heap.peak_bytes,
+        heap.total_bytes,
+        heap.total_blocks,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_memory_sample(
     output: &mut impl Write,
@@ -1449,15 +1770,34 @@ fn emit_memory_sample(
     sample: usize,
     checkpoint: &str,
     memory: MemoryDiagnostics,
+    heap: Option<HeapSample>,
     rss_kib: Option<u64>,
 ) -> io::Result<()> {
     let rss_kib = optional_rss_json(rss_kib);
     let dictionary = memory
         .dictionary_payload_bytes
         .map_or_else(|| "null".to_owned(), |bytes| bytes.to_string());
+    let (heap_current, heap_peak, heap_total, heap_blocks) = heap.map_or_else(
+        || {
+            (
+                "null".to_owned(),
+                "null".to_owned(),
+                "null".to_owned(),
+                "null".to_owned(),
+            )
+        },
+        |sample| {
+            (
+                sample.current_bytes.to_string(),
+                sample.peak_bytes.to_string(),
+                sample.total_bytes.to_string(),
+                sample.total_blocks.to_string(),
+            )
+        },
+    );
     writeln!(
         output,
-        "{{\"schema\":\"{SCHEMA}\",\"type\":\"memory\",\"checkpoint\":\"{checkpoint}\",\"mode\":\"{}\",\"base_items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"corpus_items\":{},\"staged_items\":{},\"item_key_payload_bytes\":{},\"original_text_capacity_bytes\":{},\"derived_text_capacity_bytes\":{},\"prepared_char_capacity_bytes\":{},\"origin_span_capacity_bytes\":{},\"corpus_header_payload_bytes\":{},\"index_tracking_payload_bytes\":{},\"index_key_capacity_bytes\":{},\"index_posting_payload_bytes\":{},\"cache_entry_payload_bytes\":{},\"queued_job_header_capacity_bytes\":{},\"latest_snapshot_payload_bytes\":{},\"dictionary_payload_bytes\":{dictionary},\"counted_payload_bytes\":{},\"process_rss_kib\":{rss_kib}}}",
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"memory\",\"checkpoint\":\"{checkpoint}\",\"mode\":\"{}\",\"base_items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"corpus_items\":{},\"staged_items\":{},\"item_key_payload_bytes\":{},\"original_text_capacity_bytes\":{},\"derived_text_capacity_bytes\":{},\"prepared_char_capacity_bytes\":{},\"origin_span_capacity_bytes\":{},\"corpus_header_payload_bytes\":{},\"index_tracking_payload_bytes\":{},\"index_key_capacity_bytes\":{},\"index_posting_payload_bytes\":{},\"cache_entry_payload_bytes\":{},\"queued_job_header_capacity_bytes\":{},\"latest_snapshot_payload_bytes\":{},\"dictionary_payload_bytes\":{dictionary},\"counted_payload_bytes\":{},\"heap_current_requested_bytes\":{heap_current},\"heap_peak_requested_bytes\":{heap_peak},\"heap_total_requested_bytes\":{heap_total},\"heap_total_blocks\":{heap_blocks},\"process_rss_kib\":{rss_kib}}}",
         mode.as_str(),
         memory.corpus_items,
         memory.staged_items,
@@ -1543,22 +1883,36 @@ fn validate_top_k(
             }
         }
     }
-    if let (Some(full), Some(indexed)) = (&full_scan.event_replay, &indexed.event_replay) {
+    for (scenario, full, indexed) in [
+        (
+            "atomic_rebuild",
+            &full_scan.atomic_rebuild,
+            &indexed.atomic_rebuild,
+        ),
+        (
+            "event_replay",
+            &full_scan.event_replay,
+            &indexed.event_replay,
+        ),
+    ] {
+        let (Some(full), Some(indexed)) = (full, indexed) else {
+            continue;
+        };
         if full.len() != indexed.len() {
-            return Err("event replay checkpoint counts differ between modes".into());
+            return Err(format!("{scenario} checkpoint counts differ between modes").into());
         }
         for ((full_name, full_top_k), (indexed_name, indexed_top_k)) in full.iter().zip(indexed) {
             let equal = full_name == indexed_name && full_top_k == indexed_top_k;
             writeln!(
                 output,
-                "{{\"schema\":\"{SCHEMA}\",\"type\":\"validation\",\"scenario\":\"event_replay\",\"checkpoint\":\"{full_name}\",\"items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"modes\":[\"full_scan\",\"indexed\"],\"top_k_equal\":{equal},\"full_results\":{},\"indexed_results\":{}}}",
+                "{{\"schema\":\"{SCHEMA}\",\"type\":\"validation\",\"scenario\":\"{scenario}\",\"checkpoint\":\"{full_name}\",\"items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"modes\":[\"full_scan\",\"indexed\"],\"top_k_equal\":{equal},\"full_results\":{},\"indexed_results\":{}}}",
                 full_top_k.len(),
                 indexed_top_k.len(),
             )?;
             if !equal {
                 output.flush()?;
                 return Err(
-                    format!("event replay checkpoint {full_name} differs between modes").into(),
+                    format!("{scenario} checkpoint {full_name} differs between modes").into(),
                 );
             }
         }
@@ -1590,10 +1944,11 @@ fn emit_config(output: &mut impl Write, config: &Config) -> io::Result<()> {
         .map_or_else(|| "null".to_owned(), |value| value.to_string());
     writeln!(
         output,
-        "{{\"schema\":\"{SCHEMA}\",\"type\":\"config\",\"sizes\":[{sizes}],\"samples\":{},\"top_k\":{top_k},\"timeout_ms\":{},\"scenarios\":[{scenarios}],\"modes\":[{modes}],\"memory_enabled\":{},\"rss_scope\":\"whole_process\",\"rss_unit\":\"KiB\"}}",
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"config\",\"sizes\":[{sizes}],\"samples\":{},\"top_k\":{top_k},\"timeout_ms\":{},\"scenarios\":[{scenarios}],\"modes\":[{modes}],\"memory_enabled\":{},\"heap_profiler_enabled\":{},\"rss_scope\":\"whole_process\",\"rss_unit\":\"KiB\"}}",
         config.samples,
         config.timeout.as_millis(),
         config.memory_enabled,
+        cfg!(feature = "bench-heap-profile"),
     )
 }
 
@@ -1715,8 +2070,10 @@ fn emit_reading_arrival_sample(
     )
 }
 
-fn emit_replay_sample(
+#[allow(clippy::too_many_arguments)]
+fn emit_checkpoint_sample(
     output: &mut impl Write,
+    scenario: &str,
     items: usize,
     top_k: NonZeroUsize,
     mode: Mode,
@@ -1727,7 +2084,7 @@ fn emit_replay_sample(
     let rss_kib = optional_rss_json(rss_kib);
     writeln!(
         output,
-        "{{\"schema\":\"{SCHEMA}\",\"type\":\"sample\",\"scenario\":\"event_replay\",\"checkpoint\":\"{}\",\"mode\":\"{}\",\"base_items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"ack_us\":{},\"visible_us\":{},\"query_revision\":{},\"store_revision\":{},\"candidate_index_generation\":{},\"dictionary_generation\":{},\"final_results\":{},\"process_rss_kib\":{rss_kib}}}",
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"sample\",\"scenario\":\"{scenario}\",\"checkpoint\":\"{}\",\"mode\":\"{}\",\"base_items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"ack_us\":{},\"visible_us\":{},\"query_revision\":{},\"store_revision\":{},\"candidate_index_generation\":{},\"dictionary_generation\":{},\"final_results\":{},\"process_rss_kib\":{rss_kib}}}",
         checkpoint.name,
         mode.as_str(),
         checkpoint.ack_us,
@@ -1793,6 +2150,7 @@ fn emit_summaries(
         batch,
         sparse,
         reading_arrival,
+        atomic_rebuild,
         event_replay,
     } = samples;
     emit_summary(output, items, top_k, mode, "ingest", "ingest_us", ingest)?;
@@ -1985,29 +2343,38 @@ fn emit_summaries(
             &values,
         )?;
     }
-    for (&checkpoint, values) in event_replay {
-        for (metric, times) in [
-            (
-                "ack_us",
-                values.iter().map(|value| value.ack_us).collect::<Vec<_>>(),
-            ),
-            (
-                "visible_us",
-                values
-                    .iter()
-                    .map(|value| value.visible_us)
-                    .collect::<Vec<_>>(),
-            ),
-        ] {
-            emit_replay_summary(output, items, top_k, mode, checkpoint, metric, &times)?;
+    for (scenario, checkpoints) in [
+        ("atomic_rebuild", atomic_rebuild),
+        ("event_replay", event_replay),
+    ] {
+        for (&checkpoint, values) in checkpoints {
+            for (metric, times) in [
+                (
+                    "ack_us",
+                    values.iter().map(|value| value.ack_us).collect::<Vec<_>>(),
+                ),
+                (
+                    "visible_us",
+                    values
+                        .iter()
+                        .map(|value| value.visible_us)
+                        .collect::<Vec<_>>(),
+                ),
+            ] {
+                emit_checkpoint_summary(
+                    output, scenario, items, top_k, mode, checkpoint, metric, &times,
+                )?;
+            }
         }
     }
 
     Ok(())
 }
 
-fn emit_replay_summary(
+#[allow(clippy::too_many_arguments)]
+fn emit_checkpoint_summary(
     output: &mut impl Write,
+    scenario: &str,
     items: usize,
     top_k: NonZeroUsize,
     mode: Mode,
@@ -2022,7 +2389,7 @@ fn emit_replay_summary(
     sorted.sort_unstable();
     writeln!(
         output,
-        "{{\"schema\":\"{SCHEMA}\",\"type\":\"summary\",\"scenario\":\"event_replay\",\"checkpoint\":\"{checkpoint}\",\"mode\":\"{}\",\"metric\":\"{metric}\",\"unit\":\"us\",\"base_items\":{items},\"top_k\":{top_k},\"samples\":{},\"min\":{},\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}}",
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"summary\",\"scenario\":\"{scenario}\",\"checkpoint\":\"{checkpoint}\",\"mode\":\"{}\",\"metric\":\"{metric}\",\"unit\":\"us\",\"base_items\":{items},\"top_k\":{top_k},\"samples\":{},\"min\":{},\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}}",
         mode.as_str(),
         sorted.len(),
         sorted[0],

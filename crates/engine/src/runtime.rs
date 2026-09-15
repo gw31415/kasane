@@ -257,7 +257,7 @@ impl Engine {
     }
 
     /// Walks current coordinator structures on demand. This is a retained
-    /// payload lower bound, rather than an RSS or allocator-heap measurement.
+    /// payload subtotal, rather than an RSS or allocator-heap measurement.
     pub fn memory_diagnostics(&self) -> Result<MemoryDiagnostics, EngineError> {
         self.request(|reply| Command::MemoryDiagnostics { reply })
     }

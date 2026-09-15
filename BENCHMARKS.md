@@ -34,20 +34,110 @@ on 2026-09-15 emitted these fields and validated equal final Top-K in both
 modes; it is not a performance baseline or percentile estimate.
 
 For on-demand memory accounting, set `KASANE_BENCH_MEMORY=1`. This emits
-`type=memory` rows after ingest, after search, and at each event-replay
-checkpoint. The normal timing run leaves the setting off, since walking every
-candidate and index posting would perturb later measurements. The public
-`Engine::memory_diagnostics()` API counts known retained payload: candidate
+`type=memory` rows after ingest, after search, and at each event-replay or
+opt-in Atomic-rebuild checkpoint. The normal timing run leaves the setting
+off, since walking every candidate and index posting would perturb later
+measurements. The public `Engine::memory_diagnostics()` API counts known
+retained payload: candidate
 keys, original and derived `String` capacities, normalized `PreparedChar`
 capacities (including source ranges), origin spans, corpus headers, index
 tracking/key/posting payload, cache entry payload, queued-job headers, the
 latest Snapshot payload, and dictionary payload when the expander can report
 it. The count does not duplicate candidates held by `Arc` in the cache or
-Snapshot. It is a **lower bound**, not an allocated-heap or RSS measurement:
+Snapshot. It is a **partial payload subtotal**, not a mathematical lower
+bound on allocated heap or an RSS measurement:
 BTree node overhead, allocator metadata/rounding, old Snapshots held by
 clients, in-flight worker scratch and channels, and RustMigemo's private
 dictionary structures are not counted. A `null` dictionary value means
 unknown; literal-only reports zero.
+
+To profile actual requests to Rust's global allocator, build the bench with
+the optional `bench-heap-profile` feature. It uses
+[`dhat`'s heap profiler](https://docs.rs/dhat/0.3.3/dhat/), and each memory
+row then adds live requested bytes, the process-wide requested-byte peak since
+profiling began, cumulative requested bytes, and allocation count. Separate
+`type=heap` rows bracket ingest and shutdown. The call-site profile defaults
+to the workspace's ignored `target/bench-heap-<PID>.json`; set
+`KASANE_BENCH_HEAP_PROFILE_PATH` to choose another path. For source lines,
+set `CARGO_PROFILE_BENCH_DEBUG=1`:
+
+```sh
+CARGO_PROFILE_BENCH_DEBUG=1 KASANE_BENCH_MEMORY=1 \
+  KASANE_BENCH_SIZES=1000 KASANE_BENCH_SAMPLES=1 \
+  KASANE_BENCH_MODES=indexed KASANE_BENCH_SCENARIOS=search,replay \
+  cargo bench -p kasane-engine --bench runtime --features bench-heap-profile
+```
+
+Run full scan and indexed in separate processes for allocator attribution.
+The profiler changes allocation and timing costs, so its `*_us` samples are
+not speed baselines. Its byte counts measure requests to the Rust global
+allocator, not allocator metadata, process RSS, foreign-library allocations,
+or a named engine category. The peak is global to the profiler lifetime,
+not an independent peak for each checkpoint. Heap fields are `null` and no
+profile file is made in an ordinary benchmark build. In a 100-item release
+smoke, the profile included `PreparedChar`, worker evaluation-buffer, and
+index BTree-node allocation sites. This demonstrates call-site attribution,
+not an estimate at practical corpus scale. `dhat` is explicitly marked
+experimental in its own documentation, so keep it opt-in and verify the
+resulting profile rather than treating it as a memory oracle.
+
+In separate one-sample, 10,000-item profiled release processes on the local
+Apple M3/macOS machine, the following values were observed after ingest:
+
+| Mode | Counted payload subtotal | Live requested bytes | Global requested-byte peak by end of search | Whole-process RSS |
+|---|---:|---:|---:|---:|
+| Full scan | 17.45 MB | 18.59 MB | 20.32 MB | 41,216 KiB |
+| Indexed | 21.70 MB | 30.20 MB | 31.88 MB | 70,544 KiB |
+
+The indexed call-site profile had 3.07 MB live at the global peak in BTree
+leaf nodes holding `IndexedEntry`, plus visible allocation sites in
+`CandidateIndex::insert` and character-posting construction. Both profiles
+also had 11.04 MB at that peak in `PreparedChar` vector allocations. These
+are call-site observations from the instrumented binary, not a claim that
+the entire requested-byte or RSS difference belongs to the index. The peak
+did not increase during the small Atomic replacement in this replay, so it
+does not measure a large rebuild's coexistence peak.
+An additional 10,000-item profiled run containing both modes passed all
+twelve final Top-K comparisons, including the eleven replay checkpoints;
+its heap totals are process-wide and are excluded from the mode table.
+
+For a large Atomic replacement, add the opt-in `rebuild` scenario. It stages
+the same number of new candidates under the same IDs, with changed titles,
+while the old corpus remains searchable. It checks the old query before and
+during staging, its disappearance after commit, and a one-item new-query
+result. `KASANE_BENCH_MEMORY=1` is required. Run the two modes separately for
+heap measurements:
+
+```sh
+CARGO_PROFILE_BENCH_DEBUG=1 KASANE_BENCH_MEMORY=1 \
+  KASANE_BENCH_SIZES=10000 KASANE_BENCH_SAMPLES=1 \
+  KASANE_BENCH_MODES=full KASANE_BENCH_SCENARIOS=search,rebuild \
+  cargo bench -p kasane-engine --bench runtime --features bench-heap-profile
+```
+
+Repeat with `KASANE_BENCH_MODES=indexed`. In one-sample, separate-process
+Apple M3/macOS runs, the following requested-byte values were observed:
+
+| Mode | Checkpoint | Visible / staged items | Live requested bytes | Global requested-byte peak |
+|---|---|---:|---:|---:|
+| Full scan | Before replacement | 10,000 / 0 | 20,038,530 | 20,337,934 |
+| Full scan | All items staged | 10,000 / 10,000 | 38,507,018 | 38,660,090 |
+| Full scan | After commit | 10,000 / 0 | 20,253,848 | 38,899,474 |
+| Indexed | Before replacement | 10,000 / 0 | 31,598,697 | 31,890,610 |
+| Indexed | All items staged | 10,000 / 10,000 | 50,067,185 | 50,220,257 |
+| Indexed | After commit | 10,000 / 0 | 31,842,526 | 50,459,833 |
+
+The stage increases live requested bytes by about 18.47 MB in either mode.
+Its prepared candidates coexist with the old searchable corpus; they are not
+inserted into the visible candidate index until commit. The global peak rises
+slightly further during commit. Whole-process RSS at the before/staged points
+was 65,792/65,808 KiB for full scan and 78,608/78,608 KiB for indexed; these
+single snapshots do not measure freed allocator pages or separate the
+rebuild's index allocations. A 10,000-item ordinary release run with both modes
+passed five Score-inclusive Top-K comparisons: baseline search, old results
+before/during stage, zero old-query results after commit, and one new-query
+result. The selected mode's memory rows report the old corpus and the stage
+count at each checkpoint.
 
 In separate one-sample Apple M3/macOS release processes at 100,000 base
 items, the post-ingest counted payload was 174.41 MB for full scan and
