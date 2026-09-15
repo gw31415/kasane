@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use kasane_engine::{
     Batch, Coverage, Engine, EngineConfig, Item, ItemId, LiteralOnly, QueryCompiler, QueryRevision,
-    Score, Snapshot, Source, SourceState, StoreRevision, Subscription,
+    Score, SearchDiagnostics, Snapshot, Source, SourceState, StoreRevision, Subscription,
 };
 
-const SCHEMA: &str = "kasane.runtime-benchmark.v2";
+const SCHEMA: &str = "kasane.runtime-benchmark.v3";
 const INGEST_BATCH: usize = 4_000;
 const UPDATE_BATCH: usize = 256;
 
@@ -74,6 +74,7 @@ struct SearchMeasurement {
     complete_us: u128,
     final_results: usize,
     final_top_k: TopK,
+    diagnostics: SearchDiagnostics,
 }
 
 #[derive(Debug, Clone)]
@@ -352,6 +353,7 @@ fn measure_search(
         complete_us: observed.complete_us,
         final_results: observed.final_results,
         final_top_k: observed.final_top_k,
+        diagnostics: observed.diagnostics,
     })
 }
 
@@ -449,6 +451,7 @@ struct QueryObservation {
     complete_us: u128,
     final_results: usize,
     final_top_k: TopK,
+    diagnostics: SearchDiagnostics,
 }
 
 fn wait_for_query(
@@ -480,6 +483,7 @@ fn wait_for_query(
                     complete_us: started.elapsed().as_micros(),
                     final_results: snapshot.results().len(),
                     final_top_k: snapshot_top_k(&snapshot),
+                    diagnostics: snapshot.diagnostics(),
                 });
             }
         }
@@ -748,15 +752,28 @@ fn emit_search_sample(
 ) -> io::Result<()> {
     let mode = mode.as_str();
     let rss_kib = optional_rss_json(rss_kib);
+    let diagnostics = measurement.diagnostics;
     writeln!(
         output,
-        "{{\"schema\":\"{SCHEMA}\",\"type\":\"sample\",\"scenario\":\"search\",\"mode\":\"{mode}\",\"items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"standalone_compile_us\":{},\"submit_call_us\":{},\"initial_snapshot_us\":{},\"first_result_us\":{},\"complete_us\":{},\"final_results\":{},\"process_rss_kib\":{rss_kib}}}",
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"sample\",\"scenario\":\"search\",\"mode\":\"{mode}\",\"items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"standalone_compile_us\":{},\"submit_call_us\":{},\"initial_snapshot_us\":{},\"first_result_us\":{},\"complete_us\":{},\"final_results\":{},\"item_snapshot_us\":{},\"priority_selection_us\":{},\"priority_items\":{},\"worker_score_sum_us\":{},\"cache_scan_last_us\":{},\"top_k_selection_last_us\":{},\"top_k_trace_last_us\":{},\"publish_build_last_us\":{},\"publish_count\":{},\"cache_entries\":{},\"traced_results\":{},\"query_elapsed_us\":{},\"process_rss_kib\":{rss_kib}}}",
         measurement.standalone_compile_us,
         measurement.submit_call_us,
         measurement.initial_snapshot_us,
         measurement.first_result_us,
         measurement.complete_us,
         measurement.final_results,
+        diagnostics.item_snapshot.as_micros(),
+        diagnostics.priority_selection.as_micros(),
+        diagnostics.priority_items,
+        diagnostics.worker_score.as_micros(),
+        diagnostics.cache_scan.as_micros(),
+        diagnostics.top_k_selection.as_micros(),
+        diagnostics.top_k_trace.as_micros(),
+        diagnostics.publish_build.as_micros(),
+        diagnostics.publish_count,
+        diagnostics.cache_entries,
+        diagnostics.traced_results,
+        diagnostics.query_elapsed.as_micros(),
     )
 }
 

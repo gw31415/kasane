@@ -4,8 +4,9 @@
 optional mutable priority index. Both modes use the same literal query, corpus,
 Top-K, search/cancellation/256-item update sequence, and final `(ItemId, Score)`
 validation. The index only changes evaluation order: its first-stage misses
-still enter the full scan. Each NDJSON record has schema
-`kasane.runtime-benchmark.v2` and a `mode` (`full_scan` or `indexed`).
+still enter the full scan. Current NDJSON records use schema
+`kasane.runtime-benchmark.v3` and a `mode` (`full_scan` or `indexed`).
+The historical measurements below were recorded with v2.
 
 Run the 10,000- and 100,000-item workloads, each with three samples:
 
@@ -20,6 +21,17 @@ reported p50/p95/p99 are summaries of the configured samples, not a claim
 about unseen workloads. `process_rss_kib` is the whole process at a sample
 point and may be unavailable on another platform; it does not isolate index
 memory or record the reconstruction peak.
+
+Search samples now include `item_snapshot_us`, `priority_selection_us` and
+`priority_items`, `worker_score_sum_us`, the most recent publication's
+`cache_scan_last_us`, `top_k_selection_last_us`, `top_k_trace_last_us`, and
+`publish_build_last_us`, plus publication and cache counts. Worker score time
+is summed across concurrent workers, so it can exceed wall-clock search time.
+Publication values describe only the final snapshot, while the publication
+build timing ends before allocating and swapping the Snapshot. The publication
+count spans the query generation. A 1,000-item, one-sample release smoke run
+on 2026-09-15 emitted these fields and validated equal final Top-K in both
+modes; it is not a performance baseline or percentile estimate.
 
 The 2026-09-15 release-profile run on the local Apple M3/macOS machine used
 three samples, a single-term `project` query, Top-50 at 10,000 items and

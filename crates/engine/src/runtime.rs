@@ -17,8 +17,9 @@ use crate::index::CandidateIndex;
 use crate::japanese::JapaneseExpander;
 use crate::model::{
     ApplyAck, Batch, Coverage, EngineConfig, Item, ItemId, ItemRevision, Limitation, ProducerEpoch,
-    QueryRevision, ReplaceMode, RepresentationState, Score, SearchProfile, SearchResult, SessionId,
-    Snapshot, SnapshotData, SnapshotSequence, SourceId, SourceState, StoreRevision,
+    QueryRevision, ReplaceMode, RepresentationState, Score, SearchDiagnostics, SearchProfile,
+    SearchResult, SessionId, Snapshot, SnapshotData, SnapshotSequence, SourceId, SourceState,
+    StoreRevision,
 };
 use crate::query::{CompileError, QueryCompiler, QueryProgram};
 use crate::rank::{RankError, score_item_cancellable, trace_result_cancellable};
@@ -120,6 +121,7 @@ impl Engine {
             limitations: Vec::new(),
             versions: crate::model::VersionStamp::new(StoreRevision::new(0), 0)
                 .with_candidate_index(u64::from(indexed)),
+            diagnostics: SearchDiagnostics::default(),
         });
         let latest = Arc::new(RwLock::new(initial));
         let query_requests = Arc::new(AtomicU64::new(0));
@@ -845,6 +847,7 @@ enum WorkerEvent {
         dictionary_generation: u64,
         items: Arc<[Arc<PreparedItem>]>,
         evaluations: Vec<Evaluation>,
+        score_elapsed: Duration,
     },
     Done {
         query_revision: QueryRevision,
@@ -872,6 +875,8 @@ struct ActiveSearch {
     query_limitations: Vec<Limitation>,
     published_progress: bool,
     next_progress_items: usize,
+    started_at: Instant,
+    diagnostics: SearchDiagnostics,
 }
 
 enum CacheOutcome {
@@ -1358,6 +1363,7 @@ impl Coordinator {
     }
 
     fn start_query_requested(&mut self, program: QueryProgram, request: u64) -> QueryRevision {
+        let started_at = Instant::now();
         if let Some(active) = &self.active {
             active.token.cancelled.store(true, Ordering::Release);
         }
@@ -1377,9 +1383,15 @@ impl Coordinator {
             query_limitations,
             published_progress: false,
             next_progress_items: self.config.snapshot_batch.get(),
+            started_at,
+            diagnostics: SearchDiagnostics::default(),
         });
         self.cache.clear();
+        let snapshot_started = Instant::now();
         let items = self.store.items_snapshot();
+        if let Some(active) = &mut self.active {
+            active.diagnostics.item_snapshot = snapshot_started.elapsed();
+        }
         self.schedule_indexed_query(items);
         self.publish();
         revision
@@ -1414,8 +1426,12 @@ impl Coordinator {
         let Some(active) = &self.active else {
             return;
         };
+        let priority_started = Instant::now();
         let priority_ids = index.priority_ids(&active.program);
         if priority_ids.is_empty() {
+            if let Some(active) = &mut self.active {
+                active.diagnostics.priority_selection = priority_started.elapsed();
+            }
             let len = items.len();
             self.schedule(items, 0..len);
             return;
@@ -1435,6 +1451,10 @@ impl Coordinator {
         let priority: Arc<[Arc<PreparedItem>]> = Arc::from(priority);
         let priority_len = priority.len();
         let full_len = items.len();
+        if let Some(active) = &mut self.active {
+            active.diagnostics.priority_selection = priority_started.elapsed();
+            active.diagnostics.priority_items = priority_len;
+        }
         self.schedule(priority, 0..priority_len);
         if selected.len() == full_len {
             return;
@@ -1504,6 +1524,7 @@ impl Coordinator {
                 dictionary_generation,
                 items,
                 evaluations,
+                score_elapsed,
             } => {
                 let is_current = self.active.as_ref().is_some_and(|active| {
                     active.revision == query_revision
@@ -1511,6 +1532,9 @@ impl Coordinator {
                 });
                 if !is_current {
                     return;
+                }
+                if let Some(active) = &mut self.active {
+                    active.diagnostics.worker_score += score_elapsed;
                 }
                 for evaluation in evaluations {
                     let item = &items[evaluation.item_index];
@@ -1596,6 +1620,7 @@ impl Coordinator {
     }
 
     fn publish(&mut self) {
+        let publish_started = Instant::now();
         let cancellation = self.active.as_ref().map(|active| PublicationCancellation {
             token: &active.token,
             requests: &self.query_requests,
@@ -1614,6 +1639,7 @@ impl Coordinator {
         let mut ranked = Vec::new();
         let mut evaluated_items = 0usize;
         let mut matched_items = 0usize;
+        let cache_scan_started = Instant::now();
         for (id, cached) in &self.cache {
             if cancellation
                 .as_ref()
@@ -1641,6 +1667,8 @@ impl Coordinator {
                 }
             }
         }
+        let cache_scan = cache_scan_started.elapsed();
+        let top_k_started = Instant::now();
         let compare =
             |(left_item, left_score): &(&Arc<PreparedItem>, Score),
              (right_item, right_score): &(&Arc<PreparedItem>, Score)| {
@@ -1655,6 +1683,7 @@ impl Coordinator {
             ranked.truncate(result_limit);
         }
         ranked.sort_unstable_by(compare);
+        let top_k_selection = top_k_started.elapsed();
 
         if cancellation
             .as_ref()
@@ -1663,6 +1692,7 @@ impl Coordinator {
             return;
         }
 
+        let trace_started = Instant::now();
         let mut results = Vec::new();
         if let Some(active) = &self.active {
             for (item, score) in ranked {
@@ -1693,6 +1723,7 @@ impl Coordinator {
                 }
             }
         }
+        let top_k_trace = trace_started.elapsed();
 
         let known_items = self.store.len();
         let remaining = known_items.saturating_sub(evaluated_items);
@@ -1705,6 +1736,21 @@ impl Coordinator {
             .active
             .as_ref()
             .map_or(QueryRevision::new(0), |active| active.revision);
+        let mut diagnostics = self
+            .active
+            .as_ref()
+            .map_or_else(SearchDiagnostics::default, |active| active.diagnostics);
+        diagnostics.cache_scan = cache_scan;
+        diagnostics.top_k_selection = top_k_selection;
+        diagnostics.top_k_trace = top_k_trace;
+        diagnostics.cache_entries = self.cache.len();
+        diagnostics.traced_results = results.len();
+        diagnostics.publish_count += 1;
+        diagnostics.query_elapsed = self
+            .active
+            .as_ref()
+            .map_or(Duration::ZERO, |active| active.started_at.elapsed());
+        diagnostics.publish_build = publish_started.elapsed();
         let snapshot = Arc::new(SnapshotData {
             session_id: self.session_id,
             query_revision,
@@ -1725,6 +1771,7 @@ impl Coordinator {
                     .map_or(0, |active| active.program.dictionary_generation()),
             )
             .with_candidate_index(self.index.as_ref().map_or(0, CandidateIndex::generation)),
+            diagnostics,
         });
         let mut latest = match self.latest.write() {
             Ok(latest) => latest,
@@ -1742,6 +1789,9 @@ impl Coordinator {
         self.snapshot_sequence = self.snapshot_sequence.wrapping_add(1);
         *latest = snapshot;
         drop(latest);
+        if let Some(active) = &mut self.active {
+            active.diagnostics = diagnostics;
+        }
         self.subscribers
             .retain(|subscriber| match subscriber.try_send(()) {
                 Ok(()) | Err(TrySendError::Full(())) => true,
@@ -1766,6 +1816,7 @@ fn worker_loop(jobs: &Receiver<WorkerJob>, events: &Sender<WorkerEvent>) {
             } => {
                 let dictionary_generation = program.dictionary_generation();
                 let mut evaluations = Vec::with_capacity(result_batch.get());
+                let mut batch_score_elapsed = Duration::ZERO;
                 let mut failed = false;
                 for index in range {
                     if token.cancelled.load(Ordering::Acquire) {
@@ -1777,6 +1828,7 @@ fn worker_loop(jobs: &Receiver<WorkerJob>, events: &Sender<WorkerEvent>) {
                     {
                         continue;
                     }
+                    let score_started = Instant::now();
                     let result = catch_unwind(AssertUnwindSafe(|| {
                         score_item_cancellable(
                             &mut scratch,
@@ -1786,6 +1838,7 @@ fn worker_loop(jobs: &Receiver<WorkerJob>, events: &Sender<WorkerEvent>) {
                             &*token,
                         )
                     }));
+                    batch_score_elapsed += score_started.elapsed();
                     let result = match result {
                         Ok(result) => result,
                         Err(_) => {
@@ -1810,6 +1863,7 @@ fn worker_loop(jobs: &Receiver<WorkerJob>, events: &Sender<WorkerEvent>) {
                                 dictionary_generation,
                                 items: Arc::clone(&items),
                                 evaluations: std::mem::take(&mut evaluations),
+                                score_elapsed: std::mem::take(&mut batch_score_elapsed),
                             })
                             .is_err()
                     {
@@ -1826,6 +1880,7 @@ fn worker_loop(jobs: &Receiver<WorkerJob>, events: &Sender<WorkerEvent>) {
                             dictionary_generation,
                             items,
                             evaluations,
+                            score_elapsed: batch_score_elapsed,
                         })
                         .is_err()
                 {
@@ -2094,6 +2149,7 @@ mod tests {
             representation_states: Vec::new(),
             limitations: Vec::new(),
             versions: crate::model::VersionStamp::new(StoreRevision::new(0), 0),
+            diagnostics: SearchDiagnostics::default(),
         })));
         let requests = Arc::new(AtomicU64::new(0));
         let config = EngineConfig {
@@ -2147,6 +2203,7 @@ mod tests {
                 item_index: 0,
                 result: Ok(Some(Score::new(0))),
             }],
+            score_elapsed: Duration::ZERO,
         });
         assert!(
             coordinator.cache.is_empty(),
@@ -2173,6 +2230,7 @@ mod tests {
                 item_index: 0,
                 result: Ok(Some(Score::new(0))),
             }],
+            score_elapsed: Duration::ZERO,
         });
         assert!(
             coordinator.cache.is_empty(),
@@ -2187,6 +2245,7 @@ mod tests {
                 item_index: 0,
                 result: Ok(Some(Score::new(0))),
             }],
+            score_elapsed: Duration::ZERO,
         });
         assert_eq!(
             coordinator
@@ -2437,6 +2496,7 @@ mod tests {
             representation_states: Vec::new(),
             limitations: Vec::new(),
             versions: crate::model::VersionStamp::new(StoreRevision::new(0), 0),
+            diagnostics: SearchDiagnostics::default(),
         })));
         let config = EngineConfig {
             worker_count: NonZeroUsize::MIN,
@@ -2539,6 +2599,7 @@ mod tests {
                 item_index: 0,
                 result: Ok(Some(score)),
             }],
+            score_elapsed: Duration::ZERO,
         });
         let first = latest.read().expect("snapshot lock");
         assert_eq!(first.results[0].item_id().key_utf8(), Some("z"));

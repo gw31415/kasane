@@ -767,6 +767,25 @@ pub(crate) struct SnapshotData {
     pub representation_states: Vec<(SourceId, RepresentationState)>,
     pub limitations: Vec<Limitation>,
     pub versions: VersionStamp,
+    pub diagnostics: SearchDiagnostics,
+}
+
+/// Timings for one query generation. Worker time is summed across workers;
+/// publication timings describe the most recently published snapshot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SearchDiagnostics {
+    pub item_snapshot: std::time::Duration,
+    pub priority_selection: std::time::Duration,
+    pub priority_items: usize,
+    pub worker_score: std::time::Duration,
+    pub cache_scan: std::time::Duration,
+    pub top_k_selection: std::time::Duration,
+    pub top_k_trace: std::time::Duration,
+    pub publish_build: std::time::Duration,
+    pub publish_count: usize,
+    pub cache_entries: usize,
+    pub traced_results: usize,
+    pub query_elapsed: std::time::Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -884,6 +903,11 @@ impl Snapshot {
     #[must_use]
     pub fn versions(&self) -> VersionStamp {
         self.0.versions
+    }
+
+    #[must_use]
+    pub fn diagnostics(&self) -> SearchDiagnostics {
+        self.0.diagnostics
     }
 }
 
