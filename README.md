@@ -26,19 +26,21 @@ mise exec -- cargo clippy --workspace --all-targets --all-features -- -D warning
 mise exec -- cargo run -p kasane-cli
 ```
 
-ローマ字からかな・漢字への Migemo 展開を有効にする場合は compact 辞書を
-指定します。
+引数なしでも、標準的なローマ字入力をかなに変換し、漢字を含むファイル名に
+付けた読みと照合します。たとえば `konkai` で「今回」を探せます。元の英字
+入力もそのまま検索し、二文字以下の英単語はかなに変換しません。
+
+かなから漢字への Migemo 辞書展開も使う場合は compact 辞書を指定します。
 
 ```sh
 mise exec -- cargo run -p kasane-cli -- \
   --dictionary /path/to/migemo-compact-dict
 ```
 
-辞書モードでは、漢字を含むファイルの stem に Lindera/IPADIC で読みを付け、別の
-worker で検索へ反映します。元のファイル名は先に検索でき、読みの登録後には現在の
-入力の結果も更新されます。compact 辞書に `今回` がなくても、`konkai` → `こんかい`
-の経路と候補側の読み `今回` → `こんかい` で検索できます。解析器が読みを取得できない
-未知の名前については、その読みを推測して登録しません。
+どちらの起動方法でも、漢字を含むファイルの stem に Lindera/IPADIC で読みを付け、
+別のworkerで検索へ反映します。元のファイル名は先に検索でき、読みの登録後には現在の
+入力の結果も更新されます。解析器が読みを取得できない未知の名前については、その読みを
+推測して登録しません。
 
 入力編集には rustyline の Emacs モードを使います。上下キーまたは `Ctrl-P` / `Ctrl-N`
 で候補を移動し、Enter で選択した相対パスを出力します。候補の一致位置は表示する

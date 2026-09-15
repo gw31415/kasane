@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use kasane_engine::{
     Batch, CandidateText, Coverage, DictionarySegmentation, Engine, EngineConfig, EnrichmentQueue,
-    Expansion, ExpansionError, Item, ItemId, ItemRevision, JapaneseExpander, LiteralOnly,
-    PendingQuery, ProviderIdentity, QueryRevision, RepresentationError, RepresentationInput,
-    RepresentationProvider, RepresentationState, RustMigemo, SearchProfile, SearchResult, Snapshot,
-    Source, SourceId, SourceState, TypoExpanding,
+    Expansion, ExpansionError, Item, ItemId, ItemRevision, JapaneseExpander, PendingQuery,
+    ProviderIdentity, QueryRevision, RepresentationError, RepresentationInput,
+    RepresentationProvider, RepresentationState, RomanKanaExpander, RustMigemo, SearchProfile,
+    SearchResult, Snapshot, Source, SourceId, SourceState, TypoExpanding,
 };
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
@@ -55,8 +55,11 @@ Usage:
   kasane --dictionary PATH
 
 Options:
-  --dictionary PATH  Load a rustmigemo compact dictionary.
+  --dictionary PATH  Add Migemo dictionary expansion to kana reading search.
   -h, --help         Show this help.
+
+Without a dictionary, standard romaji input can still match Japanese
+filenames through their kana readings.
 
 Keys:
   Up/Down, Ctrl-P/Ctrl-N  Move the selection.
@@ -116,7 +119,7 @@ where
     let engine = Engine::new_indexed(cli_engine_config(), expander)
         .map_err(|error| format!("cannot start search engine: {error}"))?;
 
-    let result = run_editor(&engine, root, options.dictionary.is_some());
+    let result = run_editor(&engine, root);
     let shutdown = engine
         .shutdown()
         .map_err(|error| format!("cannot stop search engine: {error}"));
@@ -140,7 +143,7 @@ fn cli_engine_config() -> EngineConfig {
     }
 }
 
-fn run_editor(engine: &Engine, root: PathBuf, with_readings: bool) -> Result<RunOutcome, String> {
+fn run_editor(engine: &Engine, root: PathBuf) -> Result<RunOutcome, String> {
     let trace_path = env::var_os("KASANE_CLI_TRACE_PATH").map(PathBuf::from);
     let target_key = if trace_path.is_some() {
         trace_target_key(&root)?
@@ -194,7 +197,7 @@ fn run_editor(engine: &Engine, root: PathBuf, with_readings: bool) -> Result<Run
     let discovery_shared = Arc::clone(&shared);
     let discovery_worker = match thread::Builder::new()
         .name("kasane-cli-discovery".to_owned())
-        .spawn(move || discover_files(root, source, discovery_shared, with_readings))
+        .spawn(move || discover_files(root, source, discovery_shared))
     {
         Ok(worker) => worker,
         Err(error) => {
@@ -514,69 +517,57 @@ impl<P: RepresentationProvider> RepresentationProvider for TimedProvider<P> {
     }
 }
 
-fn discover_files(
-    root: PathBuf,
-    source: Source,
-    shared: Arc<Shared>,
-    with_readings: bool,
-) -> Result<(), String> {
-    let queue = if with_readings {
-        let provider_started = Instant::now();
-        let provider = match reading::JapaneseReadingProvider::new() {
-            Ok(provider) => provider,
-            Err(error) => {
-                return fail_discovery(
-                    &source,
-                    &shared,
-                    format!("cannot initialize Japanese readings: {error}"),
-                );
-            }
-        };
-        shared.record(Phase::ReadingProviderInit, 0, provider_started.elapsed(), 1);
-        let queue_started = Instant::now();
-        let queue_result = if let Some(trace) = &shared.trace {
-            EnrichmentQueue::new(
-                source.clone(),
-                TimedProvider {
-                    inner: provider,
-                    trace: Arc::clone(trace),
-                },
-            )
-        } else {
-            EnrichmentQueue::new(source.clone(), provider)
-        };
-        shared.record(
-            Phase::ReadingQueueStart,
-            0,
-            queue_started.elapsed(),
-            usize::from(queue_result.is_ok()),
-        );
-        match queue_result {
-            Ok(queue) => Some(queue),
-            Err(error) => {
-                return fail_discovery(
-                    &source,
-                    &shared,
-                    format!("cannot start Japanese reading worker: {error}"),
-                );
-            }
+fn discover_files(root: PathBuf, source: Source, shared: Arc<Shared>) -> Result<(), String> {
+    let provider_started = Instant::now();
+    let provider = match reading::JapaneseReadingProvider::new() {
+        Ok(provider) => provider,
+        Err(error) => {
+            return fail_discovery(
+                &source,
+                &shared,
+                format!("cannot initialize Japanese readings: {error}"),
+            );
         }
+    };
+    shared.record(Phase::ReadingProviderInit, 0, provider_started.elapsed(), 1);
+    let queue_started = Instant::now();
+    let queue_result = if let Some(trace) = &shared.trace {
+        EnrichmentQueue::new(
+            source.clone(),
+            TimedProvider {
+                inner: provider,
+                trace: Arc::clone(trace),
+            },
+        )
     } else {
-        None
+        EnrichmentQueue::new(source.clone(), provider)
+    };
+    shared.record(
+        Phase::ReadingQueueStart,
+        0,
+        queue_started.elapsed(),
+        usize::from(queue_result.is_ok()),
+    );
+    let queue = match queue_result {
+        Ok(queue) => queue,
+        Err(error) => {
+            return fail_discovery(
+                &source,
+                &shared,
+                format!("cannot start Japanese reading worker: {error}"),
+            );
+        }
     };
     let state_source = source.clone();
-    let result = discover_files_with_queue(root, source, &shared, queue.as_ref());
+    let result = discover_files_with_queue(root, source, &shared, Some(&queue));
     let drain_started = Instant::now();
-    let had_queue = queue.is_some();
-    let shutdown = queue.map(EnrichmentQueue::shutdown).transpose();
-    if had_queue {
-        shared.record(
-            Phase::ReadingDrain,
-            0,
-            drain_started.elapsed(),
-            usize::from(shutdown.is_ok()),
-        );
-    }
+    let shutdown = queue.shutdown();
+    shared.record(
+        Phase::ReadingDrain,
+        0,
+        drain_started.elapsed(),
+        usize::from(shutdown.is_ok()),
+    );
     match (result, shutdown) {
         (Err(error), _) => Err(error),
         (Ok(()), Err(error)) => fail_discovery(
@@ -867,7 +858,7 @@ where
 
 #[derive(Debug)]
 enum CliExpander {
-    Literal(LiteralOnly),
+    RomanKana(RomanKanaExpander),
     Migemo(Box<TypoExpanding<RustMigemo>>),
 }
 
@@ -878,7 +869,7 @@ impl JapaneseExpander for CliExpander {
         emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
     ) -> Result<(), ExpansionError> {
         match self {
-            Self::Literal(expander) => expander.expand(term, emit),
+            Self::RomanKana(expander) => expander.expand(term, emit),
             Self::Migemo(expander) if should_expand_migemo(term) => expander.expand(term, emit),
             // The CLI keeps short input (up to two Unicode scalars) on
             // QueryCompiler's literal path to avoid an expansion blow-up while
@@ -889,8 +880,15 @@ impl JapaneseExpander for CliExpander {
 
     fn generation(&self) -> u64 {
         match self {
-            Self::Literal(expander) => expander.generation(),
+            Self::RomanKana(expander) => expander.generation(),
             Self::Migemo(expander) => expander.generation(),
+        }
+    }
+
+    fn retained_payload_bytes(&self) -> Option<usize> {
+        match self {
+            Self::RomanKana(expander) => expander.retained_payload_bytes(),
+            Self::Migemo(expander) => expander.retained_payload_bytes(),
         }
     }
 }
@@ -901,7 +899,7 @@ fn should_expand_migemo(term: &str) -> bool {
 
 fn load_expander(dictionary: Option<&Path>) -> Result<CliExpander, String> {
     let Some(dictionary) = dictionary else {
-        return Ok(CliExpander::Literal(LiteralOnly));
+        return Ok(CliExpander::RomanKana(RomanKanaExpander::standard()));
     };
     RustMigemo::load(dictionary)
         .map(|expander| expander.with_dictionary_segmentation(DictionarySegmentation::TWO_PART))
@@ -1691,7 +1689,7 @@ impl ConditionalEventHandler for AcceptHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kasane_engine::{InterpretationKind, StaticExpander};
+    use kasane_engine::{InterpretationKind, LiteralOnly, StaticExpander};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     #[test]

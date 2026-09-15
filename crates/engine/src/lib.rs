@@ -10,7 +10,7 @@ mod normalize;
 mod query;
 mod rank;
 mod representation;
-#[cfg(feature = "migemo")]
+#[cfg_attr(not(feature = "migemo"), allow(dead_code))]
 mod romaji;
 mod runtime;
 mod store;
@@ -22,7 +22,9 @@ pub use enrich::{
 pub use input_typo::{InputTypoCosts, InputTypoLimits, TypoExpanding};
 #[cfg(feature = "migemo")]
 pub use japanese::{DictionarySegmentation, MigemoError, ReadingVariants, RustMigemo};
-pub use japanese::{Expansion, ExpansionError, JapaneseExpander, LiteralOnly, StaticExpander};
+pub use japanese::{
+    Expansion, ExpansionError, JapaneseExpander, LiteralOnly, RomanKanaExpander, StaticExpander,
+};
 pub use model::{
     AlignmentCosts, ApplyAck, Batch, Coverage, EngineConfig, FeatureCosts, FieldId, FieldInput,
     Highlight, InterpretationKind, Item, ItemId, ItemRevision, Limitation, MatchEvidence,
@@ -40,7 +42,6 @@ pub use representation::{
     RepresentationError, RepresentationInput, RepresentationKind, RepresentationLimits,
     RepresentationProvider, validate_representation,
 };
-#[cfg(feature = "migemo")]
 pub use romaji::{RomajiTable, RomajiTableBuilder, RomajiTableError};
 pub use runtime::{
     CandidateCounterfactual, CandidateCounterfactualDiagnostic, CandidateDiagnostic,

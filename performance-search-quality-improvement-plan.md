@@ -69,7 +69,7 @@
 | ID・優先 | 問題と実装案 | 比較・完了条件 |
 |---|---|---|
 | Q01 P0 | CLI provider の ReadingKana に加え、出典・原文範囲付き ReadingRomaji/打鍵列を少数作る。IME の ta+mi+tt+i、shi/si、chi/ti などを一意な標準綴りに固定せず扱う。CLI profile に有界 romaji_typo を接続する。最初は制御した少数経路、必要なら共有ラティスに進む | 手保証読みと実 provider の両方で補正種別ごとの到達を確認。通常英語の誤一致、短入力、数字・符号の改悪なし。表現8件制限が経路漏れを起こすならグラフ方式へ進む |
-| Q02 P0 | Migemoの compact 辞書指定は残し、候補側IPADIC読みと入力の標準ローマ字→かな変換を独立させる。引数なしでも辞書語の漢字展開をせずに konkai→こんかい→今回へ到達できる方式を比較する。現状の RomajiTable は migemo feature 配下なので、辞書なしの標準変換を汎用化するなら feature 境界も整理する | 辞書なしでも literal を残し、短い英単語を勝手にかな化しない。辞書あり/なしの起動費用・短入力の誤提示と no-default-features の契約を測る |
+| Q02 P0 | Migemoの compact 辞書指定は残し、候補側IPADIC読みと入力の標準ローマ字→かな変換を独立させる。引数なしでも辞書語の漢字展開をせずに konkai→こんかい→今回へ到達できる方式を比較する。RomajiTable を migemo feature 配下から外し、辞書なしの標準変換を汎用化する | 辞書なしでも literal を残し、短い英単語を勝手にかな化しない。辞書あり/なしの起動費用・短入力の誤提示と no-default-features の契約を測る |
 | Q03 P1 | Linderaの一つの解析だけに依存せず、明示別名・ユーザー辞書・複数解析を同じ RepresentationProvider で比較する。辞書固有名詞・医学語・連濁・熟字訓・複数読みは語単位で管理する | 既知読み/未知読み/辞書外群の到達率、候補当たり表現数、登録p95。辞書・assetの版とライセンスを確認 |
 | Q04 P1 | 未知漢字が一語あると全文読みを作れないので、既知読み＋未知区間の原表記＋既知読みを順序付き混在表現にする。未知漢字の正読を捏造しない | 消化器X内科、固有名を挟む例、原文範囲、負例を確認。混在経路の順位は「推定読み完全一致」と表示しない |
 | Q05 P1 | 読み対象をstemから必要なname、親ディレクトリへ広げ、かなだけの名前にはかな種検索用表現を付ける。親ディレクトリはファイルごとに解析せず共有する | basename/stem/parent/extension別の到達率、登録時間、メモリ。検索フィールドと原文範囲を混同しない |
@@ -247,4 +247,18 @@ RustMigemo内部のフィールドは依存ライブラリから公開されな�
 
 bounded読み捨て後の回帰確認では、探索完了後のliteral typed `needlemark.txt` と辞書ありpaste `今回.txt` を各1標本で再生し、どちらも対象 `pty_visible`、最終known/evaluated 101件、reading pending 0だった。空prompt全行一致後にもliteral readyと上記重なり課題を通した。負の対照としてready開始で `--require-overlap` を指定すると、対象発見が入力より先だったためexit 2で拒否した。これにより再生器の条件が単なる対象表示だけを確認していないことと、prompt分離が通常課題を壊していないことは局所的に確認した。実CLIの追加・削除・provider交換・Atomic置換と高速打鍵の競合、および読みqueue満杯による原表記探索停止のp95はまだ別課題として必要である。
 
-M0でなお未実施なのは、個々のqueryグラフ経路と文字操作のどこで脱落したかの説明、正しい読みが未提供の場合の欠落を特定する方法、Store/索引/worker割当call-siteの実規模カテゴリ集計・検索cold/warm比較、進行中評価Vecと古いSnapshot等のpeak内訳、画面装置の描画完了計測、実provider付きの群別品質比較、実探索中の削除/更新と読みqueue満杯の停止計測。indexed優先投入から初回可視化までの群別p95と、実provider上のCandidate Recall@Mも未測定である。現在のindexedは優先候補の後に残り全件を評価するので、固定候補の最終除外としての第一段漏れはない。PTYでの高速な素のbyte burstが辞書モードの全入力を再現しないことも観測した。通常のbracketed-pasteでは再現せず、入力方式を区別して調査する。これらの証拠を得てからM1の読み・入力経路を変更する。
+実providerのE04基準課題として `crates/engine-cli/benches/provider_quality.rs` に群・目的候補・手保証読みを持つ14候補、12ローマ字入力課題を追加した。実Lindera/IPADICのstem表現を登録前に収集し、AはMigemo入力側漢字展開のみ、Bは同じMigemo IME変換からKanaだけを出して候補読みを登録、Cは両方を使う。三構成ともCLIと同じSearchProfile、index優先投入と後続全走査、固定Ready snapshot、Coverage::Complete、limitationsなしを要求する。NDJSONにはproviderの全文読み、手保証読みの被覆、候補ごとの照合・順位・入力解釈・priority所属と群別到達を出す。Bは辞書表記の出力を除くが、Migemo内の辞書探索処理自体は使うので、この三構成のquery CPU費用の公平な比較にはならない。
+
+2026-09-15の実compact辞書2,106,004 byte、SHA-256 `fa3ac240b33589222fcd40910ded2c1697374e01af14dc2bb5ddf683aa2e9a1a` を使う単一processの局所試験では、漢字を含む手保証10候補の読み11経路中、IPADICの全文読みが付いたのは9経路だった。小鳥遊の人名読み「たかなし」と、今日の別読み「こんにち」はなく、今日には「きょう」だけ付いた。ひらがなの「たみっち」はprovider対象外だが原表記を検索できる。上限修正前の目的候補到達はA/B/Cが6/9/10件、修正後は7/10/11件（各12課題）で、照合到達した目的候補はいずれもこのfixtureの表示順位0だった。Aの `konkai` は不一致だがB/Cでは候補のReadingKanaへ一致し、Bの `takanashi` は手保証読み欠落により不一致だがA/CはMigemoのDictionaryExact経路で小鳥遊に一致した。`konnichi` は三構成とも不一致である。これは入力側と候補側が異なる正例を救う小さな反例であり、一般的なRecall推定やC採用決定には使わない。
+
+この課題を回した際に `toukyoutochou` が三構成とも「長音候補256件超」でqueryコンパイルに失敗することを発見した。既存生成器はすでに書かれた `ou/oo/ei/ee` の両側にも長音省略候補を再追加し、通常の長い地名でも組合せが膨らんだ。入力の隣接母音が標準の長音綴りを形成する位置だけ、追加候補を生成しないようにした。上限超過時に明示的なエラーを返す契約と、長音を省略した単独母音の候補生成は残した。修正後、当該queryはA/B/Cとも完全snapshotに到達して東京都庁が順位0となった。release CLIのPTY再生でも、実辞書・実provider付き `toukyoutochou`→東京都庁.txt、回帰用の `konkai`→今回.txt、`syokakinaika`→消化器内科.txt、`tamitti`→たみっち.jpgが各1標本で `pty_visible`、診断順位0、trace破棄0だった。これら4課題は候補品質を測る試験ではなく、それぞれ一つの合成ファイルの表示確認である。
+
+M0でなお未実施なのは、個々のqueryグラフ経路と文字操作のどこで脱落したかの説明、正しい読みが未提供の場合の欠落を特定する一般的な方法、Store/索引/worker割当call-siteの実規模カテゴリ集計・検索cold/warm比較、進行中評価Vecと古いSnapshot等のpeak内訳、画面装置の描画完了計測、実provider付き群別品質のより大きな課題での検証、実探索中の削除/更新と読みqueue満杯の停止計測。indexed優先投入から初回可視化までの群別p95と、固定Mの第一段Candidate Recall@Mも未測定である。現在のindexedは優先候補の後に残り全件を評価するので、固定候補の最終除外としての第一段漏れはない。PTYでの高速な素のbyte burstが辞書モードの全入力を再現しないことも観測した。通常のbracketed-pasteでは再現せず、入力方式を区別して調査する。E04小基準を使ってM1の読み・入力経路の増分と副作用を検証する。
+
+Q02の辞書なし接続では、標準RomajiTableを `migemo` feature境界の外へ出し、辞書語・予測候補を生成しない `RomanKanaExpander` を追加した。入力がASCII英字だけで三文字以上かつ出力が完全なかなの場合に限りKana解釈を渡し、QueryCompilerの原literal経路を残す。CLIはcompact辞書を指定したとき従来のMigemo＋TypoExpandingを使い、引数なしでは独立IMEを使う。Lindera/IPADICのstem読み付与はどちらでも起動するようにした。ユーザー向けREADME/--helpをこの挙動へ更新した。RomajiTableはflat-table payloadを報告できるが、共有Arcの管理byteとallocator丸めは含めない。no-default-featuresでも辞書なしIMEの公開APIとエンジン照合が動く。
+
+変更前の辞書なしCLIでは、`konkai`→今回.txtが31候補をすべて評価した後も `model_unmatched`、目的候補の読み表現0件だった。変更後のrelease CLI・実provider・辞書なし・30雑音ファイル・即時pasteの5標本では、目的候補が全件ReadingKanaへのKana解釈で `pty_visible`、順位0、読み待ち最終0、trace破棄0となった。最終キー→対象PTY byteは9.938–11.054 ms、初回prompt byteは起動後3.609–4.691 msだった。同条件の辞書あり5標本も全件表示され、初回promptは7.005–7.775 ms、最終キー→対象は10.643–10.935 msだった。単独の先行試験には辞書なし初回prompt約718 msの外れ値があり、OSのcache/起動状態を制御していない五標本をcold起動の保証やp95比較に使わない。辞書なしPTYの負例 `to`→と.txt、`2mg`→20mg.txtはそれぞれ最終snapshotで不一致、読み待ち0、trace破棄0だった。辞書なしエンジン試験では`sushi`原stem完全一致が「すし」より上で、二文字`to`はかなへ変換されず、`2mg`は`20mg`を拾わなかった。
+
+実providerの固定12課題へ独立IME＋候補読みのD構成を追加すると、目的候補到達は8/12でqueryエラー0だった。`konkai`、`toukyoutochou`はReadingKanaへ到達したが、`shkakinaika`は完全なIMEかな経路がなく、`takanashi`は正しい人名読みが候補へ付かず、`konnichi`は今日の別読みがなく、`toukyouCT`は英字略語との混在区間をまだ処理しない。A/B/Cの7/10/11件は変わらなかった。DはMigemo辞書の読み込みを要しないが、入力訂正・長音・略語混在の品質差を含むため、Bとの速度・品質の単純な一対一比較はしない。
+
+Q02の小基準は接続成功を示したが、実ユーザー群の誤提示率、長い英語が偶然かな化する率、入力途中の短語での初回正解、起動cold/warmのp95は未測定である。読みprovider初期化が原表記のファイル発見より先に走る問題と、初期化失敗時に発見まで失敗させる現行CLI経路もP01で直す必要がある。Q01のReadingRomaji・有界打鍵訂正、Q07の混在経路、Q03の複数読み/明示別名など、Dの未達課題を救う手法の採否を同じ固定課題と難負例で測る。

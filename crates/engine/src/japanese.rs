@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::model::{InterpretationKind, TransformationReason};
+use crate::romaji::{RomajiScratch, RomajiTable};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expansion<'a> {
@@ -126,6 +127,72 @@ impl JapaneseExpander for LiteralOnly {
 
     fn retained_payload_bytes(&self) -> Option<usize> {
         Some(0)
+    }
+}
+
+/// Dictionary-free IME romaji interpretation for candidate kana readings.
+///
+/// The query compiler always keeps the original literal. Only complete ASCII
+/// romaji terms of at least three characters are converted; unconverted Latin
+/// fragments, numbers, and symbols stay on the literal path. Dictionary word
+/// surfaces and incomplete-key predictions are handled by separate routes.
+#[derive(Debug, Clone)]
+pub struct RomanKanaExpander {
+    table: RomajiTable,
+}
+
+impl Default for RomanKanaExpander {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
+
+impl RomanKanaExpander {
+    #[must_use]
+    pub fn standard() -> Self {
+        Self {
+            table: RomajiTable::standard(),
+        }
+    }
+}
+
+impl JapaneseExpander for RomanKanaExpander {
+    fn expand(
+        &self,
+        term: &str,
+        emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+    ) -> Result<(), ExpansionError> {
+        if term.len() < 3 || !term.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+            return Ok(());
+        }
+        let lower = if term.bytes().all(|byte| byte.is_ascii_lowercase()) {
+            Cow::Borrowed(term)
+        } else {
+            Cow::Owned(term.to_ascii_lowercase())
+        };
+        self.table
+            .visit_exact(&lower, &mut RomajiScratch::default(), &mut |reading| {
+                if reading
+                    .chars()
+                    .all(|ch| matches!(ch as u32, 0x3041..=0x3096 | 0x30FC))
+                {
+                    Ok::<_, ExpansionError>(emit(Expansion::borrowed(
+                        reading,
+                        InterpretationKind::Kana,
+                    )))
+                } else {
+                    Ok(true)
+                }
+            })?;
+        Ok(())
+    }
+
+    fn generation(&self) -> u64 {
+        1
+    }
+
+    fn retained_payload_bytes(&self) -> Option<usize> {
+        Some(self.table.retained_payload_bytes())
     }
 }
 
@@ -923,7 +990,7 @@ mod migemo {
         let previous_len = buffer.len();
         buffer.push(ch);
         if variants.omitted_long_vowels {
-            for &extension in omitted_long_vowel_extensions(ch) {
+            for &extension in omitted_long_vowel_extensions(input, position, next_position, ch) {
                 buffer.push(extension);
                 let flow = visit_long_vowel_variants(
                     input,
@@ -954,7 +1021,22 @@ mod migemo {
         Ok(flow)
     }
 
-    fn omitted_long_vowel_extensions(vowel: char) -> &'static [char] {
+    fn omitted_long_vowel_extensions(
+        input: &str,
+        position: usize,
+        next_position: usize,
+        vowel: char,
+    ) -> &'static [char] {
+        // An already-written long vowel is not an omitted one. Extending both
+        // characters of ou/oo/ei/ee made ordinary place-name queries explode
+        // before the candidate readings could be scored.
+        let previous = input[..position].chars().next_back();
+        let next = input[next_position..].chars().next();
+        if previous.is_some_and(|previous| is_written_long_vowel(previous, vowel))
+            || next.is_some_and(|next| is_written_long_vowel(vowel, next))
+        {
+            return &[];
+        }
         match vowel {
             'a' => &['a'],
             'i' => &['i'],
@@ -962,6 +1044,17 @@ mod migemo {
             'e' => &['i', 'e'],
             'o' => &['u', 'o'],
             _ => &[],
+        }
+    }
+
+    fn is_written_long_vowel(left: char, right: char) -> bool {
+        match left {
+            'a' => right == 'a',
+            'i' => right == 'i',
+            'u' => right == 'u',
+            'e' => matches!(right, 'e' | 'i'),
+            'o' => matches!(right, 'o' | 'u'),
+            _ => false,
         }
     }
 
@@ -1171,7 +1264,7 @@ mod migemo {
             let mut generated = Vec::new();
 
             let flow = variants
-                .visit_spellings("ooooooo", &mut buffer, &mut |spelling| {
+                .visit_spellings("ototototototo", &mut buffer, &mut |spelling| {
                     generated.push(spelling.to_owned());
                     Ok::<_, ()>(true)
                 })
@@ -1179,11 +1272,11 @@ mod migemo {
 
             assert_eq!(flow, SpellingFlow::LimitReached);
             assert_eq!(generated.len(), 33, "original plus bounded variants");
-            assert_eq!(generated[0], "ooooooo");
+            assert_eq!(generated[0], "ototototototo");
             assert!(
                 generated
                     .iter()
-                    .any(|spelling| spelling == "ououououououou")
+                    .any(|spelling| spelling == "outoutoutoutoutouto")
             );
         }
 
@@ -1197,7 +1290,7 @@ mod migemo {
                 .expect("fixture dictionary")
                 .with_reading_variants(ReadingVariants::COMMON.max_generated_spellings(1));
             let error = crate::query::QueryCompiler::new(adapter)
-                .compile("oo")
+                .compile("oto")
                 .expect_err("candidate truncation must not look complete");
 
             assert!(
@@ -1205,6 +1298,17 @@ mod migemo {
                     .to_string()
                     .contains("long-vowel spelling generation exceeded its limit of 1")
             );
+        }
+
+        #[test]
+        fn written_long_vowels_keep_place_name_query_within_the_default_budget() {
+            let adapter = RustMigemo::from_bytes(fixture_dictionary())
+                .expect("fixture dictionary")
+                .with_dictionary_segmentation(DictionarySegmentation::TWO_PART);
+            let program = crate::query::QueryCompiler::new(adapter)
+                .compile("toukyoutochou")
+                .expect("ordinary written long vowels must compile");
+            assert!(!program.terms().is_empty());
         }
 
         #[test]

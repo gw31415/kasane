@@ -62,6 +62,18 @@ impl RomajiTable {
             .expect("an empty romaji table is valid")
     }
 
+    /// Known flat-table payload; the Arc control block and allocator rounding
+    /// are not included. The standard table is shared within this process.
+    pub(crate) fn retained_payload_bytes(&self) -> usize {
+        let table = &self.inner;
+        std::mem::size_of::<CompiledTable>()
+            + table.nodes.len() * std::mem::size_of::<TrieNode>()
+            + table.edges.len() * std::mem::size_of::<TrieEdge>()
+            + table.rules.len() * std::mem::size_of::<CompiledRule>()
+            + table.readings.len() * std::mem::size_of::<TextRange>()
+            + table.text.len()
+    }
+
     pub(crate) fn visit_exact<E>(
         &self,
         input: &str,
@@ -795,6 +807,7 @@ const STANDARD_RULES: &[(&str, &str, usize)] = &[
 mod tests {
     use std::collections::BTreeSet;
 
+    #[cfg(feature = "migemo")]
     use rustmigemo::migemo::romaji_processor::RomajiProcessor;
 
     use super::*;
@@ -821,6 +834,7 @@ mod tests {
         result
     }
 
+    #[cfg(feature = "migemo")]
     #[test]
     fn standard_exact_conversion_matches_rustmigemo() {
         let table = RomajiTable::standard();
@@ -840,6 +854,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first.inner, &second.inner));
     }
 
+    #[cfg(feature = "migemo")]
     #[test]
     fn standard_predictive_conversion_matches_rustmigemo() {
         let table = RomajiTable::standard();

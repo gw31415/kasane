@@ -538,6 +538,7 @@ dependencies = [
  "kasane-engine",
  "lindera",
  "rustyline",
+ "serde_json",
 ]
 
 [[package]]
