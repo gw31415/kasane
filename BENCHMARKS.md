@@ -33,6 +33,76 @@ count spans the query generation. A 1,000-item, one-sample release smoke run
 on 2026-09-15 emitted these fields and validated equal final Top-K in both
 modes; it is not a performance baseline or percentile estimate.
 
+The CLI also has an external PTY replay harness. It creates only temporary
+fixture files, launches the unchanged interactive CLI with a controlling
+terminal, and times the first PTY output containing the full prompt and target
+after the last typed character or bracketed-paste event:
+
+```sh
+cargo build --release -p kasane-cli
+python3 scripts/bench_cli_pty.py --samples 5 --noise-files 1000
+python3 scripts/bench_cli_pty.py --samples 5 --noise-files 1000 \
+  --input-mode paste --query konkai --target 今回.txt \
+  --dictionary /path/to/migemo-compact-dict
+```
+
+`--start-mode immediate` sends input as soon as the prompt appears, while the
+default `ready` waits for source discovery to finish. The harness forces
+`TERM=xterm-256color` for the PTY child, since `rustyline` rejects `TERM=dumb`
+even when the file descriptors are valid terminals. It records binary and
+dictionary SHA-256 values, OS, CPU, sample count, input mode, and fixture size.
+The measurement ends when bytes arrive at the PTY master; it cannot observe
+the terminal emulator or display hardware completing a frame. A raw burst of
+unwrapped bytes is a separate input mode from bracketed paste; in a local
+dictionary-mode trial it did not yield the complete query, whereas real
+bracketed paste did.
+
+On the local Apple M3/macOS release binary, a 1,000-noise-file, five-sample
+literal typed run observed a last-key-to-target median of 11.256 ms. A
+five-sample dictionary-mode bracketed-paste run for `konkai` -> `今回.txt`
+observed 10.431 ms. These small, warm-filesystem fixtures do not isolate
+discovery, parser accuracy, or reading queue cost, and five samples do not
+establish product p95/p99. The benchmark is suitable for comparing a later
+CLI change under the same binary, dictionary, filesystem, and input mode.
+
+Add `--cli-trace` to the PTY harness to set `KASANE_CLI_TRACE_PATH` for the
+child. The CLI writes a bounded NDJSON trace after its workers join. The trace
+contains only phase, query generation, elapsed time, duration, and counts; it
+omits query strings and file names. The harness reports totals for all
+generations, for the final input generation, and for generation zero (global
+discovery and reading work). It also reports the last observed known,
+evaluated, matched, and reading-pending counts for the final generation.
+`query_ready` includes coordinator polling delay, `reading_drain` includes
+waiting for queued work, and `repaint_print` ends at the external printer API;
+none is a terminal hardware draw-completion time. Trace mode is optional, so
+compare timings with the same trace setting. A one-sample, 100-noise-file
+release smoke run in both literal and dictionary mode recorded the target,
+101 known/evaluated items, one matched item, zero reading-pending items, and
+zero dropped trace events. This validates the trace wiring, not latency
+percentiles.
+
+The `sparse_mixed` scenario runs after the original dense search, cancellation,
+and batch-update scenarios. It adds six labelled file names to the unchanged
+base corpus and measures an English exact stem, two Japanese candidate readings,
+`konkai` -> `今回`, a no-match input, and the broad two-character input `sh`.
+Positive tasks fail if their known target is absent from final Top-K. The
+benchmark reports first **observed** correct Snapshot and its zero-based final
+rank; the one-slot notification channel can coalesce intermediate Snapshots,
+so these times are upper bounds on the first publication that contained the
+target. `reading_arrival` registers a Han stem without a reading, verifies that
+the active query completes without it, then registers a versioned romaji
+reading and measures its acknowledgment and visibility under the same query.
+Both scenarios compare final `(ItemId, Score)` across modes.
+
+For a 10,000-base-item, three-sample release run of `sparse_mixed`, all 18
+per-task mode comparisons had equal final Top-K. For `konkai`, the observed
+first-correct p50 was 4.435 ms in full scan and 0.199 ms in indexed mode,
+while completion p50 was 4.435 ms and 4.555 ms respectively. These three
+samples only show that the priority path can expose this particular known
+reading early; they do not establish a product latency percentile or a general
+quality improvement. The fixture uses hand-assigned readings, so it excludes
+the CLI's parser accuracy and queue delay.
+
 The 2026-09-15 release-profile run on the local Apple M3/macOS machine used
 three samples, a single-term `project` query, Top-50 at 10,000 items and
 Top-100 at 100,000 items. Query compilation, engine construction, and UI

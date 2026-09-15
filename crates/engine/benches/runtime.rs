@@ -1,12 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use kasane_engine::{
-    Batch, Coverage, Engine, EngineConfig, Item, ItemId, LiteralOnly, QueryCompiler, QueryRevision,
-    Score, SearchDiagnostics, Snapshot, Source, SourceState, StoreRevision, Subscription,
+    Batch, Confidence, Coverage, Engine, EngineConfig, FieldId, Item, ItemId, LiteralOnly,
+    OriginSpan, ProviderIdentity, QueryCompiler, QueryRevision, RepresentationInput,
+    RepresentationKind, RepresentationState, Score, SearchDiagnostics, Snapshot, Source,
+    SourceState, StoreRevision, Subscription,
 };
 
 const SCHEMA: &str = "kasane.runtime-benchmark.v3";
@@ -43,6 +45,8 @@ enum Scenario {
     Search,
     Cancel,
     Batch,
+    Sparse,
+    ReadingArrival,
 }
 
 impl Scenario {
@@ -51,6 +55,8 @@ impl Scenario {
             Self::Search => "search",
             Self::Cancel => "cancel",
             Self::Batch => "batch_update_256",
+            Self::Sparse => "sparse_mixed",
+            Self::ReadingArrival => "reading_arrival",
         }
     }
 }
@@ -100,6 +106,8 @@ struct ModeSamples {
     search: Vec<SearchMeasurement>,
     cancel: Vec<CancelMeasurement>,
     batch: Vec<BatchMeasurement>,
+    sparse: BTreeMap<&'static str, Vec<TaskMeasurement>>,
+    reading_arrival: Vec<ArrivalMeasurement>,
 }
 
 #[derive(Debug)]
@@ -108,6 +116,70 @@ struct ModeOutcome {
     search: Option<TopK>,
     cancel: Option<TopK>,
     batch: Option<TopK>,
+    sparse: Option<Vec<(&'static str, TopK)>>,
+    reading_arrival: Option<TopK>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SparseTask {
+    name: &'static str,
+    query: &'static str,
+    expected_key: Option<&'static str>,
+}
+
+const SPARSE_TASKS: &[SparseTask] = &[
+    SparseTask {
+        name: "english_exact",
+        query: "needlemark",
+        expected_key: Some("literal-target"),
+    },
+    SparseTask {
+        name: "ime_reading",
+        query: "tamitti",
+        expected_key: Some("kana-name"),
+    },
+    SparseTask {
+        name: "compound_reading",
+        query: "syokakinaika",
+        expected_key: Some("digestive"),
+    },
+    SparseTask {
+        name: "kanji_reading",
+        query: "konkai",
+        expected_key: Some("konkai"),
+    },
+    SparseTask {
+        name: "no_match",
+        query: "zz-no-candidate-42",
+        expected_key: None,
+    },
+    SparseTask {
+        name: "short_broad",
+        query: "sh",
+        expected_key: None,
+    },
+];
+
+#[derive(Debug, Clone)]
+struct TaskMeasurement {
+    task: SparseTask,
+    first_result_us: Option<u128>,
+    first_correct_us: Option<u128>,
+    complete_us: u128,
+    final_results: usize,
+    expected_rank: Option<usize>,
+    final_top_k: TopK,
+    diagnostics: SearchDiagnostics,
+}
+
+#[derive(Debug, Clone)]
+struct ArrivalMeasurement {
+    original_ack_us: u128,
+    unmatched_complete_us: u128,
+    reading_ack_us: u128,
+    reading_visible_us: u128,
+    final_top_k: TopK,
+    diagnostics: SearchDiagnostics,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -156,6 +228,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     search: None,
                     cancel: None,
                     batch: None,
+                    sparse: None,
+                    reading_arrival: None,
                 };
 
                 if config.scenarios.contains(&Scenario::Search) {
@@ -216,6 +290,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         process_rss_kib(),
                     )?;
                     mode_samples.batch.push(measurement);
+                }
+
+                if config.scenarios.contains(&Scenario::Sparse) {
+                    fixture.add_sparse_candidates()?;
+                    let mut outcomes = Vec::with_capacity(SPARSE_TASKS.len());
+                    for &task in SPARSE_TASKS {
+                        let measurement = measure_sparse_task(
+                            &fixture.engine,
+                            &fixture.subscription,
+                            task,
+                            config.timeout,
+                        )?;
+                        emit_sparse_sample(
+                            &mut output,
+                            item_count,
+                            top_k,
+                            mode,
+                            sample,
+                            &measurement,
+                            process_rss_kib(),
+                        )?;
+                        outcomes.push((task.name, measurement.final_top_k.clone()));
+                        mode_samples
+                            .sparse
+                            .entry(task.name)
+                            .or_default()
+                            .push(measurement);
+                    }
+                    outcome.sparse = Some(outcomes);
+                }
+                if config.scenarios.contains(&Scenario::ReadingArrival) {
+                    let measurement = measure_reading_arrival(
+                        &fixture.engine,
+                        &fixture.subscription,
+                        &fixture.source,
+                        config.timeout,
+                    )?;
+                    outcome.reading_arrival = Some(measurement.final_top_k.clone());
+                    emit_reading_arrival_sample(
+                        &mut output,
+                        item_count,
+                        top_k,
+                        mode,
+                        sample,
+                        &measurement,
+                        process_rss_kib(),
+                    )?;
+                    mode_samples.reading_arrival.push(measurement);
                 }
 
                 output.flush()?;
@@ -322,6 +444,48 @@ impl Fixture {
             ingest_us,
         })
     }
+
+    fn add_sparse_candidates(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let provider = ProviderIdentity::new("benchmark-reading", "1", 1)?;
+        let mut batch = Batch::new();
+        for (key, path, reading) in [
+            ("literal-target", "Downloads/needlemark.jpg", None),
+            ("roman-exact", "Downloads/tamitti.jpg", None),
+            ("kana-name", "Downloads/たみっち.jpg", Some("tamitti")),
+            (
+                "digestive",
+                "Documents/消化器内科.txt",
+                Some("syokakinaika"),
+            ),
+            ("konkai", "Documents/今回.txt", Some("konkai")),
+            ("long-gap", "Library/t-a-m-i-t-t-i/memo.txt", None),
+        ] {
+            let name = path.rsplit('/').next().expect("benchmark filename");
+            let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+            let mut item = Item::new(key)
+                .field("stem", stem)
+                .field("name", name)
+                .field("path", path);
+            if let Some(reading) = reading {
+                item = item.representation(RepresentationInput::new(
+                    RepresentationKind::ReadingRomaji,
+                    reading,
+                    vec![OriginSpan::new(
+                        FieldId::new("stem"),
+                        0,
+                        0..stem.len(),
+                        0..reading.len(),
+                    )],
+                    provider.clone(),
+                    Confidence::CERTAIN,
+                    1,
+                ));
+            }
+            batch = batch.upsert(item);
+        }
+        self.source.apply_batch(batch)?;
+        Ok(())
+    }
 }
 
 fn measure_search(
@@ -342,7 +506,7 @@ fn measure_search(
     let revision = pending.wait()?;
     let initial_snapshot_us = started.elapsed().as_micros();
 
-    let observed = wait_for_query(engine, subscription, revision, started, timeout, true)?;
+    let observed = wait_for_query(engine, subscription, revision, started, timeout, true, None)?;
     Ok(SearchMeasurement {
         standalone_compile_us,
         submit_call_us,
@@ -355,6 +519,150 @@ fn measure_search(
         final_top_k: observed.final_top_k,
         diagnostics: observed.diagnostics,
     })
+}
+
+fn measure_sparse_task(
+    engine: &Engine,
+    subscription: &Subscription,
+    task: SparseTask,
+    timeout: Duration,
+) -> Result<TaskMeasurement, Box<dyn std::error::Error>> {
+    let started = Instant::now();
+    let revision = engine.submit_query(task.query)?.wait()?;
+    let observed = wait_for_query(
+        engine,
+        subscription,
+        revision,
+        started,
+        timeout,
+        false,
+        task.expected_key,
+    )?;
+    let expected_rank = task.expected_key.and_then(|key| {
+        observed
+            .final_top_k
+            .iter()
+            .position(|(id, _)| id.key_utf8() == Some(key))
+    });
+    if task.expected_key.is_some() && expected_rank.is_none() {
+        return Err(format!("sparse benchmark task {} lost its known target", task.name).into());
+    }
+    if task.name == "ime_reading" {
+        let decoy_rank = observed
+            .final_top_k
+            .iter()
+            .position(|(id, _)| id.key_utf8() == Some("long-gap"));
+        if !matches!(decoy_rank.zip(expected_rank), Some((decoy, correct)) if decoy > correct) {
+            return Err("dense kana name did not outrank the long-path decoy".into());
+        }
+    }
+    if task.name == "no_match" && observed.final_results != 0 {
+        return Err("sparse no-match task unexpectedly returned candidates".into());
+    }
+    Ok(TaskMeasurement {
+        task,
+        first_result_us: observed.first_result_us,
+        first_correct_us: observed.first_correct_us,
+        complete_us: observed.complete_us,
+        final_results: observed.final_results,
+        expected_rank,
+        final_top_k: observed.final_top_k,
+        diagnostics: observed.diagnostics,
+    })
+}
+
+fn measure_reading_arrival(
+    engine: &Engine,
+    subscription: &Subscription,
+    source: &Source,
+    timeout: Duration,
+) -> Result<ArrivalMeasurement, Box<dyn std::error::Error>> {
+    const KEY: &str = "late-reading";
+    const STEM: &str = "未明";
+    const READING: &str = "memei";
+    let provider = ProviderIdentity::new("benchmark-late-reading", "1", 2)?;
+    source.set_representation_provider(
+        &provider,
+        RepresentationState::Building {
+            generation: 2,
+            completed: 0,
+            pending: 1,
+        },
+    )?;
+    let original_started = Instant::now();
+    let (_ack, item_revision) = source.upsert_with_item_revision(
+        Item::new(KEY)
+            .field("stem", STEM)
+            .field("name", "未明.txt")
+            .field("path", "Documents/未明.txt"),
+    )?;
+    let original_ack_us = original_started.elapsed().as_micros();
+
+    let query_started = Instant::now();
+    let query_revision = engine.submit_query(READING)?.wait()?;
+    let before = wait_for_query(
+        engine,
+        subscription,
+        query_revision,
+        query_started,
+        timeout,
+        false,
+        None,
+    )?;
+    if !before.final_top_k.is_empty() {
+        return Err("unread candidate unexpectedly matched before reading arrival".into());
+    }
+    let baseline_revision = engine.latest_snapshot()?.store_revision();
+
+    let reading_started = Instant::now();
+    let id = ItemId::new(source.id().clone(), KEY);
+    let accepted = source.upsert_representations_if_current(
+        &id,
+        item_revision,
+        source.producer().epoch(),
+        &provider,
+        vec![RepresentationInput::new(
+            RepresentationKind::ReadingRomaji,
+            READING,
+            vec![OriginSpan::new(
+                FieldId::new("stem"),
+                0,
+                0..STEM.len(),
+                0..READING.len(),
+            )],
+            provider.clone(),
+            Confidence::CERTAIN,
+            1,
+        )],
+    )?;
+    if !accepted {
+        return Err("current reading revision was rejected".into());
+    }
+    let reading_ack_us = reading_started.elapsed().as_micros();
+    source.set_representation_state(RepresentationState::Ready { generation: 2 })?;
+
+    let deadline = reading_started + timeout;
+    loop {
+        let snapshot = engine.latest_snapshot()?;
+        if snapshot.query_revision() == query_revision
+            && snapshot.store_revision() > baseline_revision
+            && snapshot.coverage() == Coverage::Complete
+            && snapshot
+                .results()
+                .iter()
+                .any(|result| result.item_id() == &id)
+        {
+            return Ok(ArrivalMeasurement {
+                original_ack_us,
+                unmatched_complete_us: before.complete_us,
+                reading_ack_us,
+                reading_visible_us: reading_started.elapsed().as_micros(),
+                final_top_k: snapshot_top_k(&snapshot),
+                diagnostics: snapshot.diagnostics(),
+            });
+        }
+        wait_for_notification(subscription, deadline, query_revision)?;
+    }
 }
 
 fn measure_cancel(
@@ -382,6 +690,7 @@ fn measure_cancel(
         started,
         timeout,
         false,
+        None,
     )?;
 
     Ok(CancelMeasurement {
@@ -408,6 +717,7 @@ fn measure_batch_update(
         baseline_started,
         timeout,
         false,
+        None,
     )?;
 
     let mut batch = Batch::new();
@@ -448,6 +758,7 @@ fn measure_batch_update(
 #[derive(Debug, Clone)]
 struct QueryObservation {
     first_result_us: Option<u128>,
+    first_correct_us: Option<u128>,
     complete_us: u128,
     final_results: usize,
     final_top_k: TopK,
@@ -461,9 +772,11 @@ fn wait_for_query(
     started: Instant,
     timeout: Duration,
     require_result: bool,
+    expected_key: Option<&str>,
 ) -> Result<QueryObservation, Box<dyn std::error::Error>> {
     let deadline = started + timeout;
     let mut first_result_us = None;
+    let mut first_correct_us = None;
 
     loop {
         let snapshot = engine.latest_snapshot()?;
@@ -471,7 +784,24 @@ fn wait_for_query(
             if first_result_us.is_none() && !snapshot.results().is_empty() {
                 first_result_us = Some(started.elapsed().as_micros());
             }
+            if first_correct_us.is_none()
+                && expected_key.is_some_and(|key| {
+                    snapshot
+                        .results()
+                        .iter()
+                        .any(|result| result.item_id().key_utf8() == Some(key))
+                })
+            {
+                first_correct_us = Some(started.elapsed().as_micros());
+            }
             if snapshot.coverage() == Coverage::Complete {
+                if !snapshot.limitations().is_empty() {
+                    return Err(format!(
+                        "benchmark query revision {revision} completed with limitations: {:?}",
+                        snapshot.limitations()
+                    )
+                    .into());
+                }
                 if require_result && first_result_us.is_none() {
                     return Err(format!(
                         "query revision {revision} reached Complete without results"
@@ -480,6 +810,7 @@ fn wait_for_query(
                 }
                 return Ok(QueryObservation {
                     first_result_us,
+                    first_correct_us,
                     complete_us: started.elapsed().as_micros(),
                     final_results: snapshot.results().len(),
                     final_top_k: snapshot_top_k(&snapshot),
@@ -577,9 +908,15 @@ fn env_flag(name: &str) -> Result<bool, Box<dyn std::error::Error>> {
 
 fn parse_scenarios() -> Result<BTreeSet<Scenario>, Box<dyn std::error::Error>> {
     let Some(value) = std::env::var_os("KASANE_BENCH_SCENARIOS") else {
-        return Ok([Scenario::Search, Scenario::Cancel, Scenario::Batch]
-            .into_iter()
-            .collect());
+        return Ok([
+            Scenario::Search,
+            Scenario::Cancel,
+            Scenario::Batch,
+            Scenario::Sparse,
+            Scenario::ReadingArrival,
+        ]
+        .into_iter()
+        .collect());
     };
     let mut scenarios = BTreeSet::new();
     for value in value.to_string_lossy().split(',').map(str::trim) {
@@ -587,10 +924,12 @@ fn parse_scenarios() -> Result<BTreeSet<Scenario>, Box<dyn std::error::Error>> {
             "search" => Scenario::Search,
             "cancel" => Scenario::Cancel,
             "batch" | "batch_update_256" => Scenario::Batch,
+            "sparse" | "sparse_mixed" => Scenario::Sparse,
+            "arrival" | "reading_arrival" => Scenario::ReadingArrival,
             "" => continue,
             other => {
                 return Err(format!(
-                    "unknown KASANE_BENCH_SCENARIOS entry {other:?}; use search,cancel,batch"
+                    "unknown KASANE_BENCH_SCENARIOS entry {other:?}; use search,cancel,batch,sparse,arrival"
                 )
                 .into());
             }
@@ -672,6 +1011,11 @@ fn validate_top_k(
         ("search", &full_scan.search, &indexed.search),
         ("cancel", &full_scan.cancel, &indexed.cancel),
         ("batch_update_256", &full_scan.batch, &indexed.batch),
+        (
+            "reading_arrival",
+            &full_scan.reading_arrival,
+            &indexed.reading_arrival,
+        ),
     ] {
         let (Some(full), Some(indexed)) = (full, indexed) else {
             continue;
@@ -689,6 +1033,24 @@ fn validate_top_k(
                 "final Top-K differs for {scenario} with {items} items, sample {sample}"
             )
             .into());
+        }
+    }
+    if let (Some(full), Some(indexed)) = (&full_scan.sparse, &indexed.sparse) {
+        if full.len() != indexed.len() {
+            return Err("sparse task counts differ between modes".into());
+        }
+        for ((full_task, full_top_k), (indexed_task, indexed_top_k)) in full.iter().zip(indexed) {
+            let equal = full_task == indexed_task && full_top_k == indexed_top_k;
+            writeln!(
+                output,
+                "{{\"schema\":\"{SCHEMA}\",\"type\":\"validation\",\"scenario\":\"sparse_mixed\",\"task\":\"{full_task}\",\"items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"modes\":[\"full_scan\",\"indexed\"],\"top_k_equal\":{equal},\"full_results\":{},\"indexed_results\":{}}}",
+                full_top_k.len(),
+                indexed_top_k.len(),
+            )?;
+            if !equal {
+                output.flush()?;
+                return Err(format!("final Top-K differs for sparse task {full_task}").into());
+            }
         }
     }
     Ok(())
@@ -777,6 +1139,71 @@ fn emit_search_sample(
     )
 }
 
+fn optional_u128_json(value: Option<u128>) -> String {
+    value.map_or_else(|| "null".to_owned(), |value| value.to_string())
+}
+
+fn emit_sparse_sample(
+    output: &mut impl Write,
+    items: usize,
+    top_k: NonZeroUsize,
+    mode: Mode,
+    sample: usize,
+    measurement: &TaskMeasurement,
+    rss_kib: Option<u64>,
+) -> io::Result<()> {
+    let diagnostics = measurement.diagnostics;
+    let first_result = optional_u128_json(measurement.first_result_us);
+    let first_correct = optional_u128_json(measurement.first_correct_us);
+    let expected_rank = measurement
+        .expected_rank
+        .map_or_else(|| "null".to_owned(), |rank| rank.to_string());
+    let rss_kib = optional_rss_json(rss_kib);
+    writeln!(
+        output,
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"sample\",\"scenario\":\"sparse_mixed\",\"task\":\"{}\",\"query\":\"{}\",\"mode\":\"{}\",\"base_items\":{items},\"added_items\":6,\"top_k\":{top_k},\"sample\":{sample},\"first_result_us\":{first_result},\"first_correct_us\":{first_correct},\"complete_us\":{},\"final_results\":{},\"expected_rank_zero_based\":{expected_rank},\"item_snapshot_us\":{},\"priority_selection_us\":{},\"priority_items\":{},\"worker_score_sum_us\":{},\"cache_scan_last_us\":{},\"top_k_selection_last_us\":{},\"top_k_trace_last_us\":{},\"publish_build_last_us\":{},\"publish_count\":{},\"process_rss_kib\":{rss_kib}}}",
+        measurement.task.name,
+        measurement.task.query,
+        mode.as_str(),
+        measurement.complete_us,
+        measurement.final_results,
+        diagnostics.item_snapshot.as_micros(),
+        diagnostics.priority_selection.as_micros(),
+        diagnostics.priority_items,
+        diagnostics.worker_score.as_micros(),
+        diagnostics.cache_scan.as_micros(),
+        diagnostics.top_k_selection.as_micros(),
+        diagnostics.top_k_trace.as_micros(),
+        diagnostics.publish_build.as_micros(),
+        diagnostics.publish_count,
+    )
+}
+
+fn emit_reading_arrival_sample(
+    output: &mut impl Write,
+    items: usize,
+    top_k: NonZeroUsize,
+    mode: Mode,
+    sample: usize,
+    measurement: &ArrivalMeasurement,
+    rss_kib: Option<u64>,
+) -> io::Result<()> {
+    let rss_kib = optional_rss_json(rss_kib);
+    writeln!(
+        output,
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"sample\",\"scenario\":\"reading_arrival\",\"mode\":\"{}\",\"base_items\":{items},\"added_items\":1,\"top_k\":{top_k},\"sample\":{sample},\"original_ack_us\":{},\"unmatched_complete_us\":{},\"reading_ack_us\":{},\"reading_visible_us\":{},\"final_results\":{},\"priority_items\":{},\"cache_scan_last_us\":{},\"top_k_trace_last_us\":{},\"process_rss_kib\":{rss_kib}}}",
+        mode.as_str(),
+        measurement.original_ack_us,
+        measurement.unmatched_complete_us,
+        measurement.reading_ack_us,
+        measurement.reading_visible_us,
+        measurement.final_top_k.len(),
+        measurement.diagnostics.priority_items,
+        measurement.diagnostics.cache_scan.as_micros(),
+        measurement.diagnostics.top_k_trace.as_micros(),
+    )
+}
+
 fn emit_cancel_sample(
     output: &mut impl Write,
     items: usize,
@@ -828,6 +1255,8 @@ fn emit_summaries(
         search,
         cancel,
         batch,
+        sparse,
+        reading_arrival,
     } = samples;
     emit_summary(output, items, top_k, mode, "ingest", "ingest_us", ingest)?;
 
@@ -924,7 +1353,130 @@ fn emit_summaries(
         )?;
     }
 
+    for (&task, measurements) in sparse {
+        for (metric, values) in [
+            (
+                "first_result_us",
+                measurements
+                    .iter()
+                    .filter_map(|value| value.first_result_us)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "first_correct_us",
+                measurements
+                    .iter()
+                    .filter_map(|value| value.first_correct_us)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "complete_us",
+                measurements
+                    .iter()
+                    .map(|value| value.complete_us)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "priority_selection_us",
+                measurements
+                    .iter()
+                    .map(|value| value.diagnostics.priority_selection.as_micros())
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "worker_score_sum_us",
+                measurements
+                    .iter()
+                    .map(|value| value.diagnostics.worker_score.as_micros())
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "cache_scan_last_us",
+                measurements
+                    .iter()
+                    .map(|value| value.diagnostics.cache_scan.as_micros())
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "top_k_trace_last_us",
+                measurements
+                    .iter()
+                    .map(|value| value.diagnostics.top_k_trace.as_micros())
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            emit_sparse_summary(output, items, top_k, mode, task, metric, &values)?;
+        }
+    }
+    for (metric, values) in [
+        (
+            "original_ack_us",
+            reading_arrival
+                .iter()
+                .map(|value| value.original_ack_us)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "unmatched_complete_us",
+            reading_arrival
+                .iter()
+                .map(|value| value.unmatched_complete_us)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "reading_ack_us",
+            reading_arrival
+                .iter()
+                .map(|value| value.reading_ack_us)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "reading_visible_us",
+            reading_arrival
+                .iter()
+                .map(|value| value.reading_visible_us)
+                .collect::<Vec<_>>(),
+        ),
+    ] {
+        emit_summary(
+            output,
+            items,
+            top_k,
+            mode,
+            "reading_arrival",
+            metric,
+            &values,
+        )?;
+    }
+
     Ok(())
+}
+
+fn emit_sparse_summary(
+    output: &mut impl Write,
+    items: usize,
+    top_k: NonZeroUsize,
+    mode: Mode,
+    task: &str,
+    metric: &str,
+    values: &[u128],
+) -> io::Result<()> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    writeln!(
+        output,
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"summary\",\"scenario\":\"sparse_mixed\",\"task\":\"{task}\",\"mode\":\"{}\",\"metric\":\"{metric}\",\"unit\":\"us\",\"base_items\":{items},\"added_items\":6,\"top_k\":{top_k},\"samples\":{},\"min\":{},\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}}",
+        mode.as_str(),
+        sorted.len(),
+        sorted[0],
+        percentile(&sorted, 50),
+        percentile(&sorted, 95),
+        percentile(&sorted, 99),
+        sorted[sorted.len() - 1],
+    )
 }
 
 fn emit_summary(

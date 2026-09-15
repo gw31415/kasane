@@ -10,11 +10,12 @@ use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kasane_engine::{
-    Batch, Coverage, DictionarySegmentation, Engine, EngineConfig, EnrichmentQueue, Expansion,
-    ExpansionError, Item, JapaneseExpander, LiteralOnly, PendingQuery, QueryRevision,
+    Batch, CandidateText, Coverage, DictionarySegmentation, Engine, EngineConfig, EnrichmentQueue,
+    Expansion, ExpansionError, Item, JapaneseExpander, LiteralOnly, PendingQuery, ProviderIdentity,
+    QueryRevision, RepresentationError, RepresentationInput, RepresentationProvider,
     RepresentationState, RustMigemo, SearchProfile, SearchResult, Snapshot, Source, SourceState,
     TypoExpanding,
 };
@@ -42,7 +43,10 @@ const MATCH_STYLE: &str = "\x1b[1;33m";
 const RESET_STYLE: &str = "\x1b[0m";
 const EXCLUDED_DIRECTORIES: [&str; 3] = [".git", "target", "node_modules"];
 
+mod diagnostics;
 mod reading;
+
+use diagnostics::{CliTrace, Phase};
 
 const HELP: &str = r#"kasane - interactive fuzzy file finder
 
@@ -137,10 +141,12 @@ fn cli_engine_config() -> EngineConfig {
 }
 
 fn run_editor(engine: &Engine, root: PathBuf, with_readings: bool) -> Result<RunOutcome, String> {
+    let trace_path = env::var_os("KASANE_CLI_TRACE_PATH").map(PathBuf::from);
+    let trace = trace_path.as_ref().map(|_| Arc::new(CliTrace::new()));
     let source = engine
         .create_source(SOURCE_ID)
         .map_err(|error| format!("cannot create file source: {error}"))?;
-    let shared = Arc::new(Shared::new());
+    let shared = Arc::new(Shared::new_with_trace(trace.clone()));
     let config = Config::builder().edit_mode(EditMode::Emacs).build();
     let mut editor = Editor::<FinderHelper, DefaultHistory>::with_config(config)
         .map_err(|error| format!("cannot initialize terminal editor: {error}"))?;
@@ -153,9 +159,10 @@ fn run_editor(engine: &Engine, root: PathBuf, with_readings: bool) -> Result<Run
     bind_keys(&mut editor, &shared);
 
     let (repaint_tx, repaint_rx) = mpsc::sync_channel(1);
+    let repaint_shared = Arc::clone(&shared);
     let repaint_worker = thread::Builder::new()
         .name("kasane-cli-repaint".to_owned())
-        .spawn(move || repaint_loop(printer, repaint_rx))
+        .spawn(move || repaint_loop(printer, repaint_rx, repaint_shared))
         .map_err(|error| format!("cannot start terminal repaint task: {error}"))?;
     let search_engine = engine.clone();
     let search_shared = Arc::clone(&shared);
@@ -184,18 +191,15 @@ fn run_editor(engine: &Engine, root: PathBuf, with_readings: bool) -> Result<Run
     };
 
     let input = editor.readline("> ");
+    // The external printer shares a bounded channel with the editor. Close
+    // its receiver before joining the repaint worker after readline exits.
+    drop(editor);
     let outcome = match input {
-        Ok(query) => shared
+        Ok(query) => Ok(shared
             .selected_path(&query)
-            .map_or(RunOutcome::Cancelled, RunOutcome::Selected),
-        Err(ReadlineError::Interrupted | ReadlineError::Eof) => RunOutcome::Cancelled,
-        Err(error) => {
-            shared.stop();
-            let _ = discovery_worker.join();
-            let _ = search_worker.join();
-            let _ = repaint_worker.join();
-            return Err(format!("terminal input failed: {error}"));
-        }
+            .map_or(RunOutcome::Cancelled, RunOutcome::Selected)),
+        Err(ReadlineError::Interrupted | ReadlineError::Eof) => Ok(RunOutcome::Cancelled),
+        Err(error) => Err(format!("terminal input failed: {error}")),
     };
 
     shared.stop();
@@ -208,10 +212,18 @@ fn run_editor(engine: &Engine, root: PathBuf, with_readings: bool) -> Result<Run
     let repaint_result = repaint_worker
         .join()
         .map_err(|_| "terminal repaint task panicked".to_owned());
+    let trace_result = if let (Some(trace), Some(path)) = (trace, trace_path) {
+        trace
+            .write_to(&path)
+            .map_err(|error| format!("cannot write CLI phase trace {}: {error}", path.display()))
+    } else {
+        Ok(())
+    };
     repaint_result?;
     search_result?;
     discovery_result??;
-    Ok(outcome)
+    trace_result?;
+    outcome
 }
 
 fn bind_keys(editor: &mut Editor<FinderHelper, DefaultHistory>, shared: &Arc<Shared>) {
@@ -257,13 +269,22 @@ fn search_loop(engine: Engine, shared: Arc<Shared>, repaint_tx: SyncSender<()>) 
         }
 
         if let Some(request) = shared.take_request() {
-            match engine.submit_query(request.query.clone()) {
+            let submit_started = Instant::now();
+            let submitted = engine.submit_query(request.query.clone());
+            shared.record(
+                Phase::QuerySubmit,
+                request.generation,
+                submit_started.elapsed(),
+                1,
+            );
+            match submitted {
                 Ok(pending) => {
                     active = Some(ActiveSearch {
                         request,
                         pending: Some(pending),
                         revision: None,
                         last_sequence: None,
+                        submitted_at: submit_started,
                     });
                 }
                 Err(error) => {
@@ -281,6 +302,12 @@ fn search_loop(engine: Engine, shared: Arc<Shared>, repaint_tx: SyncSender<()>) 
             if let Some(pending) = search.pending.as_ref() {
                 match pending.try_recv() {
                     Ok(Some(revision)) => {
+                        shared.record(
+                            Phase::QueryReady,
+                            search.request.generation,
+                            search.submitted_at.elapsed(),
+                            1,
+                        );
                         search.revision = Some(revision);
                         search.pending = None;
                     }
@@ -293,13 +320,30 @@ fn search_loop(engine: Engine, shared: Arc<Shared>, repaint_tx: SyncSender<()>) 
             }
 
             if let Some(revision) = search.revision {
+                let snapshot_started = Instant::now();
                 match engine.latest_snapshot() {
                     Ok(snapshot)
                         if snapshot.query_revision() == revision
                             && search.last_sequence != Some(snapshot.sequence().get()) =>
                     {
+                        shared.record(
+                            Phase::SnapshotFetch,
+                            search.request.generation,
+                            snapshot_started.elapsed(),
+                            snapshot.results().len(),
+                        );
                         search.last_sequence = Some(snapshot.sequence().get());
-                        repaint_needed |= shared.publish_snapshot(&search.request, &snapshot);
+                        let publish_started = Instant::now();
+                        let published = shared.publish_snapshot(&search.request, &snapshot);
+                        repaint_needed |= published;
+                        if published {
+                            shared.record(
+                                Phase::SnapshotPublish,
+                                search.request.generation,
+                                publish_started.elapsed(),
+                                snapshot.results().len(),
+                            );
+                        }
                         stop_active_search = snapshot.coverage() == Coverage::Complete
                             && shared.discovery_is_terminal()
                             && snapshot.representation_states().iter().all(|(_, state)| {
@@ -319,21 +363,51 @@ fn search_loop(engine: Engine, shared: Arc<Shared>, repaint_tx: SyncSender<()>) 
             active = None;
         }
         if repaint_needed {
-            let _ = repaint_tx.try_send(());
+            let queued = repaint_tx.try_send(()).is_ok();
+            shared.record_current(Phase::RepaintQueue, Duration::ZERO, usize::from(queued));
         }
 
         shared.wait_for_work(active.is_some().then_some(REPAINT_INTERVAL));
     }
 }
 
-fn repaint_loop<P>(mut printer: P, repaint: Receiver<()>)
+fn repaint_loop<P>(mut printer: P, repaint: Receiver<()>, shared: Arc<Shared>)
 where
     P: ExternalPrinter,
 {
     while repaint.recv().is_ok() {
-        if printer.print(REPAINT_MESSAGE.to_owned()).is_err() {
+        let started = Instant::now();
+        let printed = printer.print(REPAINT_MESSAGE.to_owned()).is_ok();
+        shared.record_current(Phase::RepaintPrint, started.elapsed(), usize::from(printed));
+        if !printed {
             break;
         }
+    }
+}
+
+struct TimedProvider<P> {
+    inner: P,
+    trace: Arc<CliTrace>,
+}
+
+impl<P: RepresentationProvider> RepresentationProvider for TimedProvider<P> {
+    fn identity(&self) -> &ProviderIdentity {
+        self.inner.identity()
+    }
+
+    fn representations(
+        &self,
+        candidate: CandidateText<'_>,
+    ) -> Result<Vec<RepresentationInput>, RepresentationError> {
+        let started = Instant::now();
+        let result = self.inner.representations(candidate);
+        self.trace.record(
+            Phase::ReadingAnalysis,
+            0,
+            started.elapsed(),
+            result.as_ref().map_or(0, Vec::len),
+        );
+        result
     }
 }
 
@@ -344,6 +418,7 @@ fn discover_files(
     with_readings: bool,
 ) -> Result<(), String> {
     let queue = if with_readings {
+        let provider_started = Instant::now();
         let provider = match reading::JapaneseReadingProvider::new() {
             Ok(provider) => provider,
             Err(error) => {
@@ -354,7 +429,26 @@ fn discover_files(
                 );
             }
         };
-        match EnrichmentQueue::new(source.clone(), provider) {
+        shared.record(Phase::ReadingProviderInit, 0, provider_started.elapsed(), 1);
+        let queue_started = Instant::now();
+        let queue_result = if let Some(trace) = &shared.trace {
+            EnrichmentQueue::new(
+                source.clone(),
+                TimedProvider {
+                    inner: provider,
+                    trace: Arc::clone(trace),
+                },
+            )
+        } else {
+            EnrichmentQueue::new(source.clone(), provider)
+        };
+        shared.record(
+            Phase::ReadingQueueStart,
+            0,
+            queue_started.elapsed(),
+            usize::from(queue_result.is_ok()),
+        );
+        match queue_result {
             Ok(queue) => Some(queue),
             Err(error) => {
                 return fail_discovery(
@@ -369,7 +463,17 @@ fn discover_files(
     };
     let state_source = source.clone();
     let result = discover_files_with_queue(root, source, &shared, queue.as_ref());
+    let drain_started = Instant::now();
+    let had_queue = queue.is_some();
     let shutdown = queue.map(EnrichmentQueue::shutdown).transpose();
+    if had_queue {
+        shared.record(
+            Phase::ReadingDrain,
+            0,
+            drain_started.elapsed(),
+            usize::from(shutdown.is_ok()),
+        );
+    }
     match (result, shutdown) {
         (Err(error), _) => Err(error),
         (Ok(()), Err(error)) => fail_discovery(
@@ -399,7 +503,7 @@ fn discover_files_with_queue(
             if pending.len() < DISCOVERY_BATCH_SIZE {
                 return true;
             }
-            match apply_discovery_batch(&source, &mut pending, queue) {
+            match apply_discovery_batch(&source, &mut pending, queue, shared.trace.as_deref()) {
                 Ok(applied) => {
                     indexed += applied;
                     shared.publish_discovery_progress(indexed);
@@ -411,6 +515,7 @@ fn discover_files_with_queue(
                 }
             }
         },
+        shared.trace.as_deref(),
     );
 
     if shared.is_stopped() {
@@ -434,12 +539,13 @@ fn discover_files_with_queue(
     }
 
     if !pending.is_empty() {
-        match apply_discovery_batch(&source, &mut pending, queue) {
+        match apply_discovery_batch(&source, &mut pending, queue, shared.trace.as_deref()) {
             Ok(applied) => indexed += applied,
             Err(error) => return fail_discovery(&source, shared, error),
         }
     }
     shared.publish_discovery_ready(indexed, stats);
+    shared.record(Phase::DiscoveryReady, 0, Duration::ZERO, indexed);
     if let Err(error) = source.set_state(SourceState::Ready) {
         return fail_discovery(
             &source,
@@ -454,8 +560,10 @@ fn apply_discovery_batch(
     source: &Source,
     paths: &mut Vec<PathBuf>,
     queue: Option<&EnrichmentQueue>,
+    trace: Option<&CliTrace>,
 ) -> Result<usize, String> {
     let applied = paths.len();
+    let build_started = Instant::now();
     let mut batch = Batch::new();
     let mut eligible = HashMap::<OsString, Item>::new();
     for path in paths.drain(..) {
@@ -473,21 +581,58 @@ fn apply_discovery_batch(
         }
         batch = batch.upsert(item);
     }
+    if let Some(trace) = trace {
+        trace.record(
+            Phase::DiscoveryBatchBuild,
+            0,
+            build_started.elapsed(),
+            applied,
+        );
+    }
     if let Some(queue) = queue {
+        let register_started = Instant::now();
         let (_ack, epoch, revisions) = source
             .apply_batch_with_item_revisions(batch)
             .map_err(|error| format!("cannot index files: {error}"))?;
+        if let Some(trace) = trace {
+            trace.record(
+                Phase::OriginalRegister,
+                0,
+                register_started.elapsed(),
+                applied,
+            );
+        }
+        let enqueue_started = Instant::now();
+        let mut queued = 0;
         for (id, revision) in revisions {
             if let Some(item) = eligible.remove(id.key()) {
                 queue
                     .enqueue_registered_blocking(&item, id, revision, epoch)
                     .map_err(|error| format!("cannot queue Japanese readings: {error}"))?;
+                queued += 1;
             }
         }
+        if let Some(trace) = trace {
+            trace.record(
+                Phase::ReadingQueueAdmission,
+                0,
+                enqueue_started.elapsed(),
+                queued,
+            );
+        }
     } else {
+        let register_started = Instant::now();
         source
             .apply_batch(batch)
             .map_err(|error| format!("cannot index files: {error}"))?;
+        if let Some(trace) = trace {
+            trace.record(
+                Phase::OriginalRegister,
+                0,
+                register_started.elapsed(),
+                applied,
+            );
+        }
     }
     Ok(applied)
 }
@@ -625,13 +770,18 @@ fn walk_files(
     root: &Path,
     mut should_stop: impl FnMut() -> bool,
     mut visit: impl FnMut(PathBuf) -> bool,
+    trace: Option<&CliTrace>,
 ) -> io::Result<DiscoveryStats> {
+    let started = Instant::now();
+    let mut visit_elapsed = Duration::ZERO;
+    let mut visited = 0;
     let mut stats = DiscoveryStats::default();
     let mut directories = VecDeque::from([root.to_owned()]);
 
     while let Some(directory) = directories.pop_front() {
         if should_stop() {
             stats.cancelled = true;
+            record_walk_trace(trace, started, visit_elapsed, visited);
             return Ok(stats);
         }
         let entries = match fs::read_dir(&directory) {
@@ -646,6 +796,7 @@ fn walk_files(
         for entry in entries {
             if should_stop() {
                 stats.cancelled = true;
+                record_walk_trace(trace, started, visit_elapsed, visited);
                 return Ok(stats);
             }
             let entry = match entry {
@@ -683,14 +834,37 @@ fn walk_files(
                 .strip_prefix(root)
                 .expect("read_dir entries remain below the search root")
                 .to_owned();
-            if !visit(relative) {
+            let visit_started = Instant::now();
+            let keep_walking = visit(relative);
+            visit_elapsed += visit_started.elapsed();
+            visited += 1;
+            if !keep_walking {
                 stats.cancelled = true;
+                record_walk_trace(trace, started, visit_elapsed, visited);
                 return Ok(stats);
             }
         }
     }
 
+    record_walk_trace(trace, started, visit_elapsed, visited);
     Ok(stats)
+}
+
+fn record_walk_trace(
+    trace: Option<&CliTrace>,
+    started: Instant,
+    visit_elapsed: Duration,
+    visited: usize,
+) {
+    if let Some(trace) = trace {
+        trace.record(
+            Phase::DiscoveryEnumerate,
+            0,
+            started.elapsed().saturating_sub(visit_elapsed),
+            visited,
+        );
+        trace.record(Phase::DiscoveryVisit, 0, visit_elapsed, visited);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -862,10 +1036,16 @@ struct SharedState {
 struct Shared {
     state: Mutex<SharedState>,
     wake: Condvar,
+    trace: Option<Arc<CliTrace>>,
 }
 
 impl Shared {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::new_with_trace(None)
+    }
+
+    fn new_with_trace(trace: Option<Arc<CliTrace>>) -> Self {
         Self {
             state: Mutex::new(SharedState {
                 generation: 0,
@@ -881,6 +1061,19 @@ impl Shared {
                 stopped: false,
             }),
             wake: Condvar::new(),
+            trace,
+        }
+    }
+
+    fn record(&self, phase: Phase, generation: u64, duration: Duration, count: usize) {
+        if let Some(trace) = &self.trace {
+            trace.record(phase, generation, duration, count);
+        }
+    }
+
+    fn record_current(&self, phase: Phase, duration: Duration, count: usize) {
+        if let Some(trace) = &self.trace {
+            trace.record(phase, self.lock().generation, duration, count);
         }
     }
 
@@ -907,6 +1100,14 @@ impl Shared {
         state.view = SearchView::searching(request.query.clone(), state.view.known_items);
         state.request = Some(request);
         self.wake.notify_all();
+        let generation = state.generation;
+        drop(state);
+        self.record(
+            Phase::Input,
+            generation,
+            Duration::ZERO,
+            input.chars().count(),
+        );
     }
 
     fn take_request(&self) -> Option<SearchRequest> {
@@ -947,6 +1148,14 @@ impl Shared {
             .iter()
             .filter_map(Candidate::from_result)
             .collect::<Vec<_>>();
+        let reading_pending = snapshot
+            .representation_states()
+            .iter()
+            .filter_map(|(_, state)| match state {
+                RepresentationState::Building { pending, .. } => Some(*pending),
+                _ => None,
+            })
+            .sum();
         let mut state = self.lock();
         if state.generation != request.generation
             || state.last_input.as_deref() != Some(&request.query)
@@ -969,14 +1178,7 @@ impl Shared {
             selected,
             known_items: snapshot.known_items(),
             matched_items: snapshot.matched_items(),
-            reading_pending: snapshot
-                .representation_states()
-                .iter()
-                .filter_map(|(_, state)| match state {
-                    RepresentationState::Building { pending, .. } => Some(*pending),
-                    _ => None,
-                })
-                .sum(),
+            reading_pending,
             limited: !snapshot.limitations().is_empty(),
             status: match snapshot.coverage() {
                 Coverage::Complete => SearchStatus::Complete,
@@ -987,6 +1189,15 @@ impl Shared {
             },
         };
         self.wake.notify_all();
+        drop(state);
+        for (phase, count) in [
+            (Phase::SnapshotKnown, snapshot.known_items()),
+            (Phase::SnapshotEvaluated, snapshot.evaluated_items()),
+            (Phase::SnapshotMatched, snapshot.matched_items()),
+            (Phase::ReadingPending, reading_pending),
+        ] {
+            self.record(phase, request.generation, Duration::ZERO, count);
+        }
         true
     }
 
@@ -1166,6 +1377,7 @@ struct ActiveSearch {
     pending: Option<PendingQuery>,
     revision: Option<QueryRevision>,
     last_sequence: Option<u64>,
+    submitted_at: Instant,
 }
 
 struct FinderHint(String);
@@ -1198,7 +1410,11 @@ impl Hinter for FinderHelper {
         _context: &rustyline::Context<'_>,
     ) -> Option<Self::Hint> {
         self.shared.observe_input(line);
-        Some(FinderHint(self.shared.render(line)))
+        let started = Instant::now();
+        let rendered = self.shared.render(line);
+        self.shared
+            .record_current(Phase::HintRender, started.elapsed(), rendered.len());
+        Some(FinderHint(rendered))
     }
 }
 
@@ -1350,6 +1566,7 @@ mod tests {
                 paths.push(path);
                 true
             },
+            None,
         )
         .expect("walk files");
         paths.sort_unstable();
@@ -1379,6 +1596,7 @@ mod tests {
                 paths.push(path);
                 true
             },
+            None,
         )
         .expect("walk files");
 
@@ -1412,6 +1630,7 @@ mod tests {
                 paths.push(path);
                 false
             },
+            None,
         )
         .expect("walk files");
 
@@ -1432,6 +1651,7 @@ mod tests {
         apply_discovery_batch(
             &source,
             &mut paths.into_iter().map(PathBuf::from).collect(),
+            None,
             None,
         )
         .expect("index fixture files");
@@ -1707,7 +1927,8 @@ mod tests {
         let provider = reading::JapaneseReadingProvider::new().expect("IPADIC");
         let queue = EnrichmentQueue::new(source.clone(), provider).expect("reading worker");
         let mut paths = vec![PathBuf::from("今回.txt")];
-        apply_discovery_batch(&source, &mut paths, Some(&queue)).expect("original and ticket");
+        apply_discovery_batch(&source, &mut paths, Some(&queue), None)
+            .expect("original and ticket");
         assert!(queue.flush(Duration::from_secs(2)).expect("reading flush"));
         source
             .set_state(SourceState::Ready)
@@ -1905,6 +2126,7 @@ mod tests {
                 paths.push(path);
                 true
             },
+            None,
         )
         .expect("native file walk");
         assert_eq!(stats, DiscoveryStats::default());
@@ -1929,7 +2151,7 @@ mod tests {
         let engine = Engine::new(EngineConfig::default(), LiteralOnly).expect("engine");
         let source = engine.create_source(SOURCE_ID).expect("source");
         let mut native = paths;
-        apply_discovery_batch(&source, &mut native, None).expect("register native names");
+        apply_discovery_batch(&source, &mut native, None, None).expect("register native names");
         let revision = engine.set_query("name").expect("query");
         wait_until(|| {
             engine.latest_snapshot().is_ok_and(|snapshot| {

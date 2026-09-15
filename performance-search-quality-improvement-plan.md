@@ -188,3 +188,15 @@ E09はこの計画を実装に移す際に行う。既存計画の歴史的な�
 ## 11. 最初のレビュー可能な作業
 
 M0ではまず [runtime.rs](crates/engine/src/runtime.rs) の query開始・Store候補配列生成・priority選択・worker評価・publish再集計・Top-K traceへ時刻と件数を入れ、[main.rs](crates/engine-cli/src/main.rs) の発見・登録・読み待ち・検索Snapshot取得・repaintに対応する時刻を付ける。[runtimeベンチ](crates/engine/benches/runtime.rs) には、少数一致の実名相当 corpus、正解付き日本語混在入力、読み到着イベントを追加する。まず既存のbaselineと同値のまま新しい観測値を出し、その結果でM1・M2・M3の順序を微調整する。新しい測定を実行するまでは、この計画の「速くなる」「Recallが上がる」は検証仮説として扱う。
+
+## 12. 実行状況（2026-09-15）
+
+M0のエンジン段階別計測は `db9bafc` で実装済み。Snapshotに候補配列生成、priority選択、worker照合時間の合計、最後の公開におけるcache走査・Top-K選択・trace・公開準備時間と件数を付けた。`cargo test --workspace` と no-default-features のエンジン単体テストを通し、1,000件のrelease smokeで両モードの最終Top-Kが一致した。
+
+今回の計測スライスでは、既存の全候補一致課題を変えずに、少数一致・正解なし・短入力・手保証の日本語読みを加えた `sparse_mixed` と、未登録読みが後から到着する `reading_arrival` をruntimeベンチへ追加した。1万件・3標本の少数一致課題では18比較すべて最終Top-Kが一致し、`konkai` の初回正解観測中央値はfull scan 4.435 ms、indexed 0.199 msだった。途中Snapshotは通知の集約で観測されない場合があり、これは最初の公開時刻の保証ではない。結果は手保証読みの固定fixtureに限る。今回の1,000件・1標本のrelease smokeでも10比較の最終Top-Kが一致した。
+
+CLIには環境変数 `KASANE_CLI_TRACE_PATH` で任意に有効化する件数・時間だけの段階トレースを追加した。発見、原表記登録、読みprovider初期化と解析、キュー投入・終了待ち、query準備、Snapshot取得・公開、repaint APIを記録する。最終query世代のSnapshotには既知・評価済み・一致・読み待ち件数を記録する。トレースはファイル名や入力内容を記録せず、件数上限と破棄件数を持つ。1,000雑音ファイル・5標本の観測中央値は英字typed 11.256 ms、実辞書の `konkai` bracketed-paste 10.431 msであり、トレースなしの小fixtureのPTY出力時刻に限る。
+
+PTY再生スクリプトは既存CLIを引数なしで制御端末上に起動し、最後の打鍵またはbracketed-pasteから目的候補を含む出力バイトまで測る。辞書あり/なし、探索完了待ち/即時入力、入力形態を同じ一時fixtureで指定できる。`--cli-trace` 指定時は最終入力世代・全世代・発見/読みのglobal段階を分けて報告する。辞書あり/なし各1標本・100雑音ファイルのrelease smokeでは目的候補がPTYに出て、最終Snapshotの既知/評価済み101件、一致1件、読み待ち0件、trace破棄0件を記録した。これも画面装置の描画完了ではない。再生中、`readline`終了後に外部printerの受信口が残るとCtrl-C終了が待つ事象を確認し、editorをjoin前に解放した。
+
+M0でなお未実施なのは、候補生成から順位・表示までの個別脱落理由、候補メモリの内訳、画面装置の描画完了計測、より大きな規模と実provider付きの品質比較、イベント再生の削除・provider交換・Atomic置換。PTYでの高速な素のbyte burstが辞書モードの全入力を再現しないことも観測した。通常のbracketed-pasteでは再現せず、入力方式を区別して調査する。これらの証拠を得てからM1の読み・入力経路を変更する。
