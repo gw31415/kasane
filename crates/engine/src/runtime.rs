@@ -1230,7 +1230,30 @@ enum CacheOutcome {
 
 struct CachedEvaluation {
     item_revision: ItemRevision,
+    rank_hint: i64,
     outcome: CacheOutcome,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RankedCandidateKey {
+    score: Score,
+    rank_hint: i64,
+    id: ItemId,
+}
+
+impl Ord for RankedCandidateKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.score
+            .cmp(&other.score)
+            .then_with(|| other.rank_hint.cmp(&self.rank_hint))
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+impl PartialOrd for RankedCandidateKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 fn compare_candidates(
@@ -1278,6 +1301,8 @@ struct Coordinator {
     active: Option<ActiveSearch>,
     watched_candidate: Option<ItemId>,
     cache: BTreeMap<ItemId, CachedEvaluation>,
+    ranked_cache: BTreeSet<RankedCandidateKey>,
+    cache_errors: BTreeMap<ItemId, Limitation>,
     subscribers: Vec<Sender<()>>,
     jobs: Sender<WorkerJob>,
     job_backlog: VecDeque<WorkerJob>,
@@ -1344,6 +1369,8 @@ impl Coordinator {
             active: None,
             watched_candidate: None,
             cache: BTreeMap::new(),
+            ranked_cache: BTreeSet::new(),
+            cache_errors: BTreeMap::new(),
             subscribers: Vec::new(),
             jobs: jobs_tx,
             job_backlog: VecDeque::with_capacity(queue_capacity),
@@ -1801,7 +1828,11 @@ impl Coordinator {
         }
         memory.cache_entry_payload_bytes =
             std::mem::size_of::<BTreeMap<ItemId, CachedEvaluation>>()
-                + self.cache.len() * std::mem::size_of::<(ItemId, CachedEvaluation)>();
+                + self.cache.len() * std::mem::size_of::<(ItemId, CachedEvaluation)>()
+                + std::mem::size_of::<BTreeSet<RankedCandidateKey>>()
+                + self.ranked_cache.len() * std::mem::size_of::<RankedCandidateKey>()
+                + std::mem::size_of::<BTreeMap<ItemId, Limitation>>()
+                + self.cache_errors.len() * std::mem::size_of::<(ItemId, Limitation)>();
         memory.queued_job_header_capacity_bytes = std::mem::size_of::<VecDeque<WorkerJob>>()
             + self.job_backlog.capacity() * std::mem::size_of::<WorkerJob>();
         memory.worker_channel_slot_payload_bytes = self.job_capacity
@@ -2184,6 +2215,8 @@ impl Coordinator {
             target_timing,
         });
         self.cache.clear();
+        self.ranked_cache.clear();
+        self.cache_errors.clear();
         let snapshot_started = Instant::now();
         let items = self.store.items_snapshot();
         if let Some(active) = &mut self.active {
@@ -2325,6 +2358,51 @@ impl Coordinator {
         Ok(accepted)
     }
 
+    fn remove_cached_evaluation(&mut self, id: &ItemId) {
+        let Some(previous) = self.cache.remove(id) else {
+            return;
+        };
+        match previous.outcome {
+            CacheOutcome::Matched(score) => {
+                self.ranked_cache.remove(&RankedCandidateKey {
+                    score,
+                    rank_hint: previous.rank_hint,
+                    id: id.clone(),
+                });
+            }
+            CacheOutcome::Error(_) => {
+                self.cache_errors.remove(id);
+            }
+            CacheOutcome::Unmatched => {}
+        }
+    }
+
+    fn insert_cached_evaluation(&mut self, item: &PreparedItem, outcome: CacheOutcome) {
+        self.remove_cached_evaluation(&item.id);
+        match &outcome {
+            CacheOutcome::Matched(score) => {
+                self.ranked_cache.insert(RankedCandidateKey {
+                    score: *score,
+                    rank_hint: item.rank_hint,
+                    id: item.id.clone(),
+                });
+            }
+            CacheOutcome::Error(limitation) => {
+                self.cache_errors
+                    .insert(item.id.clone(), limitation.clone());
+            }
+            CacheOutcome::Unmatched => {}
+        }
+        self.cache.insert(
+            item.id.clone(),
+            CachedEvaluation {
+                item_revision: item.revision,
+                rank_hint: item.rank_hint,
+                outcome,
+            },
+        );
+    }
+
     fn apply_change(&mut self, change: StoreChange) {
         if change.changed.is_empty() && change.removed.is_empty() {
             return;
@@ -2344,10 +2422,10 @@ impl Coordinator {
             index.apply_change(&change);
         }
         for id in change.removed {
-            self.cache.remove(&id);
+            self.remove_cached_evaluation(&id);
         }
         for item in &change.changed {
-            self.cache.remove(&item.id);
+            self.remove_cached_evaluation(&item.id);
         }
         if !change.changed.is_empty() {
             let len = change.changed.len();
@@ -2503,7 +2581,7 @@ impl Coordinator {
                 }
                 for evaluation in evaluations {
                     let item = &items[evaluation.item_index];
-                    let Some(current) = self.store.get(&item.id) else {
+                    let Some(current) = self.store.get(&item.id).cloned() else {
                         continue;
                     };
                     if current.revision != item.revision {
@@ -2516,13 +2594,7 @@ impl Coordinator {
                             detail: error.to_string(),
                         }),
                     };
-                    self.cache.insert(
-                        item.id.clone(),
-                        CachedEvaluation {
-                            item_revision: item.revision,
-                            outcome,
-                        },
-                    );
+                    self.insert_cached_evaluation(&current, outcome);
                     if self.watched_candidate.as_ref() == Some(&item.id)
                         && let Some(active) = &mut self.active
                         && let Some(timing) = &mut active.target_timing
@@ -2609,50 +2681,33 @@ impl Coordinator {
             .active
             .as_ref()
             .map_or_else(Vec::new, |active| active.query_limitations.clone());
-        let mut ranked = Vec::new();
-        let mut evaluated_items = 0usize;
-        let mut matched_items = 0usize;
         let cache_scan_started = Instant::now();
-        for (id, cached) in &self.cache {
+        for limitation in self.cache_errors.values() {
             if cancellation
                 .as_ref()
                 .is_some_and(Cancellation::is_cancelled)
             {
                 return;
             }
-            let Some(item) = self.store.get(id) else {
-                continue;
-            };
-            if item.revision != cached.item_revision {
-                continue;
-            }
-            evaluated_items += 1;
-            match &cached.outcome {
-                CacheOutcome::Unmatched => {}
-                CacheOutcome::Matched(score) => {
-                    matched_items += 1;
-                    ranked.push((item, *score));
-                }
-                CacheOutcome::Error(limitation) => {
-                    if !limitations.contains(limitation) {
-                        limitations.push(limitation.clone());
-                    }
-                }
+            if !limitations.contains(limitation) {
+                limitations.push(limitation.clone());
             }
         }
+        let evaluated_items = self.cache.len();
+        let matched_items = self.ranked_cache.len();
         let cache_scan = cache_scan_started.elapsed();
         let top_k_started = Instant::now();
-        let compare =
-            |(left_item, left_score): &(&Arc<PreparedItem>, Score),
-             (right_item, right_score): &(&Arc<PreparedItem>, Score)| {
-                compare_candidates(left_item, *left_score, right_item, *right_score)
-            };
         let result_limit = self.config.result_limit.get();
-        if ranked.len() > result_limit {
-            ranked.select_nth_unstable_by(result_limit, compare);
-            ranked.truncate(result_limit);
-        }
-        ranked.sort_unstable_by(compare);
+        let ranked = self
+            .ranked_cache
+            .iter()
+            .filter_map(|entry| {
+                let item = self.store.get(&entry.id)?;
+                let cached = self.cache.get(&entry.id)?;
+                (item.revision == cached.item_revision).then_some((item, entry.score))
+            })
+            .take(result_limit)
+            .collect::<Vec<_>>();
         let top_k_selection = top_k_started.elapsed();
 
         if cancellation
@@ -3484,6 +3539,126 @@ mod tests {
         let full = ranked_keys(10);
         let limited = ranked_keys(2);
         assert_eq!(limited, full[..2]);
+    }
+
+    #[test]
+    fn every_live_update_matches_a_fresh_full_ranking_and_promotes_the_next_item() {
+        fn item(key: &str, title: &str, hint: i64) -> Item {
+            Item::new(key).field("title", title).rank_hint(hint)
+        }
+
+        fn summary(snapshot: &Snapshot) -> Vec<(String, Score)> {
+            snapshot
+                .results()
+                .iter()
+                .map(|result| {
+                    (
+                        result.item_id().key_utf8().expect("UTF-8 key").to_owned(),
+                        result.score(),
+                    )
+                })
+                .collect()
+        }
+
+        fn check(
+            engine: &Engine,
+            revision: QueryRevision,
+            store_revision: StoreRevision,
+            expected: &BTreeMap<String, (String, i64)>,
+        ) -> Vec<(String, Score)> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let actual = loop {
+                let snapshot = engine.latest_snapshot().expect("live snapshot");
+                if snapshot.query_revision() == revision
+                    && snapshot.store_revision() >= store_revision
+                    && snapshot.coverage() == Coverage::Complete
+                    && snapshot.evaluated_items() == expected.len()
+                {
+                    break snapshot;
+                }
+                assert!(Instant::now() < deadline, "live update timed out");
+                thread::yield_now();
+            };
+            let oracle = Engine::new(
+                EngineConfig {
+                    result_limit: NonZeroUsize::new(2).expect("non-zero"),
+                    ..EngineConfig::default()
+                },
+                StaticExpander::new(),
+            )
+            .expect("full-scan oracle");
+            let source = oracle.create_source("files").expect("oracle source");
+            let batch = expected
+                .iter()
+                .fold(Batch::new(), |batch, (key, (title, hint))| {
+                    batch.upsert(item(key, title, *hint))
+                });
+            source.apply_batch(batch).expect("oracle corpus");
+            let oracle_revision = oracle.set_query("ab").expect("oracle query");
+            let full = wait_complete(&oracle, oracle_revision);
+            assert_eq!(actual.evaluated_items(), full.evaluated_items());
+            assert_eq!(actual.matched_items(), full.matched_items());
+            assert_eq!(actual.limitations(), full.limitations());
+            let actual_results = summary(&actual);
+            assert_eq!(actual_results, summary(&full));
+            oracle.shutdown().expect("oracle shutdown");
+            actual_results
+        }
+
+        let engine = Engine::new_indexed(
+            EngineConfig {
+                result_limit: NonZeroUsize::new(2).expect("non-zero"),
+                ..EngineConfig::default()
+            },
+            StaticExpander::new(),
+        )
+        .expect("live engine");
+        let source = engine.create_source("files").expect("live source");
+        let mut expected = BTreeMap::from([
+            ("a".to_owned(), ("ab".to_owned(), 0)),
+            ("b".to_owned(), ("ab".to_owned(), 0)),
+            ("c".to_owned(), ("ab".to_owned(), 0)),
+            ("d".to_owned(), ("zz".to_owned(), 0)),
+        ]);
+        let initial = expected
+            .iter()
+            .fold(Batch::new(), |batch, (key, (title, hint))| {
+                batch.upsert(item(key, title, *hint))
+            });
+        let ack = source.apply_batch(initial).expect("initial corpus");
+        let revision = engine.set_query("ab").expect("live query");
+        assert_eq!(
+            check(&engine, revision, ack.store_revision, &expected)
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+
+        let ack = source.remove("a").expect("remove top item");
+        expected.remove("a");
+        assert_eq!(
+            check(&engine, revision, ack.store_revision, &expected)
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "c"]
+        );
+
+        for (key, title, hint) in [
+            ("b", "zz", 0),
+            ("e", "ab", 5),
+            ("c", "ab", 10),
+            ("c", "ab", 10),
+        ] {
+            let ack = source.upsert(item(key, title, hint)).expect("live update");
+            expected.insert(key.to_owned(), (title.to_owned(), hint));
+            check(&engine, revision, ack.store_revision, &expected);
+        }
+        let ack = source.remove("e").expect("remove ranked item");
+        expected.remove("e");
+        check(&engine, revision, ack.store_revision, &expected);
+        engine.shutdown().expect("live shutdown");
     }
 
     #[test]

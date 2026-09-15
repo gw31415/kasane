@@ -795,7 +795,7 @@ fn run_reading_tickets<P: RepresentationProvider>(
         drain_started.elapsed(),
         usize::from(shutdown.is_ok()),
     );
-    shared.record(
+    shared.record_terminal(
         Phase::ReadingTicketPeakBytes,
         0,
         Duration::ZERO,
@@ -1573,6 +1573,12 @@ impl Shared {
         }
     }
 
+    fn record_terminal(&self, phase: Phase, generation: u64, duration: Duration, count: usize) {
+        if let Some(trace) = &self.trace {
+            trace.record_terminal(phase, generation, duration, count);
+        }
+    }
+
     fn record_current(&self, phase: Phase, duration: Duration, count: usize) {
         if let Some(trace) = &self.trace {
             trace.record(phase, self.lock().generation, duration, count);
@@ -1958,7 +1964,7 @@ impl Shared {
             (Phase::ReadingTicketInvalidOutcome, outcomes.invalid_outcome),
             (Phase::ReadingTicketLedgerPeakBytes, ledger_peak_bytes),
         ] {
-            self.record(phase, 0, Duration::ZERO, count);
+            self.record_terminal(phase, 0, Duration::ZERO, count);
         }
     }
 

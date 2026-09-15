@@ -352,6 +352,7 @@ struct TargetEvent {
 struct EventBuffer {
     events: Vec<Event>,
     dropped: usize,
+    terminal_events: Vec<Event>,
     target_events: Vec<TargetEvent>,
     target_dropped: usize,
     last_target_observation: Option<(u64, TargetObservation)>,
@@ -400,6 +401,29 @@ impl CliTrace {
             return;
         }
         buffer.events.push(Event {
+            phase,
+            generation,
+            at_us,
+            duration_us: duration.as_micros(),
+            count,
+        });
+    }
+
+    /// Keep the final ticket ledger summary even when high-volume timing
+    /// events have filled the ordinary trace buffer.
+    pub(crate) fn record_terminal(
+        &self,
+        phase: Phase,
+        generation: u64,
+        duration: Duration,
+        count: usize,
+    ) {
+        let at_us = self.started.elapsed().as_micros();
+        let mut buffer = self
+            .buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        buffer.terminal_events.push(Event {
             phase,
             generation,
             at_us,
@@ -490,14 +514,15 @@ impl CliTrace {
         let mut output = BufWriter::new(File::create(path)?);
         writeln!(
             output,
-            "{{\"schema\":\"{SCHEMA}\",\"type\":\"config\",\"events\":{},\"dropped\":{},\"target_tracking\":{},\"target_events\":{},\"target_dropped\":{}}}",
-            buffer.events.len(),
+            "{{\"schema\":\"{SCHEMA}\",\"type\":\"config\",\"events\":{},\"dropped\":{},\"terminal_events\":{},\"target_tracking\":{},\"target_events\":{},\"target_dropped\":{}}}",
+            buffer.events.len() + buffer.terminal_events.len(),
             buffer.dropped,
+            buffer.terminal_events.len(),
             self.target_key.is_some(),
             buffer.target_events.len(),
             buffer.target_dropped,
         )?;
-        for event in &buffer.events {
+        for event in buffer.events.iter().chain(&buffer.terminal_events) {
             writeln!(
                 output,
                 "{{\"schema\":\"{SCHEMA}\",\"type\":\"event\",\"phase\":\"{}\",\"generation\":{},\"at_us\":{},\"duration_us\":{},\"count\":{}}}",
@@ -602,5 +627,57 @@ mod tests {
         assert!(output.contains("\"target_events\":2"));
         assert!(output.contains("\"phase\":\"file_discovered\""));
         assert!(output.contains("\"phase\":\"hint_rendered\""));
+    }
+
+    #[test]
+    fn terminal_ticket_summary_survives_a_full_timing_trace() {
+        let trace = CliTrace::new(None);
+        {
+            let mut buffer = trace.buffer.lock().expect("trace buffer");
+            buffer.events = vec![
+                Event {
+                    phase: Phase::ReadingAnalysis,
+                    generation: 0,
+                    at_us: 0,
+                    duration_us: 0,
+                    count: 1,
+                };
+                MAX_EVENTS
+            ];
+        }
+        trace.record(Phase::ReadingAnalysis, 0, Duration::ZERO, 1);
+        trace.record_terminal(Phase::ReadingTicketUnresolved, 0, Duration::ZERO, 17);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("current time")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "kasane-cli-terminal-trace-{}-{nonce}.ndjson",
+            std::process::id()
+        ));
+        trace.write_to(&path).expect("write full trace");
+        let output = fs::read_to_string(&path).expect("read full trace");
+        fs::remove_file(path).expect("remove full trace");
+        assert!(
+            output
+                .lines()
+                .next()
+                .expect("header")
+                .contains("\"dropped\":1")
+        );
+        assert!(
+            output
+                .lines()
+                .last()
+                .expect("terminal event")
+                .contains("\"phase\":\"reading_ticket_unresolved\"")
+        );
+        assert!(
+            output
+                .lines()
+                .last()
+                .expect("terminal event")
+                .contains("\"count\":17")
+        );
     }
 }

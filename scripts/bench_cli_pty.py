@@ -17,6 +17,7 @@ from pathlib import Path
 
 
 SCHEMA = "kasane.cli-pty-benchmark.v1"
+MAX_PTY_OBSERVATION_BYTES = 128 * 1024
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 REPRESENTATION_BITS = ((1, "reading_kana"), (2, "reading_romaji"), (4, "alias"), (8, "typing"))
 QUERY_BITS = ((1, "literal"), (2, "kana"), (4, "dictionary_exact"), (8, "dictionary_prefix"))
@@ -216,6 +217,7 @@ def summarize_phase_trace(path):
     return {
         "cli_trace_events": header["events"],
         "cli_trace_dropped": header["dropped"],
+        "cli_trace_terminal_events": header.get("terminal_events", 0),
         "cli_final_generation": final_generation,
         "cli_final_input_at_us": last_input_at,
         "cli_input_to_repaint_api_us": repaint_at - last_input_at if repaint_at is not None else None,
@@ -334,13 +336,18 @@ def latest_prompt_segment(text, query):
 
 
 def wait_for(master, deadline, accepts, label, initial=b""):
-    captured = bytearray(initial)
+    # Redraws can be continuous during discovery. Re-decoding all prior PTY
+    # output on each redraw makes a large-corpus benchmark quadratic in the
+    # number of redraws and consumes a CPU that the CLI is meant to use.
+    captured = bytearray(initial[-MAX_PTY_OBSERVATION_BYTES:])
     if captured and accepts(visible_text(captured)):
         return bytes(captured)
     while time.monotonic() < deadline:
         chunk = read_available(master, min(0.05, max(0.0, deadline - time.monotonic())))
         if chunk:
             captured.extend(chunk)
+            if len(captured) > MAX_PTY_OBSERVATION_BYTES:
+                del captured[:-MAX_PTY_OBSERVATION_BYTES]
             if accepts(visible_text(captured)):
                 return bytes(captured)
     raise TimeoutError(f"timed out waiting for {label}; last PTY output: {visible_text(captured)[-500:]!r}")
@@ -407,7 +414,10 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
             os.write(master, b"\x1b[200~" + query.encode("utf-8") + b"\x1b[201~")
         else:
             os.write(master, query.encode("utf-8"))
-        complete_pattern = re.compile(rf"\d+ matches · {file_count} files[^\n]*")
+        # A redraw may be split between PTY reads after the file count and
+        # the trailing "readings…" status. Only a terminated status line is
+        # evidence that all reading work has actually converged.
+        complete_pattern = re.compile(rf"\d+ matches · {file_count} files[^\r\n]*(?=[\r\n])")
         def search_complete(text):
             segment = latest_prompt_segment(text, query)
             if segment is None:
@@ -445,7 +455,7 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
         exit_deadline = time.monotonic() + timeout
         while time.monotonic() < exit_deadline:
             read_available(master, 0.01)
-            ended, status = os.waitpid(pid, os.WNOHANG)
+            ended, status, child_usage = os.wait4(pid, os.WNOHANG)
             if ended:
                 reaped = True
                 exit_code = os.waitstatus_to_exitcode(status)
@@ -466,12 +476,26 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
             "last_key_to_target_pty_us": None if expect_absent else last_key_observed_us,
             "input_to_complete_pty_us": complete_us,
             "exit_code": exit_code,
+            "cli_child_peak_rss_kib": (
+                child_usage.ru_maxrss // 1024
+                if platform.system() == "Darwin" else child_usage.ru_maxrss
+            ),
+            "cli_child_user_cpu_us": round(child_usage.ru_utime * 1_000_000),
+            "cli_child_system_cpu_us": round(child_usage.ru_stime * 1_000_000),
         }
         if trace_path is not None:
             if not trace_path.is_file():
                 raise RuntimeError("CLI exited without writing its requested phase trace")
             result.update(summarize_phase_trace(trace_path))
             result["cli_target_terminal_stage"] = target_terminal_stage(result)
+            if expect_absent:
+                outcomes = result["cli_reading_outcome_counts"]
+                if (result["cli_trace_terminal_events"] < 12
+                        or outcomes["reading_ticket_unresolved"] != 0
+                        or outcomes["reading_ticket_invalid_outcome"] != 0
+                        or (result["cli_trace_dropped"] == 0
+                            and result["cli_final_snapshot_counts"].get("reading_pending") != 0)):
+                    raise RuntimeError("completed PTY status still had unresolved reading tickets")
             if require_overlap:
                 for stage in ("discovery", "registration", "queue", "reading"):
                     delta = result[f"cli_target_{stage}_after_input_us"]
@@ -488,7 +512,7 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
     finally:
         if not reaped:
             os.kill(pid, 9)
-            os.waitpid(pid, 0)
+            os.wait4(pid, 0)
         os.close(master)
         if trace_path is not None:
             trace_path.unlink(missing_ok=True)
@@ -527,6 +551,8 @@ def main():
         parser.error(f"dictionary {dictionary} is missing")
     if args.require_overlap and (dictionary is None or not args.target_trace or args.expect_absent):
         parser.error("--require-overlap needs --dictionary, --target-trace, and a visible target")
+    if platform.system() not in ("Darwin", "Linux") or not hasattr(os, "wait4"):
+        parser.error("child peak RSS requires wait4 on Darwin or Linux")
 
     cli_trace = args.cli_trace or args.target_trace
     with tempfile.TemporaryDirectory(prefix="kasane-cli-pty-") as temporary:
@@ -570,14 +596,20 @@ def main():
             "python": platform.python_version(),
             "child_term": "xterm-256color",
             "terminal_observation": "first PTY bytes with prompt and target after input",
+            "pty_observation_buffer_bytes": MAX_PTY_OBSERVATION_BYTES,
+            "child_resource_observation": "per-child wait4 rusage at process exit",
+            "child_ru_maxrss_raw_unit": "bytes" if platform.system() == "Darwin" else "KiB",
         }
         print(json.dumps(config, ensure_ascii=False), flush=True)
         values = []
+        child_peak_rss = []
         for sample in range(args.samples):
             result = one_sample(binary, root, file_count, args.query, args.target, dictionary, args.timeout, sample, args.key_delay_ms / 1000, args.input_mode, args.start_mode, cli_trace, args.target_trace, args.expect_absent, args.require_overlap)
             values.append(result["input_to_complete_pty_us"] if args.expect_absent else result["last_key_to_target_pty_us"])
+            child_peak_rss.append(result["cli_child_peak_rss_kib"])
             print(json.dumps(result, ensure_ascii=False), flush=True)
         values.sort()
+        child_peak_rss.sort()
         print(json.dumps({
             "schema": SCHEMA,
             "type": "summary",
@@ -589,6 +621,10 @@ def main():
             "p95": percentile(values, 95),
             "p99": percentile(values, 99),
             "max": values[-1],
+            "cli_child_peak_rss_kib_min": child_peak_rss[0],
+            "cli_child_peak_rss_kib_p50": percentile(child_peak_rss, 50),
+            "cli_child_peak_rss_kib_p95": percentile(child_peak_rss, 95),
+            "cli_child_peak_rss_kib_max": child_peak_rss[-1],
         }, ensure_ascii=False))
 
 

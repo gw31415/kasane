@@ -27,6 +27,11 @@ Search samples now include `item_snapshot_us`, `priority_selection_us` and
 `cache_scan_last_us`, `top_k_selection_last_us`, `top_k_trace_last_us`, and
 `publish_build_last_us`, plus publication and cache counts. Worker score time
 is summed across concurrent workers, so it can exceed wall-clock search time.
+Since P10, `cache_scan_last_us` measures collection of cached limitations;
+evaluation and match counts are maintained incrementally, and Top-K selection
+reads the ordered match set. It no longer represents a scan of every evaluated
+candidate. The match set's structural payload is included in the reported
+cache memory lower bound.
 Publication values describe only the final snapshot, while the publication
 build timing ends before allocating and swapping the Snapshot. The publication
 count spans the query generation. A 1,000-item, one-sample release smoke run
