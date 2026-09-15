@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -7,7 +7,7 @@ use std::io::{self, IsTerminal, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use kasane_engine::{
     Batch, CandidateText, Coverage, DictionarySegmentation, Engine, EngineConfig, EnrichmentQueue,
     Expansion, ExpansionError, Item, ItemId, ItemRevision, JapaneseExpander, PendingQuery,
-    ProviderIdentity, QueryRevision, RepresentationError, RepresentationInput,
+    ProducerEpoch, ProviderIdentity, QueryRevision, RepresentationError, RepresentationInput,
     RepresentationProvider, RepresentationState, RomanKanaExpander, RustMigemo, SearchProfile,
     SearchResult, Snapshot, Source, SourceId, SourceState, TypoConfig, TypoExpanding,
 };
@@ -185,6 +185,7 @@ fn run_editor(engine: &Engine, root: PathBuf) -> Result<RunOutcome, String> {
         .map_err(|error| format!("cannot start terminal repaint task: {error}"))?;
     let search_engine = engine.clone();
     let search_shared = Arc::clone(&shared);
+    let reading_repaint = repaint_tx.clone();
     let search_worker = match thread::Builder::new()
         .name("kasane-cli-search".to_owned())
         .spawn(move || search_loop(search_engine, search_shared, repaint_tx))
@@ -195,14 +196,37 @@ fn run_editor(engine: &Engine, root: PathBuf) -> Result<RunOutcome, String> {
             return Err(format!("cannot start search task: {error}"));
         }
     };
+    let (reading_tx, reading_rx) = mpsc::channel::<Vec<ReadingTicket>>();
+    let reading_source = source.clone();
+    let reading_shared = Arc::clone(&shared);
+    let reading_worker = match thread::Builder::new()
+        .name("kasane-cli-reading-tickets".to_owned())
+        .spawn(move || {
+            run_reading_tickets(
+                reading_source,
+                reading_shared,
+                reading_rx,
+                reading_repaint,
+                reading::JapaneseReadingProvider::new,
+            )
+        }) {
+        Ok(worker) => worker,
+        Err(error) => {
+            shared.stop();
+            let _ = search_worker.join();
+            let _ = repaint_worker.join();
+            return Err(format!("cannot start reading ticket task: {error}"));
+        }
+    };
     let discovery_shared = Arc::clone(&shared);
     let discovery_worker = match thread::Builder::new()
         .name("kasane-cli-discovery".to_owned())
-        .spawn(move || discover_files(root, source, discovery_shared))
+        .spawn(move || discover_files_with_tickets(root, source, discovery_shared, reading_tx))
     {
         Ok(worker) => worker,
         Err(error) => {
             shared.stop();
+            let _ = reading_worker.join();
             let _ = search_worker.join();
             let _ = repaint_worker.join();
             return Err(format!("cannot start file discovery task: {error}"));
@@ -225,6 +249,9 @@ fn run_editor(engine: &Engine, root: PathBuf) -> Result<RunOutcome, String> {
     let discovery_result = discovery_worker
         .join()
         .map_err(|_| "file discovery task panicked".to_owned());
+    let reading_result = reading_worker
+        .join()
+        .map_err(|_| "reading ticket task panicked".to_owned());
     let search_result = search_worker
         .join()
         .map_err(|_| "search task panicked".to_owned());
@@ -241,6 +268,7 @@ fn run_editor(engine: &Engine, root: PathBuf) -> Result<RunOutcome, String> {
     repaint_result?;
     search_result?;
     discovery_result??;
+    reading_result?;
     trace_result?;
     outcome
 }
@@ -403,6 +431,7 @@ fn search_loop(engine: Engine, shared: Arc<Shared>, repaint_tx: SyncSender<()>) 
                                     && visible_revision != search.target_last_visible_revision;
                                 let terminal = snapshot.coverage() == Coverage::Complete
                                     && shared.discovery_is_terminal()
+                                    && shared.reading_is_terminal()
                                     && snapshot.representation_states().iter().all(|(_, state)| {
                                         !matches!(state, RepresentationState::Building { .. })
                                     });
@@ -436,6 +465,7 @@ fn search_loop(engine: Engine, shared: Arc<Shared>, repaint_tx: SyncSender<()>) 
                         }
                         stop_active_search = snapshot.coverage() == Coverage::Complete
                             && shared.discovery_is_terminal()
+                            && shared.reading_is_terminal()
                             && snapshot.representation_states().iter().all(|(_, state)| {
                                 !matches!(state, RepresentationState::Building { .. })
                             });
@@ -518,19 +548,71 @@ impl<P: RepresentationProvider> RepresentationProvider for TimedProvider<P> {
     }
 }
 
-fn discover_files(root: PathBuf, source: Source, shared: Arc<Shared>) -> Result<(), String> {
+#[derive(Debug)]
+struct ReadingTicket {
+    id: ItemId,
+    revision: ItemRevision,
+    epoch: ProducerEpoch,
+    store_revision: u64,
+}
+
+impl ReadingTicket {
+    fn retained_lower_bound(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.id.key().as_encoded_bytes().len()
+            + self.id.source().as_str().len()
+    }
+}
+
+enum ReadingSink<'a> {
+    None,
+    #[cfg(test)]
+    Queue(&'a EnrichmentQueue),
+    Tickets(&'a Sender<Vec<ReadingTicket>>, &'a Shared),
+}
+
+fn reading_failed(
+    source: &Source,
+    shared: &Shared,
+    repaint: &SyncSender<()>,
+    error: String,
+    generation: u64,
+) {
+    shared.publish_reading_error(error.clone());
+    let _ = source.set_representation_state(RepresentationState::Failed {
+        generation,
+        detail: error,
+    });
+    let _ = repaint.try_send(());
+}
+
+fn run_reading_tickets<P: RepresentationProvider>(
+    source: Source,
+    shared: Arc<Shared>,
+    receiver: Receiver<Vec<ReadingTicket>>,
+    repaint: SyncSender<()>,
+    initialize: impl FnOnce() -> Result<P, String>,
+) {
     let provider_started = Instant::now();
-    let provider = match reading::JapaneseReadingProvider::new() {
+    let provider = match initialize() {
         Ok(provider) => provider,
         Err(error) => {
-            return fail_discovery(
+            shared.record(Phase::ReadingProviderInit, 0, provider_started.elapsed(), 0);
+            reading_failed(
                 &source,
                 &shared,
+                &repaint,
                 format!("cannot initialize Japanese readings: {error}"),
+                0,
             );
+            return;
         }
     };
     shared.record(Phase::ReadingProviderInit, 0, provider_started.elapsed(), 1);
+    if shared.is_stopped() {
+        return;
+    }
+    let generation = provider.identity().generation();
     let queue_started = Instant::now();
     let queue_result = if let Some(trace) = &shared.trace {
         EnrichmentQueue::new(
@@ -552,39 +634,172 @@ fn discover_files(root: PathBuf, source: Source, shared: Arc<Shared>) -> Result<
     let queue = match queue_result {
         Ok(queue) => queue,
         Err(error) => {
-            return fail_discovery(
+            reading_failed(
                 &source,
                 &shared,
+                &repaint,
                 format!("cannot start Japanese reading worker: {error}"),
+                generation,
             );
+            return;
         }
     };
-    let state_source = source.clone();
-    let result = discover_files_with_queue(root, source, &shared, Some(&queue));
+    shared.publish_reading_active();
+    let _ = repaint.try_send(());
+    let mut admission_error = None;
+    while !shared.is_stopped() {
+        let tickets = match receiver.recv_timeout(REPAINT_INTERVAL) {
+            Ok(tickets) => tickets,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let admission_started = Instant::now();
+        let validation_started = Instant::now();
+        let checks = tickets
+            .iter()
+            .map(|ticket| (&ticket.id, ticket.revision, ticket.epoch))
+            .collect::<Vec<_>>();
+        let current = match source.validate_registered_tickets(&checks) {
+            Ok(current) => current,
+            Err(error) => {
+                admission_error =
+                    Some(format!("cannot validate Japanese reading tickets: {error}"));
+                break;
+            }
+        };
+        shared.record(
+            Phase::ReadingTicketValidate,
+            0,
+            validation_started.elapsed(),
+            current.len(),
+        );
+        let mut admitted = 0;
+        for (ticket, current) in tickets.into_iter().zip(current) {
+            if shared.is_stopped() {
+                break;
+            }
+            let ticket_bytes = ticket.retained_lower_bound();
+            if !current {
+                shared.publish_reading_ticket_consumed(1, ticket_bytes);
+                if let Some(trace) = &shared.trace
+                    && trace.is_target_key(ticket.id.key())
+                {
+                    trace.record_target(
+                        TargetPhase::ReadingStale,
+                        0,
+                        Duration::ZERO,
+                        1,
+                        Some(ticket.store_revision),
+                        None,
+                    );
+                }
+                continue;
+            }
+            let item = file_item(PathBuf::from(ticket.id.key().to_os_string()));
+            let is_target = shared
+                .trace
+                .as_ref()
+                .is_some_and(|trace| trace.is_target_key(ticket.id.key()));
+            let started = Instant::now();
+            if let Err(error) = queue.enqueue_registered_interruptible_owned(
+                item,
+                ticket.id,
+                ticket.revision,
+                ticket.epoch,
+                || shared.is_stopped(),
+            ) {
+                if matches!(error, kasane_engine::EnrichmentError::Cancelled) && shared.is_stopped()
+                {
+                    break;
+                }
+                admission_error = Some(format!("cannot queue Japanese readings: {error}"));
+                break;
+            }
+            admitted += 1;
+            shared.publish_reading_ticket_consumed(1, ticket_bytes);
+            if is_target && let Some(trace) = &shared.trace {
+                trace.record_target(
+                    TargetPhase::ReadingQueued,
+                    0,
+                    started.elapsed(),
+                    1,
+                    Some(ticket.store_revision),
+                    None,
+                );
+            }
+        }
+        shared.record(
+            Phase::ReadingQueueAdmission,
+            0,
+            admission_started.elapsed(),
+            admitted,
+        );
+        shared.record(
+            Phase::ReadingTicketBacklogBytes,
+            0,
+            Duration::ZERO,
+            shared.reading_ticket_bytes(),
+        );
+        let _ = repaint.try_send(());
+        if admission_error.is_some() {
+            break;
+        }
+    }
     let drain_started = Instant::now();
-    let shutdown = queue.shutdown();
+    let shutdown = if shared.is_stopped() {
+        queue.cancel_shutdown().map(|_| None)
+    } else {
+        queue.shutdown_report().map(Some)
+    };
     shared.record(
         Phase::ReadingDrain,
         0,
         drain_started.elapsed(),
         usize::from(shutdown.is_ok()),
     );
-    match (result, shutdown) {
-        (Err(error), _) => Err(error),
-        (Ok(()), Err(error)) => fail_discovery(
-            &state_source,
-            &shared,
-            format!("cannot stop Japanese reading worker: {error}"),
-        ),
-        (Ok(()), Ok(_)) => Ok(()),
+    shared.record(
+        Phase::ReadingTicketPeakBytes,
+        0,
+        Duration::ZERO,
+        shared.peak_reading_ticket_bytes(),
+    );
+    if let Some(error) = admission_error {
+        reading_failed(&source, &shared, &repaint, error, generation);
+    } else {
+        match shutdown {
+            Err(error) => reading_failed(
+                &source,
+                &shared,
+                &repaint,
+                format!("cannot stop Japanese reading worker: {error}"),
+                generation,
+            ),
+            Ok(Some(RepresentationState::Failed { detail, .. })) => {
+                reading_failed(&source, &shared, &repaint, detail, generation);
+            }
+            Ok(Some(RepresentationState::Ready { .. })) if !shared.is_stopped() => {
+                shared.publish_reading_ready();
+                let _ = repaint.try_send(());
+            }
+            Ok(Some(RepresentationState::Building { .. } | RepresentationState::Disabled)) => {
+                reading_failed(
+                    &source,
+                    &shared,
+                    &repaint,
+                    "Japanese reading worker stopped without a final state".to_owned(),
+                    generation,
+                );
+            }
+            Ok(None | Some(RepresentationState::Ready { .. })) => {}
+        }
     }
 }
 
-fn discover_files_with_queue(
+fn discover_files_with_tickets(
     root: PathBuf,
     source: Source,
-    shared: &Arc<Shared>,
-    queue: Option<&EnrichmentQueue>,
+    shared: Arc<Shared>,
+    sender: Sender<Vec<ReadingTicket>>,
 ) -> Result<(), String> {
     let mut pending = Vec::with_capacity(DISCOVERY_BATCH_SIZE);
     let mut indexed = 0;
@@ -598,7 +813,12 @@ fn discover_files_with_queue(
             if pending.len() < DISCOVERY_BATCH_SIZE {
                 return true;
             }
-            match apply_discovery_batch(&source, &mut pending, queue, shared.trace.as_deref()) {
+            let sink = if shared.readings_failed() {
+                ReadingSink::None
+            } else {
+                ReadingSink::Tickets(&sender, &shared)
+            };
+            match apply_discovery_batch(&source, &mut pending, sink, shared.trace.as_deref()) {
                 Ok(applied) => {
                     indexed += applied;
                     shared.publish_discovery_progress(indexed);
@@ -617,14 +837,14 @@ fn discover_files_with_queue(
         return Ok(());
     }
     if let Some(error) = apply_error {
-        return fail_discovery(&source, shared, error);
+        return fail_discovery(&source, &shared, error);
     }
     let stats = match result {
         Ok(stats) => stats,
         Err(error) => {
             return fail_discovery(
                 &source,
-                shared,
+                &shared,
                 format!("cannot enumerate {}: {error}", root.display()),
             );
         }
@@ -634,9 +854,14 @@ fn discover_files_with_queue(
     }
 
     if !pending.is_empty() {
-        match apply_discovery_batch(&source, &mut pending, queue, shared.trace.as_deref()) {
+        let sink = if shared.readings_failed() {
+            ReadingSink::None
+        } else {
+            ReadingSink::Tickets(&sender, &shared)
+        };
+        match apply_discovery_batch(&source, &mut pending, sink, shared.trace.as_deref()) {
             Ok(applied) => indexed += applied,
-            Err(error) => return fail_discovery(&source, shared, error),
+            Err(error) => return fail_discovery(&source, &shared, error),
         }
     }
     shared.publish_discovery_ready(indexed, stats);
@@ -644,7 +869,7 @@ fn discover_files_with_queue(
     if let Err(error) = source.set_state(SourceState::Ready) {
         return fail_discovery(
             &source,
-            shared,
+            &shared,
             format!("cannot finish file indexing: {error}"),
         );
     }
@@ -654,20 +879,20 @@ fn discover_files_with_queue(
 fn apply_discovery_batch(
     source: &Source,
     paths: &mut Vec<PathBuf>,
-    queue: Option<&EnrichmentQueue>,
+    sink: ReadingSink<'_>,
     trace: Option<&CliTrace>,
 ) -> Result<usize, String> {
     let applied = paths.len();
     let build_started = Instant::now();
     let mut batch = Batch::new();
-    let mut eligible = HashMap::<OsString, Item>::new();
+    let mut eligible = HashSet::<OsString>::new();
     let mut target_registered = false;
     let mut target_eligible = false;
     for path in paths.drain(..) {
         let item = file_item(path);
         let is_target = trace.is_some_and(|trace| trace.is_target_key(item.key()));
         target_registered |= is_target;
-        let needs_reading = queue.is_some()
+        let needs_reading = !matches!(&sink, ReadingSink::None)
             && item.fields().iter().any(|field| {
                 field.id().as_str() == STEM_FIELD
                     && field
@@ -677,7 +902,7 @@ fn apply_discovery_batch(
             });
         if needs_reading {
             target_eligible |= is_target;
-            eligible.insert(item.key().to_os_string(), item.clone());
+            eligible.insert(item.key().to_os_string());
         }
         batch = batch.upsert(item);
     }
@@ -689,7 +914,7 @@ fn apply_discovery_batch(
             applied,
         );
     }
-    if let Some(queue) = queue {
+    if !matches!(&sink, ReadingSink::None) {
         let register_started = Instant::now();
         let (ack, epoch, revisions) = source
             .apply_batch_with_item_revisions(batch)
@@ -722,35 +947,80 @@ fn apply_discovery_batch(
                 }
             }
         }
-        let enqueue_started = Instant::now();
-        let mut queued = 0;
+        let mut tickets = Vec::with_capacity(eligible.len());
         for (id, revision) in revisions {
-            if let Some(item) = eligible.remove(id.key()) {
-                let is_target = trace.is_some_and(|trace| trace.is_target_key(id.key()));
-                let ticket_started = Instant::now();
-                queue
-                    .enqueue_registered_blocking(&item, id, revision, epoch)
-                    .map_err(|error| format!("cannot queue Japanese readings: {error}"))?;
-                queued += 1;
-                if is_target && let Some(trace) = trace {
-                    trace.record_target(
-                        TargetPhase::ReadingQueued,
+            if eligible.remove(id.key()) {
+                tickets.push(ReadingTicket {
+                    id,
+                    revision,
+                    epoch,
+                    store_revision: ack.store_revision.get(),
+                });
+            }
+        }
+        match sink {
+            #[cfg(test)]
+            ReadingSink::Queue(queue) => {
+                let enqueue_started = Instant::now();
+                let queued = tickets.len();
+                for ticket in tickets {
+                    let is_target = trace.is_some_and(|trace| trace.is_target_key(ticket.id.key()));
+                    let ticket_started = Instant::now();
+                    let item = file_item(PathBuf::from(ticket.id.key().to_os_string()));
+                    queue
+                        .enqueue_registered_blocking_owned(
+                            item,
+                            ticket.id,
+                            ticket.revision,
+                            ticket.epoch,
+                        )
+                        .map_err(|error| format!("cannot queue Japanese readings: {error}"))?;
+                    if is_target && let Some(trace) = trace {
+                        trace.record_target(
+                            TargetPhase::ReadingQueued,
+                            0,
+                            ticket_started.elapsed(),
+                            1,
+                            Some(ticket.store_revision),
+                            None,
+                        );
+                    }
+                }
+                if let Some(trace) = trace {
+                    trace.record(
+                        Phase::ReadingQueueAdmission,
                         0,
-                        ticket_started.elapsed(),
-                        1,
-                        Some(ack.store_revision.get()),
-                        None,
+                        enqueue_started.elapsed(),
+                        queued,
                     );
                 }
             }
-        }
-        if let Some(trace) = trace {
-            trace.record(
-                Phase::ReadingQueueAdmission,
-                0,
-                enqueue_started.elapsed(),
-                queued,
-            );
+            ReadingSink::Tickets(sender, shared) => {
+                let send_started = Instant::now();
+                let count = tickets.len();
+                if count > 0 {
+                    let ticket_bytes = tickets
+                        .iter()
+                        .map(ReadingTicket::retained_lower_bound)
+                        .sum();
+                    shared.publish_reading_registered(count, ticket_bytes);
+                    if sender.send(tickets).is_err() && !shared.readings_failed() {
+                        shared.publish_reading_error(
+                            "Japanese reading ticket task is unavailable".to_owned(),
+                        );
+                    }
+                }
+                if let Some(trace) = trace {
+                    trace.record(Phase::ReadingTicketSend, 0, send_started.elapsed(), count);
+                    trace.record(
+                        Phase::ReadingTicketBacklogBytes,
+                        0,
+                        Duration::ZERO,
+                        shared.reading_ticket_bytes(),
+                    );
+                }
+            }
+            ReadingSink::None => unreachable!("registered a reading ticket without a sink"),
         }
     } else {
         let register_started = Instant::now();
@@ -1184,6 +1454,22 @@ enum DiscoveryStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum ReadingStatus {
+    Initializing,
+    Active,
+    Ready,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadingView {
+    unadmitted: usize,
+    ticket_bytes_lower_bound: usize,
+    peak_ticket_bytes_lower_bound: usize,
+    status: ReadingStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DiscoveryView {
     indexed: usize,
     skipped_unreadable: usize,
@@ -1198,6 +1484,7 @@ struct SharedState {
     view: SearchView,
     selected_key: Option<OsString>,
     discovery: DiscoveryView,
+    reading: ReadingView,
     stopped: bool,
 }
 
@@ -1226,6 +1513,12 @@ impl Shared {
                     indexed: 0,
                     skipped_unreadable: 0,
                     status: DiscoveryStatus::Scanning,
+                },
+                reading: ReadingView {
+                    unadmitted: 0,
+                    ticket_bytes_lower_bound: 0,
+                    peak_ticket_bytes_lower_bound: 0,
+                    status: ReadingStatus::Initializing,
                 },
                 stopped: false,
             }),
@@ -1430,6 +1723,73 @@ impl Shared {
         )
     }
 
+    fn reading_is_terminal(&self) -> bool {
+        matches!(
+            self.lock().reading.status,
+            ReadingStatus::Ready | ReadingStatus::Failed(_)
+        )
+    }
+
+    fn readings_failed(&self) -> bool {
+        matches!(self.lock().reading.status, ReadingStatus::Failed(_))
+    }
+
+    fn publish_reading_registered(&self, count: usize, ticket_bytes: usize) {
+        let mut state = self.lock();
+        if !matches!(state.reading.status, ReadingStatus::Failed(_)) {
+            state.reading.unadmitted = state.reading.unadmitted.saturating_add(count);
+            state.reading.ticket_bytes_lower_bound = state
+                .reading
+                .ticket_bytes_lower_bound
+                .saturating_add(ticket_bytes);
+            state.reading.peak_ticket_bytes_lower_bound = state
+                .reading
+                .peak_ticket_bytes_lower_bound
+                .max(state.reading.ticket_bytes_lower_bound);
+        }
+        self.wake.notify_all();
+    }
+
+    fn publish_reading_ticket_consumed(&self, count: usize, ticket_bytes: usize) {
+        let mut state = self.lock();
+        state.reading.unadmitted = state.reading.unadmitted.saturating_sub(count);
+        state.reading.ticket_bytes_lower_bound = state
+            .reading
+            .ticket_bytes_lower_bound
+            .saturating_sub(ticket_bytes);
+        self.wake.notify_all();
+    }
+
+    fn reading_ticket_bytes(&self) -> usize {
+        self.lock().reading.ticket_bytes_lower_bound
+    }
+
+    fn peak_reading_ticket_bytes(&self) -> usize {
+        self.lock().reading.peak_ticket_bytes_lower_bound
+    }
+
+    fn publish_reading_active(&self) {
+        let mut state = self.lock();
+        state.reading.status = ReadingStatus::Active;
+        self.wake.notify_all();
+    }
+
+    fn publish_reading_ready(&self) {
+        let mut state = self.lock();
+        state.reading.status = ReadingStatus::Ready;
+        state.reading.unadmitted = 0;
+        state.reading.ticket_bytes_lower_bound = 0;
+        self.wake.notify_all();
+    }
+
+    fn publish_reading_error(&self, error: String) {
+        let mut state = self.lock();
+        state.reading.status = ReadingStatus::Failed(error);
+        state.reading.unadmitted = 0;
+        state.reading.ticket_bytes_lower_bound = 0;
+        self.wake.notify_all();
+    }
+
     fn move_selection(&self, input: &str, direction: Direction) {
         let mut state = self.lock();
         if state.view.query != input || state.view.candidates.is_empty() {
@@ -1491,8 +1851,19 @@ impl Shared {
         if state.view.limited {
             output.push_str(" · limited");
         }
-        if state.view.reading_pending > 0 {
-            output.push_str(&format!(" · {} readings…", state.view.reading_pending));
+        let reading_pending = state
+            .view
+            .reading_pending
+            .saturating_add(state.reading.unadmitted);
+        match &state.reading.status {
+            ReadingStatus::Initializing => output.push_str(" · readings initializing…"),
+            ReadingStatus::Active if reading_pending > 0 => {
+                output.push_str(&format!(" · {reading_pending} readings…"));
+            }
+            ReadingStatus::Failed(error) => {
+                output.push_str(&format!(" · reading error: {}", escape_display_text(error)));
+            }
+            ReadingStatus::Active | ReadingStatus::Ready => {}
         }
         match &state.discovery.status {
             DiscoveryStatus::Scanning => output.push_str(" · scanning…"),
@@ -1695,6 +2066,56 @@ mod tests {
     };
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+    #[derive(Clone)]
+    struct HeldReadingProvider {
+        identity: ProviderIdentity,
+        release: Arc<(Mutex<bool>, Condvar)>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct RejectingReadingProvider(ProviderIdentity);
+
+    impl RepresentationProvider for RejectingReadingProvider {
+        fn identity(&self) -> &ProviderIdentity {
+            &self.0
+        }
+
+        fn representations(
+            &self,
+            _candidate: CandidateText<'_>,
+        ) -> Result<Vec<RepresentationInput>, RepresentationError> {
+            Err(RepresentationError::ProviderFailure {
+                provider: "rejecting-reading-fixture".to_owned(),
+                message: "injected analysis failure".to_owned(),
+            })
+        }
+    }
+
+    impl RepresentationProvider for HeldReadingProvider {
+        fn identity(&self) -> &ProviderIdentity {
+            &self.identity
+        }
+
+        fn representations(
+            &self,
+            _candidate: CandidateText<'_>,
+        ) -> Result<Vec<RepresentationInput>, RepresentationError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let (lock, signal) = &*self.release;
+            let guard = lock.lock().expect("reading gate lock");
+            let (released, _) = signal
+                .wait_timeout_while(guard, Duration::from_secs(10), |released| !*released)
+                .expect("reading gate wait");
+            if !*released {
+                return Err(RepresentationError::ProviderFailure {
+                    provider: "held-reading-fixture".to_owned(),
+                    message: "gate was not released".to_owned(),
+                });
+            }
+            Ok(Vec::new())
+        }
+    }
+
     #[test]
     fn arguments_allow_optional_dictionary_only() {
         assert!(matches!(
@@ -1883,7 +2304,7 @@ mod tests {
         apply_discovery_batch(
             &source,
             &mut paths.into_iter().map(PathBuf::from).collect(),
-            None,
+            ReadingSink::None,
             None,
         )
         .expect("index fixture files");
@@ -2228,6 +2649,462 @@ mod tests {
     }
 
     #[test]
+    fn provider_initialization_does_not_hold_original_discovery_or_the_active_query() {
+        let root = temporary_directory("parallel-reading-init");
+        fs::write(root.join("今回.txt"), []).expect("fixture file");
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let shared = Arc::new(Shared::new());
+        let (ticket_tx, ticket_rx) = mpsc::channel();
+        let (repaint_tx, _repaint_rx) = mpsc::sync_channel(8);
+        let (gate_tx, gate_rx) = mpsc::sync_channel(0);
+        let reading_source = source.clone();
+        let reading_shared = Arc::clone(&shared);
+        let reading_worker = thread::spawn(move || {
+            run_reading_tickets(
+                reading_source,
+                reading_shared,
+                ticket_rx,
+                repaint_tx,
+                move || {
+                    gate_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .map_err(|error| format!("fixture initialization gate: {error}"))?;
+                    reading::JapaneseReadingProvider::new()
+                },
+            );
+        });
+        let discovery_source = source.clone();
+        let discovery_shared = Arc::clone(&shared);
+        let discovery_root = root.clone();
+        let discovery_worker = thread::spawn(move || {
+            discover_files_with_tickets(
+                discovery_root,
+                discovery_source,
+                discovery_shared,
+                ticket_tx,
+            )
+        });
+        discovery_worker
+            .join()
+            .expect("discovery task")
+            .expect("raw discovery finishes while provider is held");
+        assert_eq!(shared.lock().discovery.indexed, 1);
+        assert_eq!(shared.lock().reading.unadmitted, 1);
+        assert!(matches!(
+            shared.lock().reading.status,
+            ReadingStatus::Initializing
+        ));
+        let revision = engine.set_query("konkai").expect("query before reading");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision
+                    && snapshot.coverage() == Coverage::Complete
+                    && snapshot.known_items() == 1
+                    && snapshot.results().is_empty()
+            })
+        });
+        shared.observe_input("konkai");
+        assert!(shared.render("konkai").contains("readings initializing"));
+        gate_tx.send(()).expect("release provider initialization");
+        reading_worker.join().expect("reading task");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision
+                    && snapshot
+                        .results()
+                        .iter()
+                        .any(|result| result.field_value(STEM_FIELD, 0) == Some("今回"))
+            })
+        });
+        assert!(matches!(shared.lock().reading.status, ReadingStatus::Ready));
+        engine.shutdown().expect("shutdown");
+        fs::remove_dir_all(root).expect("remove fixture directory");
+    }
+
+    #[test]
+    fn provider_initialization_failure_keeps_originals_searchable_and_reports_reading_error() {
+        let root = temporary_directory("failed-reading-init");
+        fs::write(root.join("今回.txt"), []).expect("fixture file");
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let shared = Arc::new(Shared::new());
+        let (ticket_tx, ticket_rx) = mpsc::channel();
+        let (repaint_tx, _repaint_rx) = mpsc::sync_channel(8);
+        let reading_source = source.clone();
+        let reading_shared = Arc::clone(&shared);
+        let reading_worker = thread::spawn(move || {
+            run_reading_tickets(
+                reading_source,
+                reading_shared,
+                ticket_rx,
+                repaint_tx,
+                || Err::<reading::JapaneseReadingProvider, _>("injected failure".to_owned()),
+            );
+        });
+        discover_files_with_tickets(root.clone(), source, Arc::clone(&shared), ticket_tx)
+            .expect("discovery succeeds independently");
+        reading_worker.join().expect("reading task");
+        assert!(matches!(
+            shared.lock().discovery.status,
+            DiscoveryStatus::Ready
+        ));
+        assert!(matches!(
+            shared.lock().reading.status,
+            ReadingStatus::Failed(_)
+        ));
+        let revision = engine.set_query("今回").expect("literal query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision
+                    && snapshot.known_items() == 1
+                    && snapshot
+                        .results()
+                        .iter()
+                        .any(|result| result.field_value(STEM_FIELD, 0) == Some("今回"))
+            })
+        });
+        shared.observe_input("今回");
+        assert!(
+            shared
+                .render("今回")
+                .contains("reading error: cannot initialize Japanese readings")
+        );
+        assert!(!shared.render("今回").contains("discovery error"));
+        engine.shutdown().expect("shutdown");
+        fs::remove_dir_all(root).expect("remove fixture directory");
+    }
+
+    #[test]
+    fn deleted_original_is_rejected_before_a_deferred_reading_ticket_is_analyzed() {
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let shared = Arc::new(Shared::new());
+        let (ticket_tx, ticket_rx) = mpsc::channel();
+        let (repaint_tx, _repaint_rx) = mpsc::sync_channel(8);
+        let (gate_tx, gate_rx) = mpsc::sync_channel(0);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = HeldReadingProvider {
+            identity: ProviderIdentity::new("stale-ticket-fixture", "v1", 1)
+                .expect("provider identity"),
+            release: Arc::new((Mutex::new(true), Condvar::new())),
+            calls: Arc::clone(&calls),
+        };
+        let reading_source = source.clone();
+        let reading_shared = Arc::clone(&shared);
+        let reading_worker = thread::spawn(move || {
+            run_reading_tickets(
+                reading_source,
+                reading_shared,
+                ticket_rx,
+                repaint_tx,
+                move || {
+                    gate_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .map_err(|error| format!("fixture gate: {error}"))?;
+                    Ok(provider)
+                },
+            );
+        });
+        apply_discovery_batch(
+            &source,
+            &mut vec![PathBuf::from("今回.txt")],
+            ReadingSink::Tickets(&ticket_tx, &shared),
+            None,
+        )
+        .expect("original registration and ticket");
+        assert_eq!(shared.lock().reading.unadmitted, 1);
+        source
+            .remove("今回.txt")
+            .expect("delete original before admission");
+        drop(ticket_tx);
+        gate_tx.send(()).expect("release provider setup");
+        reading_worker.join().expect("reading task");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(shared.lock().reading.unadmitted, 0);
+        assert!(matches!(shared.lock().reading.status, ReadingStatus::Ready));
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn analysis_failure_is_reported_separately_from_searchable_originals() {
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let shared = Arc::new(Shared::new());
+        let (ticket_tx, ticket_rx) = mpsc::channel();
+        let (repaint_tx, _repaint_rx) = mpsc::sync_channel(8);
+        let provider = RejectingReadingProvider(
+            ProviderIdentity::new("rejecting-reading-fixture", "v1", 1).expect("provider identity"),
+        );
+        let reading_source = source.clone();
+        let reading_shared = Arc::clone(&shared);
+        let reading_worker = thread::spawn(move || {
+            run_reading_tickets(
+                reading_source,
+                reading_shared,
+                ticket_rx,
+                repaint_tx,
+                || Ok(provider),
+            );
+        });
+        let mut paths = vec![PathBuf::from("今回.txt")];
+        apply_discovery_batch(
+            &source,
+            &mut paths,
+            ReadingSink::Tickets(&ticket_tx, &shared),
+            None,
+        )
+        .expect("original registration");
+        source
+            .set_state(SourceState::Ready)
+            .expect("discovery ready");
+        shared.publish_discovery_ready(1, DiscoveryStats::default());
+        drop(ticket_tx);
+        reading_worker.join().expect("reading task");
+        assert!(matches!(
+            shared.lock().reading.status,
+            ReadingStatus::Failed(_)
+        ));
+        shared.observe_input("今回");
+        assert!(shared.render("今回").contains("injected analysis failure"));
+        let revision = engine.set_query("今回").expect("literal query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision
+                    && snapshot
+                        .results()
+                        .iter()
+                        .any(|result| result.field_value(STEM_FIELD, 0) == Some("今回"))
+                    && snapshot
+                        .representation_states()
+                        .iter()
+                        .any(|(_, state)| matches!(state, RepresentationState::Failed { .. }))
+            })
+        });
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn saturated_reading_queue_keeps_discovery_moving_and_drains_every_ticket() {
+        const FILE_COUNT: usize = 1_030;
+        let root = temporary_directory("reading-queue-saturation");
+        for number in 0..FILE_COUNT {
+            fs::write(root.join(format!("今回-{number:04}.txt")), []).expect("fixture file");
+        }
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let shared = Arc::new(Shared::new());
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = HeldReadingProvider {
+            identity: ProviderIdentity::new("held-reading-fixture", "v1", 1)
+                .expect("provider identity"),
+            release: Arc::clone(&release),
+            calls: Arc::clone(&calls),
+        };
+        let (ticket_tx, ticket_rx) = mpsc::channel();
+        let (repaint_tx, _repaint_rx) = mpsc::sync_channel(8);
+        let reading_source = source.clone();
+        let reading_shared = Arc::clone(&shared);
+        let reading_worker = thread::spawn(move || {
+            run_reading_tickets(
+                reading_source,
+                reading_shared,
+                ticket_rx,
+                repaint_tx,
+                || Ok(provider),
+            );
+        });
+        let discovery_source = source.clone();
+        let discovery_shared = Arc::clone(&shared);
+        let discovery_root = root.clone();
+        let discovery_worker = thread::spawn(move || {
+            discover_files_with_tickets(
+                discovery_root,
+                discovery_source,
+                discovery_shared,
+                ticket_tx,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = shared.lock();
+            let discovery_ready = matches!(state.discovery.status, DiscoveryStatus::Ready)
+                && state.discovery.indexed == FILE_COUNT;
+            let backlog = state.reading.unadmitted;
+            drop(state);
+            let provider_running = calls.load(std::sync::atomic::Ordering::Acquire) > 0;
+            let queue_filled = engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.representation_states().iter().any(|(_, status)| {
+                    matches!(status, RepresentationState::Building { pending, .. } if *pending >= 1_024)
+                })
+            });
+            if discovery_ready && provider_running && queue_filled && backlog > 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "discovery did not finish ahead of the held reading queue"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        discovery_worker
+            .join()
+            .expect("discovery task")
+            .expect("discovery has no queue admission wait");
+        let revision = engine.set_query("今回-1029").expect("raw stem query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision
+                    && snapshot
+                        .results()
+                        .iter()
+                        .any(|result| result.field_value(STEM_FIELD, 0) == Some("今回-1029"))
+            })
+        });
+        let (lock, signal) = &*release;
+        *lock.lock().expect("release gate lock") = true;
+        signal.notify_all();
+        reading_worker.join().expect("reading task");
+        // The engine invokes the provider for stem, name and path on each job.
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Acquire),
+            3 * FILE_COUNT
+        );
+        assert_eq!(shared.lock().reading.unadmitted, 0);
+        assert!(matches!(shared.lock().reading.status, ReadingStatus::Ready));
+        engine.shutdown().expect("shutdown");
+        fs::remove_dir_all(root).expect("remove fixture directory");
+    }
+
+    #[test]
+    fn stopping_the_cli_discards_unstarted_reading_jobs_after_the_active_provider_returns() {
+        const FILE_COUNT: usize = 200;
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let shared = Arc::new(Shared::new());
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = HeldReadingProvider {
+            identity: ProviderIdentity::new("cancel-reading-fixture", "v1", 1)
+                .expect("provider identity"),
+            release: Arc::clone(&release),
+            calls: Arc::clone(&calls),
+        };
+        let (ticket_tx, ticket_rx) = mpsc::channel();
+        let (repaint_tx, _repaint_rx) = mpsc::sync_channel(8);
+        let reading_source = source.clone();
+        let reading_shared = Arc::clone(&shared);
+        let reading_worker = thread::spawn(move || {
+            run_reading_tickets(
+                reading_source,
+                reading_shared,
+                ticket_rx,
+                repaint_tx,
+                || Ok(provider),
+            );
+        });
+        let mut paths = (0..FILE_COUNT)
+            .map(|number| PathBuf::from(format!("今回-{number:04}.txt")))
+            .collect::<Vec<_>>();
+        apply_discovery_batch(
+            &source,
+            &mut paths,
+            ReadingSink::Tickets(&ticket_tx, &shared),
+            None,
+        )
+        .expect("register files and tickets");
+        wait_until(|| {
+            calls.load(std::sync::atomic::Ordering::Acquire) == 1
+                && shared.lock().reading.unadmitted == 0
+        });
+        let started = Instant::now();
+        shared.stop();
+        thread::sleep(Duration::from_millis(30));
+        let (lock, signal) = &*release;
+        *lock.lock().expect("release gate lock") = true;
+        signal.notify_all();
+        drop(ticket_tx);
+        reading_worker.join().expect("reading task");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.representation_states().iter().any(|(_, state)| {
+                    matches!(state, RepresentationState::Failed { detail, .. } if detail.contains("cancelled"))
+                })
+            })
+        });
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn stopping_during_full_queue_admission_does_not_wait_for_every_ticket() {
+        const FILE_COUNT: usize = 1_030;
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let shared = Arc::new(Shared::new());
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = HeldReadingProvider {
+            identity: ProviderIdentity::new("full-queue-cancel-fixture", "v1", 1)
+                .expect("provider identity"),
+            release: Arc::clone(&release),
+            calls: Arc::clone(&calls),
+        };
+        let (ticket_tx, ticket_rx) = mpsc::channel();
+        let (repaint_tx, _repaint_rx) = mpsc::sync_channel(8);
+        let reading_source = source.clone();
+        let reading_shared = Arc::clone(&shared);
+        let reading_worker = thread::spawn(move || {
+            run_reading_tickets(
+                reading_source,
+                reading_shared,
+                ticket_rx,
+                repaint_tx,
+                || Ok(provider),
+            );
+        });
+        let mut paths = (0..FILE_COUNT)
+            .map(|number| PathBuf::from(format!("今回-{number:04}.txt")))
+            .collect::<Vec<_>>();
+        apply_discovery_batch(
+            &source,
+            &mut paths,
+            ReadingSink::Tickets(&ticket_tx, &shared),
+            None,
+        )
+        .expect("register tickets without waiting for provider");
+        wait_until(|| {
+            calls.load(std::sync::atomic::Ordering::Acquire) == 1
+                && shared.lock().reading.unadmitted > 0
+                && engine.latest_snapshot().is_ok_and(|snapshot| {
+                    snapshot.representation_states().iter().any(|(_, state)| {
+                        matches!(state, RepresentationState::Building { pending, .. } if *pending >= 1_024)
+                    })
+                })
+        });
+        let started = Instant::now();
+        shared.stop();
+        thread::sleep(Duration::from_millis(30));
+        let (lock, signal) = &*release;
+        *lock.lock().expect("release gate lock") = true;
+        signal.notify_all();
+        drop(ticket_tx);
+        reading_worker.join().expect("reading task");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
     fn completed_discovery_keeps_search_live_until_reading_arrives() {
         let expander = StaticExpander::new().with("konkai", "こんかい", InterpretationKind::Kana);
         let engine = Engine::new(cli_engine_config(), expander).expect("engine");
@@ -2248,6 +3125,7 @@ mod tests {
 
         let shared = Arc::new(Shared::new());
         shared.publish_discovery_ready(1, DiscoveryStats::default());
+        shared.publish_reading_active();
         let worker_engine = engine.clone();
         let worker_shared = Arc::clone(&shared);
         let (repaint_tx, _repaint_rx) = mpsc::sync_channel(1);
@@ -2292,7 +3170,7 @@ mod tests {
         let provider = reading::JapaneseReadingProvider::new().expect("IPADIC");
         let queue = EnrichmentQueue::new(source.clone(), provider).expect("reading worker");
         let mut paths = vec![PathBuf::from("今回.txt")];
-        apply_discovery_batch(&source, &mut paths, Some(&queue), None)
+        apply_discovery_batch(&source, &mut paths, ReadingSink::Queue(&queue), None)
             .expect("original and ticket");
         assert!(queue.flush(Duration::from_secs(2)).expect("reading flush"));
         source
@@ -2516,7 +3394,8 @@ mod tests {
         let engine = Engine::new(EngineConfig::default(), LiteralOnly).expect("engine");
         let source = engine.create_source(SOURCE_ID).expect("source");
         let mut native = paths;
-        apply_discovery_batch(&source, &mut native, None, None).expect("register native names");
+        apply_discovery_batch(&source, &mut native, ReadingSink::None, None)
+            .expect("register native names");
         let revision = engine.set_query("name").expect("query");
         wait_until(|| {
             engine.latest_snapshot().is_ok_and(|snapshot| {

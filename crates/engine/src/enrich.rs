@@ -27,6 +27,8 @@ pub const ENRICHMENT_QUEUE_CAPACITY: usize = 1_024;
 const MAX_REPRESENTATIONS_PER_ITEM: usize = 8;
 const ADMISSION_FAILURE_DETAIL: &str =
     "representation queue rejected at least one item; completeness cannot be verified";
+const CANCELLED_DETAIL: &str = "representation jobs were cancelled before completion";
+const ADMISSION_WAIT_SLICE: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Error)]
 pub enum EnrichmentError {
@@ -36,6 +38,8 @@ pub enum EnrichmentError {
     QueueFull,
     #[error("representation queue is closed")]
     Closed,
+    #[error("representation queue admission was cancelled")]
+    Cancelled,
     #[error("enrichment ticket item ID does not match its original item or source")]
     WrongItemId,
     #[error("enrichment worker failed: {0}")]
@@ -73,6 +77,13 @@ enum Message {
     Barrier(Sender<()>),
 }
 
+struct WorkerState {
+    pending: Arc<AtomicUsize>,
+    admission_failed: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    state_gate: Arc<Mutex<()>>,
+}
+
 /// A single provider worker with a bounded, dedicated queue.
 ///
 /// `publish_original` commits the unmodified candidate through the normal
@@ -84,10 +95,11 @@ pub struct EnrichmentQueue {
     provider: ProviderIdentity,
     pending: Arc<AtomicUsize>,
     admission_failed: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
     /// Serializes queue admission with worker completion state publication.
     state_gate: Arc<Mutex<()>>,
     sender: Mutex<Option<Sender<Message>>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<JoinHandle<RepresentationState>>>,
 }
 
 impl std::fmt::Debug for EnrichmentQueue {
@@ -117,11 +129,15 @@ impl EnrichmentQueue {
         let worker_source = source.clone();
         let worker_identity = identity.clone();
         let pending = Arc::new(AtomicUsize::new(0));
-        let worker_pending = Arc::clone(&pending);
         let admission_failed = Arc::new(AtomicBool::new(false));
-        let worker_admission_failed = Arc::clone(&admission_failed);
+        let cancelled = Arc::new(AtomicBool::new(false));
         let state_gate = Arc::new(Mutex::new(()));
-        let worker_state_gate = Arc::clone(&state_gate);
+        let worker_state = WorkerState {
+            pending: Arc::clone(&pending),
+            admission_failed: Arc::clone(&admission_failed),
+            cancelled: Arc::clone(&cancelled),
+            state_gate: Arc::clone(&state_gate),
+        };
         let provider: Arc<dyn RepresentationProvider> = Arc::new(provider);
         let worker = thread::Builder::new()
             .name("kasane-representation-provider".to_owned())
@@ -131,10 +147,8 @@ impl EnrichmentQueue {
                     worker_source,
                     provider,
                     worker_identity,
-                    worker_pending,
-                    worker_admission_failed,
-                    worker_state_gate,
-                );
+                    worker_state,
+                )
             })
             .map_err(|error| {
                 let _ = source.set_representation_state_if_provider(
@@ -152,6 +166,7 @@ impl EnrichmentQueue {
             provider: identity,
             pending,
             admission_failed,
+            cancelled,
             state_gate,
             sender: Mutex::new(Some(sender)),
             worker: Mutex::new(Some(worker)),
@@ -257,8 +272,38 @@ impl EnrichmentQueue {
         revision: ItemRevision,
         epoch: ProducerEpoch,
     ) -> Result<(), EnrichmentError> {
+        self.enqueue_registered_blocking_owned(item.clone(), id, revision, epoch)
+    }
+
+    /// Admit an already registered original using an owned item. The caller
+    /// can rebuild the item from a compact ticket without cloning it again
+    /// before the bounded provider queue takes ownership.
+    pub fn enqueue_registered_blocking_owned(
+        &self,
+        item: Item,
+        id: ItemId,
+        revision: ItemRevision,
+        epoch: ProducerEpoch,
+    ) -> Result<(), EnrichmentError> {
+        self.enqueue_registered_interruptible_owned(item, id, revision, epoch, || false)
+    }
+
+    /// Admit an owned ticket while periodically checking whether its caller
+    /// has stopped. Queued jobs already accepted are handled by
+    /// [`Self::cancel_shutdown`] when a CLI session exits.
+    pub fn enqueue_registered_interruptible_owned(
+        &self,
+        item: Item,
+        id: ItemId,
+        revision: ItemRevision,
+        epoch: ProducerEpoch,
+        mut should_stop: impl FnMut() -> bool,
+    ) -> Result<(), EnrichmentError> {
         if id.source() != self.source.id() || id.key() != item.key() {
             return Err(EnrichmentError::WrongItemId);
+        }
+        if should_stop() || self.cancelled.load(Ordering::Acquire) {
+            return Err(EnrichmentError::Cancelled);
         }
         let guard = self
             .sender
@@ -290,20 +335,52 @@ impl EnrichmentQueue {
         // Other jobs may finish while this send waits for capacity. The pending
         // count keeps the source in Building until this job is processed.
         drop(state_guard);
-        match sender.send(Message::Enrich(Job {
-            item: item.clone(),
+        let mut message = Message::Enrich(Job {
+            item,
             id,
             revision,
             epoch,
-        })) {
-            Ok(()) => Ok(()),
-            Err(_) => {
+        });
+        loop {
+            if should_stop() || self.cancelled.load(Ordering::Acquire) {
+                self.cancelled.store(true, Ordering::Release);
                 let _state_guard = self.state_gate.lock().map_err(|_| {
                     EnrichmentError::Worker("queue state lock is poisoned".to_owned())
                 })?;
-                self.mark_admission_failed_locked(epoch);
-                self.pending.fetch_sub(1, Ordering::AcqRel);
-                Err(EnrichmentError::Closed)
+                let remaining = self
+                    .pending
+                    .fetch_sub(1, Ordering::AcqRel)
+                    .saturating_sub(1);
+                let _ = self.source.set_representation_state_if_provider(
+                    epoch,
+                    &self.provider,
+                    if remaining == 0 {
+                        RepresentationState::Failed {
+                            generation: self.provider.generation(),
+                            detail: CANCELLED_DETAIL.to_owned(),
+                        }
+                    } else {
+                        pending_state(
+                            self.provider.generation(),
+                            0,
+                            remaining,
+                            &self.admission_failed,
+                        )
+                    },
+                );
+                return Err(EnrichmentError::Cancelled);
+            }
+            match sender.send_timeout(message, ADMISSION_WAIT_SLICE) {
+                Ok(()) => return Ok(()),
+                Err(SendTimeoutError::Timeout(returned)) => message = returned,
+                Err(SendTimeoutError::Disconnected(_)) => {
+                    let _state_guard = self.state_gate.lock().map_err(|_| {
+                        EnrichmentError::Worker("queue state lock is poisoned".to_owned())
+                    })?;
+                    self.mark_admission_failed_locked(epoch);
+                    self.pending.fetch_sub(1, Ordering::AcqRel);
+                    return Err(EnrichmentError::Closed);
+                }
             }
         }
     }
@@ -335,6 +412,13 @@ impl EnrichmentQueue {
 
     /// Close the queue and join its dedicated worker. Call before engine shutdown.
     pub fn shutdown(self) -> Result<(), EnrichmentError> {
+        self.shutdown_report().map(|_| ())
+    }
+
+    /// Return the final reading state after every admitted job has finished.
+    /// A provider failure is reported as `RepresentationState::Failed` while
+    /// original fields remain available in the source.
+    pub fn shutdown_report(self) -> Result<RepresentationState, EnrichmentError> {
         self.close_sender()?;
         let worker = self
             .worker
@@ -342,11 +426,21 @@ impl EnrichmentQueue {
             .map_err(|_| EnrichmentError::Worker("worker lock is poisoned".to_owned()))?
             .take();
         if let Some(worker) = worker {
-            worker.join().map_err(|_| {
-                EnrichmentError::Worker("representation worker panicked".to_owned())
-            })?;
+            return worker
+                .join()
+                .map_err(|_| EnrichmentError::Worker("representation worker panicked".to_owned()));
         }
-        Ok(())
+        Err(EnrichmentError::Worker(
+            "representation worker was missing".to_owned(),
+        ))
+    }
+
+    /// Stop future provider analysis for jobs not yet started, then close and
+    /// join the queue. A provider call already in progress must return before
+    /// this join can finish.
+    pub fn cancel_shutdown(self) -> Result<(), EnrichmentError> {
+        self.cancelled.store(true, Ordering::Release);
+        self.shutdown()
     }
 
     fn close_sender(&self) -> Result<(), EnrichmentError> {
@@ -387,10 +481,14 @@ fn work_loop(
     source: Source,
     provider: Arc<dyn RepresentationProvider>,
     identity: ProviderIdentity,
-    pending: Arc<AtomicUsize>,
-    admission_failed: Arc<AtomicBool>,
-    state_gate: Arc<Mutex<()>>,
-) {
+    worker_state: WorkerState,
+) -> RepresentationState {
+    let WorkerState {
+        pending,
+        admission_failed,
+        cancelled,
+        state_gate,
+    } = worker_state;
     let generation = identity.generation();
     let mut state_epoch = source.producer().epoch();
     let mut completed = 0_usize;
@@ -402,6 +500,15 @@ fn work_loop(
             }
             Message::Enrich(job) => {
                 state_epoch = job.epoch;
+                if cancelled.load(Ordering::Acquire) {
+                    // The queue is closing. No result from these jobs will be
+                    // published, so account for them without a writer request
+                    // per skipped item. The final Failed state is published
+                    // once after the receiver is drained.
+                    completed = completed.saturating_add(1);
+                    pending.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
                 {
                     let _guard = state_gate.lock().unwrap_or_else(|error| error.into_inner());
                     let _ = source.set_representation_state_if_provider(
@@ -415,9 +522,13 @@ fn work_loop(
                         ),
                     );
                 }
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    process_job(&source, provider.as_ref(), &identity, job)
-                }));
+                let result = if cancelled.load(Ordering::Acquire) {
+                    Ok(Ok(false))
+                } else {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        process_job(&source, provider.as_ref(), &identity, job, &cancelled)
+                    }))
+                };
                 match result {
                     Ok(Ok(_accepted)) => {}
                     Ok(Err(error)) => {
@@ -431,7 +542,7 @@ fn work_loop(
                 let _guard = state_gate.lock().unwrap_or_else(|error| error.into_inner());
                 let remaining = pending.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
                 let state = if remaining == 0 {
-                    final_state(generation, &first_error, &admission_failed)
+                    final_state(generation, &first_error, &admission_failed, &cancelled)
                 } else {
                     pending_state(generation, completed, remaining, &admission_failed)
                 };
@@ -440,14 +551,16 @@ fn work_loop(
         }
     }
     let _guard = state_gate.lock().unwrap_or_else(|error| error.into_inner());
-    let state = final_state(generation, &first_error, &admission_failed);
-    let _ = source.set_representation_state_if_provider(state_epoch, &identity, state);
+    let state = final_state(generation, &first_error, &admission_failed, &cancelled);
+    let _ = source.set_representation_state_if_provider(state_epoch, &identity, state.clone());
+    state
 }
 
 fn final_state(
     generation: u64,
     first_error: &Option<String>,
     admission_failed: &AtomicBool,
+    cancelled: &AtomicBool,
 ) -> RepresentationState {
     if let Some(detail) = first_error {
         return RepresentationState::Failed {
@@ -459,6 +572,12 @@ fn final_state(
         return RepresentationState::Failed {
             generation,
             detail: ADMISSION_FAILURE_DETAIL.to_owned(),
+        };
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return RepresentationState::Failed {
+            generation,
+            detail: CANCELLED_DETAIL.to_owned(),
         };
     }
     RepresentationState::Ready { generation }
@@ -488,11 +607,15 @@ fn process_job(
     provider: &dyn RepresentationProvider,
     identity: &ProviderIdentity,
     job: Job,
+    cancelled: &AtomicBool,
 ) -> Result<bool, WorkError> {
     let mut output = Vec::new();
     let remaining = MAX_REPRESENTATIONS_PER_ITEM.saturating_sub(job.item.representations().len());
     for field in job.item.fields() {
         for (value_index, text) in field.values().iter().enumerate() {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             let candidate = CandidateText::for_item(&job.id, field.id(), value_index, text);
             let representations = provider.representations(candidate)?;
             if representations.len() > remaining.saturating_sub(output.len()) {
@@ -508,6 +631,9 @@ fn process_job(
         }
     }
     if output.is_empty() {
+        return Ok(false);
+    }
+    if cancelled.load(Ordering::Acquire) {
         return Ok(false);
     }
     source

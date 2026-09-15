@@ -514,6 +514,19 @@ impl Engine {
         })
     }
 
+    /// Validate a group of revision tickets in one writer request so a
+    /// reading dispatcher does not wait on the coordinator once per item.
+    pub fn validate_items(
+        &self,
+        tickets: &[(&ItemId, ItemRevision)],
+    ) -> Result<Vec<bool>, EngineError> {
+        let items = tickets
+            .iter()
+            .map(|(id, revision)| ((*id).clone(), *revision))
+            .collect();
+        self.request(|reply| Command::ValidateBatch { items, reply })
+    }
+
     pub fn shutdown(&self) -> Result<(), EngineError> {
         if self.inner.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -712,6 +725,42 @@ impl Source {
                 batch,
                 reply,
             })
+    }
+
+    /// Check a compact reading ticket before rebuilding or analyzing its
+    /// original fields. The conditional representation upsert still performs
+    /// the final revision/epoch check after provider work finishes.
+    pub fn validate_registered_ticket(
+        &self,
+        id: &ItemId,
+        revision: ItemRevision,
+        epoch: ProducerEpoch,
+    ) -> Result<bool, EngineError> {
+        if id.source() != self.id() || self.producer().epoch() != epoch {
+            return Ok(false);
+        }
+        self.engine.validate_item(id, revision)
+    }
+
+    /// Check a batch of reading tickets before provider analysis. A later
+    /// conditional upsert still rejects any item changed after this check.
+    pub fn validate_registered_tickets(
+        &self,
+        tickets: &[(&ItemId, ItemRevision, ProducerEpoch)],
+    ) -> Result<Vec<bool>, EngineError> {
+        let pairs = tickets
+            .iter()
+            .map(|(id, revision, _)| (*id, *revision))
+            .collect::<Vec<_>>();
+        let revisions_current = self.engine.validate_items(&pairs)?;
+        let epoch = self.producer().epoch();
+        Ok(tickets
+            .iter()
+            .zip(revisions_current)
+            .map(|((id, _, ticket_epoch), current)| {
+                current && id.source() == self.id() && *ticket_epoch == epoch
+            })
+            .collect())
     }
 
     pub fn set_state(&self, state: SourceState) -> Result<StoreRevision, EngineError> {
@@ -1040,6 +1089,10 @@ enum Command {
         id: ItemId,
         revision: ItemRevision,
         reply: Reply<bool>,
+    },
+    ValidateBatch {
+        items: Vec<(ItemId, ItemRevision)>,
+        reply: Reply<Vec<bool>>,
     },
 }
 
@@ -1685,6 +1738,13 @@ impl Coordinator {
                 reply,
             } => {
                 let _ = reply.send(Ok(self.store.validate(&id, revision)));
+            }
+            Command::ValidateBatch { items, reply } => {
+                let current = items
+                    .iter()
+                    .map(|(id, revision)| self.store.validate(id, *revision))
+                    .collect();
+                let _ = reply.send(Ok(current));
             }
         }
     }

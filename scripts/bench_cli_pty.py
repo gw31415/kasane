@@ -84,6 +84,7 @@ def summarize_phase_trace(path):
     phase_totals = {}
     final_phase_totals = {}
     global_phase_totals = {}
+    global_phase_first_at = {}
     for event in events:
         phase = event["phase"]
         phase_totals[phase] = phase_totals.get(phase, 0) + event["duration_us"]
@@ -91,6 +92,7 @@ def summarize_phase_trace(path):
             final_phase_totals[phase] = final_phase_totals.get(phase, 0) + event["duration_us"]
         if event["generation"] == 0:
             global_phase_totals[phase] = global_phase_totals.get(phase, 0) + event["duration_us"]
+            global_phase_first_at[phase] = min(global_phase_first_at.get(phase, event["at_us"]), event["at_us"])
     final_events = [event for event in events if event["generation"] == final_generation]
     snapshot_counts = {}
     for phase in ("snapshot_known", "snapshot_evaluated", "snapshot_matched", "reading_pending"):
@@ -198,9 +200,20 @@ def summarize_phase_trace(path):
         "cli_phase_total_us": phase_totals,
         "cli_final_generation_phase_total_us": final_phase_totals,
         "cli_global_phase_total_us": global_phase_totals,
+        "cli_global_phase_first_at_us": global_phase_first_at,
         "cli_final_snapshot_counts": snapshot_counts,
         "cli_peak_reading_pending": max(
             (event["count"] for event in events if event["phase"] == "reading_pending"),
+            default=0,
+        ),
+        "cli_peak_reading_ticket_bytes_lower_bound": max(
+            (event["count"] for event in events
+             if event["phase"] == "reading_ticket_backlog_bytes_lower_bound"),
+            default=0,
+        ),
+        "cli_final_reading_ticket_peak_bytes_lower_bound": max(
+            (event["count"] for event in events
+             if event["phase"] == "reading_ticket_peak_bytes_lower_bound"),
             default=0,
         ),
         "cli_target_tracking": header.get("target_tracking", False),
