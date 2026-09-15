@@ -33,6 +33,34 @@ count spans the query generation. A 1,000-item, one-sample release smoke run
 on 2026-09-15 emitted these fields and validated equal final Top-K in both
 modes; it is not a performance baseline or percentile estimate.
 
+For on-demand memory accounting, set `KASANE_BENCH_MEMORY=1`. This emits
+`type=memory` rows after ingest, after search, and at each event-replay
+checkpoint. The normal timing run leaves the setting off, since walking every
+candidate and index posting would perturb later measurements. The public
+`Engine::memory_diagnostics()` API counts known retained payload: candidate
+keys, original and derived `String` capacities, normalized `PreparedChar`
+capacities (including source ranges), origin spans, corpus headers, index
+tracking/key/posting payload, cache entry payload, queued-job headers, the
+latest Snapshot payload, and dictionary payload when the expander can report
+it. The count does not duplicate candidates held by `Arc` in the cache or
+Snapshot. It is a **lower bound**, not an allocated-heap or RSS measurement:
+BTree node overhead, allocator metadata/rounding, old Snapshots held by
+clients, in-flight worker scratch and channels, and RustMigemo's private
+dictionary structures are not counted. A `null` dictionary value means
+unknown; literal-only reports zero.
+
+In separate one-sample Apple M3/macOS release processes at 100,000 base
+items, the post-ingest counted payload was 174.41 MB for full scan and
+215.81 MB for indexed. Indexed tracking, posting IDs, and key capacities
+accounted for 33.80 MB, 6.80 MB, and 0.80 MB respectively. The corresponding
+whole-process RSS observations were 204,640 KiB and 333,824 KiB; their
+difference cannot be assigned entirely to the index. After an Atomic
+replacement left one candidate, indexed tracking still counted 4.72 MB,
+while RSS stayed high. These are single observations, not cold/warm or peak
+percentiles. Reproduce them independently with `KASANE_BENCH_SIZES=100000`,
+`KASANE_BENCH_SAMPLES=1`, `KASANE_BENCH_SCENARIOS=search,replay`, and
+`KASANE_BENCH_MODES=full` or `indexed` in separate processes.
+
 The CLI also has an external PTY replay harness. It creates only temporary
 fixture files, launches the unchanged interactive CLI with a controlling
 terminal, and times the first PTY output containing the full prompt and target
@@ -93,6 +121,24 @@ target. `reading_arrival` registers a Han stem without a reading, verifies that
 the active query completes without it, then registers a versioned romaji
 reading and measures its acknowledgment and visibility under the same query.
 Both scenarios compare final `(ItemId, Score)` across modes.
+
+`event_replay` keeps one active literal query while it rapidly submits input
+prefixes, registers an original name, adds a real `jikkou` reading for `実行`,
+switches reading providers, rejects the old provider's late output, adds the
+new provider's reading, deletes the item, stages and commits an Atomic source
+replacement, and rejects a pre-replacement producer and deleted reading.
+It then replaces the dictionary expander, checks that both the query revision
+and dictionary generation advance, and submits an absent query to check that
+the old result does not resurface. Each of its eleven checkpoints asserts the
+exact candidate IDs, complete coverage, and empty limitations. Sample records
+include acknowledgment and observed-complete visibility time, query/store/
+index/dictionary versions, final result count, and process RSS. Mode
+validation compares `(ItemId, Score)` at **every** checkpoint. A one-sample
+release run with the other scenarios at 10,000 base items passed all 21
+full-scan/indexed Top-K comparisons, including eleven replay checkpoints.
+This is controlled, sequential engine replay with manually supplied reading;
+it does not measure a filesystem watcher, a busy reading queue, or the CLI's
+screen hardware.
 
 For a 10,000-base-item, three-sample release run of `sparse_mixed`, all 18
 per-task mode comparisons had equal final Top-K. For `konkai`, the observed

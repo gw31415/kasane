@@ -5,10 +5,11 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::model::{
-    Batch, FieldId, Item, ItemId, ItemRevision, Mutation, Normalization, ProducerEpoch,
-    ReplaceMode, RepresentationState, SourceId, SourceState, StoreLimits, StoreRevision,
+    Batch, FieldId, Item, ItemId, ItemRevision, MemoryDiagnostics, Mutation, Normalization,
+    ProducerEpoch, ReplaceMode, RepresentationState, SourceId, SourceState, StoreLimits,
+    StoreRevision,
 };
-use crate::normalize::{PreparedText, prepare};
+use crate::normalize::{PreparedChar, PreparedText, prepare};
 use crate::representation::{
     CandidateText, OriginSpan, ProviderIdentity, RepresentationKind, RepresentationLimits,
 };
@@ -822,6 +823,48 @@ impl Store {
         self.items.len()
     }
 
+    /// Known retained payloads only. `Arc` candidates shared with other
+    /// structures and Atomic staging are counted once by allocation identity.
+    pub(crate) fn memory_diagnostics(&self) -> MemoryDiagnostics {
+        let mut memory = MemoryDiagnostics {
+            corpus_items: self.items.len(),
+            corpus_header_payload_bytes: std::mem::size_of::<Self>()
+                + self.sources.len() * std::mem::size_of::<(SourceId, SourceRecord)>()
+                + self.items.len() * std::mem::size_of::<(ItemId, Arc<PreparedItem>)>(),
+            ..MemoryDiagnostics::default()
+        };
+        let mut counted = BTreeSet::<usize>::new();
+        for item in self.items.values() {
+            if counted.insert(Arc::as_ptr(item) as usize) {
+                add_prepared_item_memory(item, &mut memory);
+            }
+        }
+        for (id, source) in &self.sources {
+            memory.item_key_payload_bytes += id.as_str().len();
+            if let SourceState::Failed(detail) = &source.state {
+                memory.corpus_header_payload_bytes += detail.capacity();
+            }
+            if let RepresentationState::Failed { detail, .. } = &source.representation_state {
+                memory.corpus_header_payload_bytes += detail.capacity();
+            }
+            if let Some(provider) = &source.representation_provider {
+                memory.corpus_header_payload_bytes +=
+                    provider.name().len() + provider.version().len();
+            }
+            if let Some(replacement) = &source.replacement {
+                memory.staged_items += replacement.staging.len();
+                memory.corpus_header_payload_bytes +=
+                    replacement.staging.len() * std::mem::size_of::<(ItemId, Arc<PreparedItem>)>();
+                for item in replacement.staging.values() {
+                    if counted.insert(Arc::as_ptr(item) as usize) {
+                        add_prepared_item_memory(item, &mut memory);
+                    }
+                }
+            }
+        }
+        memory
+    }
+
     pub fn revision(&self) -> StoreRevision {
         StoreRevision::new(self.store_revision)
     }
@@ -936,6 +979,29 @@ impl Store {
     fn bump_store_revision(&mut self) -> StoreRevision {
         self.store_revision = self.store_revision.wrapping_add(1);
         StoreRevision::new(self.store_revision)
+    }
+}
+
+fn add_prepared_item_memory(item: &PreparedItem, memory: &mut MemoryDiagnostics) {
+    memory.item_key_payload_bytes += item.id.key().as_encoded_bytes().len();
+    memory.corpus_header_payload_bytes += std::mem::size_of::<PreparedItem>()
+        + item.fields.capacity() * std::mem::size_of::<PreparedField>()
+        + item.representations.capacity() * std::mem::size_of::<PreparedRepresentation>();
+    for field in &item.fields {
+        memory.corpus_header_payload_bytes +=
+            field.id.as_str().len() + field.values.capacity() * std::mem::size_of::<PreparedText>();
+        for value in &field.values {
+            memory.original_text_capacity_bytes += value.original.capacity();
+            memory.prepared_char_capacity_bytes +=
+                value.chars.capacity() * std::mem::size_of::<PreparedChar>();
+        }
+    }
+    for representation in &item.representations {
+        memory.derived_text_capacity_bytes += representation.text.original.capacity();
+        memory.prepared_char_capacity_bytes +=
+            representation.text.chars.capacity() * std::mem::size_of::<PreparedChar>();
+        memory.origin_span_capacity_bytes +=
+            representation.origins.capacity() * std::mem::size_of::<OriginSpan>();
     }
 }
 

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::model::ItemId;
+use crate::model::{ItemId, MemoryDiagnostics};
 use crate::normalize::Boundary;
 use crate::query::QueryProgram;
 use crate::representation::RepresentationKind;
@@ -65,6 +65,35 @@ impl CandidateIndex {
 
     pub(crate) const fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn add_memory_diagnostics(&self, memory: &mut MemoryDiagnostics) {
+        memory.index_tracking_payload_bytes += std::mem::size_of::<Self>()
+            + self.entries.len() * std::mem::size_of::<(ItemId, IndexedEntry)>()
+            + self.slots.capacity() * std::mem::size_of::<Option<ItemId>>()
+            + self.free_slots.capacity() * std::mem::size_of::<u32>();
+        for entry in self.entries.values() {
+            memory.index_tracking_payload_bytes += entry.characters.len()
+                * std::mem::size_of::<char>()
+                + entry.bigrams.len() * std::mem::size_of::<[char; 2]>()
+                + entry.trigrams.len() * std::mem::size_of::<[char; 3]>();
+            for keys in [
+                &entry.original_stems,
+                &entry.normalized_stems,
+                &entry.boundary_signatures,
+                &entry.consonant_signatures,
+            ] {
+                memory.index_tracking_payload_bytes += keys.len() * std::mem::size_of::<String>();
+                memory.index_key_capacity_bytes += keys.iter().map(String::capacity).sum::<usize>();
+            }
+        }
+        add_posting_memory(&self.characters, memory, |_| 0);
+        add_posting_memory(&self.original_stems, memory, String::capacity);
+        add_posting_memory(&self.normalized_stems, memory, String::capacity);
+        add_posting_memory(&self.boundary_signatures, memory, String::capacity);
+        add_posting_memory(&self.consonant_signatures, memory, String::capacity);
+        add_posting_memory(&self.bigrams, memory, |_| 0);
+        add_posting_memory(&self.trigrams, memory, |_| 0);
     }
 
     /// Keep postings synchronized with visible, committed store mutations.
@@ -388,6 +417,20 @@ impl CandidateIndex {
             remove_posting(&mut self.trigrams, &gram, entry.slot);
         }
     }
+}
+
+fn add_posting_memory<K: Ord>(
+    postings: &BTreeMap<K, BTreeSet<u32>>,
+    memory: &mut MemoryDiagnostics,
+    key_capacity: impl Fn(&K) -> usize,
+) {
+    memory.index_tracking_payload_bytes +=
+        postings.len() * std::mem::size_of::<(K, BTreeSet<u32>)>();
+    memory.index_key_capacity_bytes += postings.keys().map(key_capacity).sum::<usize>();
+    memory.index_posting_payload_bytes += postings
+        .values()
+        .map(|ids| ids.len() * std::mem::size_of::<u32>())
+        .sum::<usize>();
 }
 
 fn append(

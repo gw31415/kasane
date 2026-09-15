@@ -16,10 +16,10 @@ use crate::align::{Cancellation, ScoreScratch};
 use crate::index::CandidateIndex;
 use crate::japanese::JapaneseExpander;
 use crate::model::{
-    ApplyAck, Batch, Coverage, EngineConfig, Item, ItemId, ItemRevision, Limitation, ProducerEpoch,
-    QueryRevision, ReplaceMode, RepresentationState, Score, SearchDiagnostics, SearchProfile,
-    SearchResult, SessionId, Snapshot, SnapshotData, SnapshotSequence, SourceId, SourceState,
-    StoreRevision,
+    ApplyAck, Batch, Coverage, EngineConfig, Item, ItemId, ItemRevision, Limitation,
+    MemoryDiagnostics, ProducerEpoch, QueryRevision, ReplaceMode, RepresentationState, Score,
+    SearchDiagnostics, SearchProfile, SearchResult, SessionId, Snapshot, SnapshotData,
+    SnapshotSequence, SourceId, SourceState, StoreRevision,
 };
 use crate::query::{CompileError, QueryCompiler, QueryProgram};
 use crate::rank::{RankError, score_item_cancellable, trace_result_cancellable};
@@ -254,6 +254,12 @@ impl Engine {
             .read()
             .map_err(|_| EngineError::Poisoned)?;
         Ok(Snapshot(Arc::clone(&snapshot)))
+    }
+
+    /// Walks current coordinator structures on demand. This is a retained
+    /// payload lower bound, rather than an RSS or allocator-heap measurement.
+    pub fn memory_diagnostics(&self) -> Result<MemoryDiagnostics, EngineError> {
+        self.request(|reply| Command::MemoryDiagnostics { reply })
     }
 
     pub fn subscribe(&self) -> Result<Subscription, EngineError> {
@@ -686,6 +692,9 @@ impl Subscription {
 }
 
 enum Command {
+    MemoryDiagnostics {
+        reply: Reply<MemoryDiagnostics>,
+    },
     CreateSource {
         id: SourceId,
         reply: Reply<ProducerEpoch>,
@@ -1020,6 +1029,9 @@ impl Coordinator {
 
     fn handle_command(&mut self, command: Command) {
         match command {
+            Command::MemoryDiagnostics { reply } => {
+                let _ = reply.send(self.memory_diagnostics());
+            }
             Command::CreateSource { id, reply } => {
                 let result = self.store.create_source(id).map_err(EngineError::from);
                 if result.is_ok() {
@@ -1354,6 +1366,26 @@ impl Coordinator {
                 let _ = reply.send(Ok(self.store.validate(&id, revision)));
             }
         }
+    }
+
+    fn memory_diagnostics(&self) -> Result<MemoryDiagnostics, EngineError> {
+        let mut memory = self.store.memory_diagnostics();
+        if let Some(index) = &self.index {
+            index.add_memory_diagnostics(&mut memory);
+        }
+        memory.cache_entry_payload_bytes =
+            std::mem::size_of::<BTreeMap<ItemId, CachedEvaluation>>()
+                + self.cache.len() * std::mem::size_of::<(ItemId, CachedEvaluation)>();
+        memory.queued_job_header_capacity_bytes = std::mem::size_of::<VecDeque<WorkerJob>>()
+            + self.job_backlog.capacity() * std::mem::size_of::<WorkerJob>()
+            + self.jobs.len() * std::mem::size_of::<WorkerJob>();
+        memory.latest_snapshot_payload_bytes = self
+            .latest
+            .read()
+            .map_err(|_| EngineError::Poisoned)?
+            .retained_payload_bytes();
+        memory.dictionary_payload_bytes = self.compiler.retained_expander_payload_bytes();
+        Ok(memory)
     }
 
     #[cfg(test)]
@@ -1905,8 +1937,11 @@ mod tests {
     use std::sync::Barrier;
     use std::time::{Duration, Instant};
 
-    use crate::japanese::{Expansion, ExpansionError, StaticExpander};
-    use crate::model::InterpretationKind;
+    use crate::japanese::{Expansion, ExpansionError, LiteralOnly, StaticExpander};
+    use crate::model::{FieldId, InterpretationKind};
+    use crate::representation::{
+        Confidence, OriginSpan, ProviderIdentity, RepresentationInput, RepresentationKind,
+    };
 
     use super::*;
 
@@ -1917,6 +1952,74 @@ mod tests {
         assert_send_sync::<Engine>();
         assert_send_sync::<Source>();
         assert_send_sync::<Producer>();
+    }
+
+    #[test]
+    fn memory_diagnostics_tracks_retained_categories_and_atomic_staging() {
+        let engine = Engine::new_indexed(EngineConfig::default(), LiteralOnly).expect("engine");
+        let source = engine.create_source("memory").expect("source");
+        let provider = ProviderIdentity::new("fixture", "1", 1).expect("identity");
+        source
+            .upsert(Item::new("han").field("stem", "実行").representation(
+                RepresentationInput::new(
+                    RepresentationKind::ReadingRomaji,
+                    "jikkou",
+                    vec![OriginSpan::new(FieldId::new("stem"), 0, 0..6, 0..6)],
+                    provider,
+                    Confidence::CERTAIN,
+                    1,
+                ),
+            ))
+            .expect("original and reading");
+        source.set_state(SourceState::Ready).expect("source ready");
+        let initial = engine.memory_diagnostics().expect("memory after ingest");
+        assert_eq!(initial.corpus_items, 1);
+        assert_eq!(initial.staged_items, 0);
+        assert!(initial.original_text_capacity_bytes > 0);
+        assert!(initial.derived_text_capacity_bytes > 0);
+        assert!(initial.prepared_char_capacity_bytes > 0);
+        assert!(initial.origin_span_capacity_bytes > 0);
+        assert!(initial.index_posting_payload_bytes > 0);
+        assert_eq!(initial.dictionary_payload_bytes, Some(0));
+
+        let replacement = source
+            .begin_replace(ReplaceMode::Atomic)
+            .expect("begin atomic");
+        replacement
+            .upsert(Item::new("new").field("stem", "new"))
+            .expect("stage replacement");
+        let staged = engine.memory_diagnostics().expect("memory while staged");
+        assert_eq!(staged.corpus_items, 1);
+        assert_eq!(staged.staged_items, 1);
+        assert!(staged.original_text_capacity_bytes > initial.original_text_capacity_bytes);
+        replacement.commit().expect("commit replacement");
+        let committed = engine.memory_diagnostics().expect("memory after commit");
+        assert_eq!(committed.corpus_items, 1);
+        assert_eq!(committed.staged_items, 0);
+        assert_eq!(committed.derived_text_capacity_bytes, 0);
+
+        let revision = engine.set_query("new").expect("query");
+        let snapshot = wait_complete(&engine, revision);
+        assert_eq!(snapshot.results().len(), 1);
+        let searched = engine.memory_diagnostics().expect("memory after search");
+        assert!(searched.cache_entry_payload_bytes > committed.cache_entry_payload_bytes);
+        assert!(searched.latest_snapshot_payload_bytes > 0);
+        let dictionary_revision = engine
+            .replace_japanese_expander(StaticExpander::new().with(
+                "new",
+                "新",
+                InterpretationKind::DictionaryExact,
+            ))
+            .expect("replace expander")
+            .expect("active query recompiled");
+        wait_complete(&engine, dictionary_revision);
+        assert!(
+            engine
+                .memory_diagnostics()
+                .expect("dictionary memory")
+                .dictionary_payload_bytes
+                .is_some_and(|bytes| bytes > 0)
+        );
     }
 
     #[derive(Debug, Clone)]

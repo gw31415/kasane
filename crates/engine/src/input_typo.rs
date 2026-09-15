@@ -163,6 +163,12 @@ impl<E: JapaneseExpander> JapaneseExpander for TypoExpanding<E> {
         }
         hash
     }
+
+    fn retained_payload_bytes(&self) -> Option<usize> {
+        self.inner.retained_payload_bytes().map(|bytes| {
+            bytes + std::mem::size_of::<InputTypoCosts>() + std::mem::size_of::<InputTypoLimits>()
+        })
+    }
 }
 
 fn eligible(term: &str, limits: InputTypoLimits) -> bool {

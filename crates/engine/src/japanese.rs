@@ -104,6 +104,12 @@ pub trait JapaneseExpander: Send + Sync + fmt::Debug + 'static {
     fn generation(&self) -> u64 {
         0
     }
+
+    /// Known retained payload bytes, excluding allocator and tree-node
+    /// overhead. `None` means the backend cannot expose its memory layout.
+    fn retained_payload_bytes(&self) -> Option<usize> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -116,6 +122,10 @@ impl JapaneseExpander for LiteralOnly {
         _emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
     ) -> Result<(), ExpansionError> {
         Ok(())
+    }
+
+    fn retained_payload_bytes(&self) -> Option<usize> {
+        Some(0)
     }
 }
 
@@ -196,6 +206,19 @@ impl JapaneseExpander for StaticExpander {
 
     fn generation(&self) -> u64 {
         self.generation
+    }
+
+    fn retained_payload_bytes(&self) -> Option<usize> {
+        let mut bytes = std::mem::size_of::<Self>()
+            + self.entries.len() * std::mem::size_of::<(String, Vec<StaticExpansion>)>();
+        for (key, entries) in &self.entries {
+            bytes += key.capacity() + entries.capacity() * std::mem::size_of::<StaticExpansion>();
+            bytes += entries
+                .iter()
+                .map(|entry| entry.text.capacity())
+                .sum::<usize>();
+        }
+        Some(bytes)
     }
 }
 

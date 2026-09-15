@@ -5,10 +5,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use kasane_engine::{
-    Batch, Confidence, Coverage, Engine, EngineConfig, FieldId, Item, ItemId, LiteralOnly,
-    OriginSpan, ProviderIdentity, QueryCompiler, QueryRevision, RepresentationInput,
-    RepresentationKind, RepresentationState, Score, SearchDiagnostics, Snapshot, Source,
-    SourceState, StoreRevision, Subscription,
+    Batch, Confidence, Coverage, Engine, EngineConfig, FieldId, InterpretationKind, Item, ItemId,
+    LiteralOnly, MemoryDiagnostics, OriginSpan, ProviderIdentity, QueryCompiler, QueryRevision,
+    ReplaceMode, RepresentationInput, RepresentationKind, RepresentationState, Score,
+    SearchDiagnostics, Snapshot, Source, SourceState, StaticExpander, StoreRevision, Subscription,
 };
 
 const SCHEMA: &str = "kasane.runtime-benchmark.v3";
@@ -23,6 +23,7 @@ struct Config {
     timeout: Duration,
     scenarios: BTreeSet<Scenario>,
     modes: BTreeSet<Mode>,
+    memory_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -47,6 +48,7 @@ enum Scenario {
     Batch,
     Sparse,
     ReadingArrival,
+    EventReplay,
 }
 
 impl Scenario {
@@ -57,6 +59,7 @@ impl Scenario {
             Self::Batch => "batch_update_256",
             Self::Sparse => "sparse_mixed",
             Self::ReadingArrival => "reading_arrival",
+            Self::EventReplay => "event_replay",
         }
     }
 }
@@ -108,6 +111,7 @@ struct ModeSamples {
     batch: Vec<BatchMeasurement>,
     sparse: BTreeMap<&'static str, Vec<TaskMeasurement>>,
     reading_arrival: Vec<ArrivalMeasurement>,
+    event_replay: BTreeMap<&'static str, Vec<ReplayCheckpoint>>,
 }
 
 #[derive(Debug)]
@@ -118,6 +122,7 @@ struct ModeOutcome {
     batch: Option<TopK>,
     sparse: Option<Vec<(&'static str, TopK)>>,
     reading_arrival: Option<TopK>,
+    event_replay: Option<Vec<(&'static str, TopK)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -182,6 +187,19 @@ struct ArrivalMeasurement {
     diagnostics: SearchDiagnostics,
 }
 
+#[derive(Debug, Clone)]
+struct ReplayCheckpoint {
+    name: &'static str,
+    ack_us: u128,
+    visible_us: u128,
+    query_revision: QueryRevision,
+    store_revision: StoreRevision,
+    candidate_index_generation: u64,
+    dictionary_generation: u64,
+    final_top_k: TopK,
+    memory: Option<MemoryDiagnostics>,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env()?;
     let stdout = io::stdout();
@@ -223,6 +241,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     fixture.ingest_us,
                     process_rss_kib(),
                 )?;
+                if config.memory_enabled {
+                    emit_memory_sample(
+                        &mut output,
+                        item_count,
+                        top_k,
+                        mode,
+                        sample,
+                        "after_ingest",
+                        fixture.engine.memory_diagnostics()?,
+                        process_rss_kib(),
+                    )?;
+                }
                 let mut outcome = ModeOutcome {
                     mode,
                     search: None,
@@ -230,6 +260,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     batch: None,
                     sparse: None,
                     reading_arrival: None,
+                    event_replay: None,
                 };
 
                 if config.scenarios.contains(&Scenario::Search) {
@@ -250,6 +281,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         process_rss_kib(),
                     )?;
                     mode_samples.search.push(measurement);
+                    if config.memory_enabled {
+                        emit_memory_sample(
+                            &mut output,
+                            item_count,
+                            top_k,
+                            mode,
+                            sample,
+                            "after_search",
+                            fixture.engine.memory_diagnostics()?,
+                            process_rss_kib(),
+                        )?;
+                    }
                 }
 
                 if config.scenarios.contains(&Scenario::Cancel) {
@@ -339,6 +382,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )?;
                     mode_samples.reading_arrival.push(measurement);
                 }
+                if config.scenarios.contains(&Scenario::EventReplay) {
+                    let checkpoints = measure_event_replay(
+                        &fixture.engine,
+                        &fixture.subscription,
+                        &fixture.source,
+                        config.timeout,
+                        config.memory_enabled,
+                    )?;
+                    outcome.event_replay = Some(
+                        checkpoints
+                            .iter()
+                            .map(|checkpoint| (checkpoint.name, checkpoint.final_top_k.clone()))
+                            .collect(),
+                    );
+                    for checkpoint in checkpoints {
+                        emit_replay_sample(
+                            &mut output,
+                            item_count,
+                            top_k,
+                            mode,
+                            sample,
+                            &checkpoint,
+                            process_rss_kib(),
+                        )?;
+                        if let Some(memory) = checkpoint.memory {
+                            emit_memory_sample(
+                                &mut output,
+                                item_count,
+                                top_k,
+                                mode,
+                                sample,
+                                checkpoint.name,
+                                memory,
+                                process_rss_kib(),
+                            )?;
+                        }
+                        mode_samples
+                            .event_replay
+                            .entry(checkpoint.name)
+                            .or_default()
+                            .push(checkpoint);
+                    }
+                }
 
                 output.flush()?;
                 let Fixture {
@@ -392,6 +478,7 @@ impl Config {
             parse_optional_positive_usize("KASANE_BENCH_TIMEOUT_SECS")?.unwrap_or(30);
         let scenarios = parse_scenarios()?;
         let modes = parse_modes()?;
+        let memory_enabled = env_flag("KASANE_BENCH_MEMORY")?;
 
         Ok(Self {
             sizes,
@@ -400,6 +487,7 @@ impl Config {
             timeout: Duration::from_secs(timeout_secs as u64),
             scenarios,
             modes,
+            memory_enabled,
         })
     }
 }
@@ -665,6 +753,369 @@ fn measure_reading_arrival(
     }
 }
 
+fn measure_event_replay(
+    engine: &Engine,
+    subscription: &Subscription,
+    source: &Source,
+    timeout: Duration,
+    memory_enabled: bool,
+) -> Result<Vec<ReplayCheckpoint>, Box<dyn std::error::Error>> {
+    const STEM: &str = "実行";
+    const READING: &str = "jikkou";
+    const HAN_KEY: &str = "replay-han";
+    const EARLY_KEY: &str = "replay-early";
+    const NEW_KEY: &str = "replay-new";
+
+    let mut checkpoints = Vec::new();
+    let initial_revision = engine.latest_snapshot()?.store_revision();
+    let rapid_started = Instant::now();
+    for partial in ["j", "ji", "jik"] {
+        drop(engine.submit_query(partial)?);
+    }
+    let query_revision = engine.submit_query(READING)?.wait()?;
+    let rapid_ack_us = rapid_started.elapsed().as_micros();
+    checkpoints.push(replay_checkpoint(
+        engine,
+        subscription,
+        query_revision,
+        initial_revision,
+        rapid_started,
+        rapid_ack_us,
+        timeout,
+        memory_enabled,
+        "rapid_final_query",
+        &[],
+    )?);
+
+    let discovery_started = Instant::now();
+    let discovery_ack = source.upsert(
+        Item::new(EARLY_KEY)
+            .field("stem", "jikkou-early")
+            .field("name", "jikkou-early.txt")
+            .field("path", "Documents/jikkou-early.txt"),
+    )?;
+    checkpoints.push(replay_checkpoint(
+        engine,
+        subscription,
+        query_revision,
+        discovery_ack.store_revision,
+        discovery_started,
+        discovery_started.elapsed().as_micros(),
+        timeout,
+        memory_enabled,
+        "original_arrival",
+        &[EARLY_KEY],
+    )?);
+
+    let first_provider = ProviderIdentity::new("event-replay-reading", "1", 3)?;
+    let original_started = Instant::now();
+    source.set_representation_provider(
+        &first_provider,
+        RepresentationState::Building {
+            generation: 3,
+            completed: 0,
+            pending: 1,
+        },
+    )?;
+    let (original_ack, first_revision) = source.upsert_with_item_revision(
+        Item::new(HAN_KEY)
+            .field("stem", STEM)
+            .field("name", "実行.txt")
+            .field("path", "Documents/実行.txt"),
+    )?;
+    checkpoints.push(replay_checkpoint(
+        engine,
+        subscription,
+        query_revision,
+        original_ack.store_revision,
+        original_started,
+        original_started.elapsed().as_micros(),
+        timeout,
+        memory_enabled,
+        "reading_unavailable",
+        &[EARLY_KEY],
+    )?);
+    let han_id = ItemId::new(source.id().clone(), HAN_KEY);
+    let first_epoch = source.producer().epoch();
+
+    let first_reading_started = Instant::now();
+    if !source.upsert_representations_if_current(
+        &han_id,
+        first_revision,
+        first_epoch,
+        &first_provider,
+        vec![replay_reading(&first_provider, STEM, READING)],
+    )? {
+        return Err("first replay reading was rejected".into());
+    }
+    let first_reading_ack_us = first_reading_started.elapsed().as_micros();
+    let first_ready_revision =
+        source.set_representation_state(RepresentationState::Ready { generation: 3 })?;
+    checkpoints.push(replay_checkpoint(
+        engine,
+        subscription,
+        query_revision,
+        first_ready_revision,
+        first_reading_started,
+        first_reading_ack_us,
+        timeout,
+        memory_enabled,
+        "first_reading_arrival",
+        &[EARLY_KEY, HAN_KEY],
+    )?);
+
+    let next_provider = ProviderIdentity::new("event-replay-reading", "2", 4)?;
+    let switch_started = Instant::now();
+    source.set_representation_provider(
+        &next_provider,
+        RepresentationState::Building {
+            generation: 4,
+            completed: 0,
+            pending: 1,
+        },
+    )?;
+    let (switch_ack, next_revision) = source.upsert_with_item_revision(
+        Item::new(HAN_KEY)
+            .field("stem", STEM)
+            .field("name", "実行.txt")
+            .field("path", "Documents/実行.txt"),
+    )?;
+    if source.upsert_representations_if_current(
+        &han_id,
+        first_revision,
+        first_epoch,
+        &first_provider,
+        vec![replay_reading(&first_provider, STEM, READING)],
+    )? {
+        return Err("old provider reading entered after provider switch".into());
+    }
+    checkpoints.push(replay_checkpoint(
+        engine,
+        subscription,
+        query_revision,
+        switch_ack.store_revision,
+        switch_started,
+        switch_started.elapsed().as_micros(),
+        timeout,
+        memory_enabled,
+        "provider_switched",
+        &[EARLY_KEY],
+    )?);
+
+    let next_reading_started = Instant::now();
+    if !source.upsert_representations_if_current(
+        &han_id,
+        next_revision,
+        source.producer().epoch(),
+        &next_provider,
+        vec![replay_reading(&next_provider, STEM, READING)],
+    )? {
+        return Err("new provider reading was rejected".into());
+    }
+    let next_reading_ack_us = next_reading_started.elapsed().as_micros();
+    let next_ready_revision =
+        source.set_representation_state(RepresentationState::Ready { generation: 4 })?;
+    checkpoints.push(replay_checkpoint(
+        engine,
+        subscription,
+        query_revision,
+        next_ready_revision,
+        next_reading_started,
+        next_reading_ack_us,
+        timeout,
+        memory_enabled,
+        "new_reading_arrival",
+        &[EARLY_KEY, HAN_KEY],
+    )?);
+
+    let delete_started = Instant::now();
+    let delete_ack = source.remove(HAN_KEY)?;
+    checkpoints.push(replay_checkpoint(
+        engine,
+        subscription,
+        query_revision,
+        delete_ack.store_revision,
+        delete_started,
+        delete_started.elapsed().as_micros(),
+        timeout,
+        memory_enabled,
+        "reading_deleted",
+        &[EARLY_KEY],
+    )?);
+
+    let old_producer = source.producer();
+    let replacement = source.begin_replace(ReplaceMode::Atomic)?;
+    let stage_started = Instant::now();
+    let stage_ack = replacement.upsert(
+        Item::new(NEW_KEY)
+            .field("stem", "jikkou-new")
+            .field("name", "jikkou-new.txt")
+            .field("path", "Documents/jikkou-new.txt"),
+    )?;
+    checkpoints.push(replay_checkpoint(
+        engine,
+        subscription,
+        query_revision,
+        stage_ack.store_revision,
+        stage_started,
+        stage_started.elapsed().as_micros(),
+        timeout,
+        memory_enabled,
+        "atomic_staged",
+        &[EARLY_KEY],
+    )?);
+    let commit_started = Instant::now();
+    let commit_ack = replacement.commit()?;
+    checkpoints.push(replay_checkpoint(
+        engine,
+        subscription,
+        query_revision,
+        commit_ack.store_revision,
+        commit_started,
+        commit_started.elapsed().as_micros(),
+        timeout,
+        memory_enabled,
+        "atomic_committed",
+        &[NEW_KEY],
+    )?);
+    if old_producer
+        .upsert(Item::new("replay-stale").field("stem", READING))
+        .is_ok()
+    {
+        return Err("pre-replacement producer committed stale data".into());
+    }
+    if source.upsert_representations_if_current(
+        &han_id,
+        next_revision,
+        first_epoch,
+        &next_provider,
+        vec![replay_reading(&next_provider, STEM, READING)],
+    )? {
+        return Err("deleted reading reappeared after atomic replacement".into());
+    }
+
+    let dictionary_started = Instant::now();
+    let dictionary_revision = engine
+        .replace_japanese_expander(StaticExpander::new().with(
+            READING,
+            STEM,
+            InterpretationKind::DictionaryExact,
+        ))?
+        .ok_or("dictionary replacement did not recompile the active query")?;
+    let dictionary_ack_us = dictionary_started.elapsed().as_micros();
+    let dictionary_checkpoint = replay_checkpoint(
+        engine,
+        subscription,
+        dictionary_revision,
+        commit_ack.store_revision,
+        dictionary_started,
+        dictionary_ack_us,
+        timeout,
+        memory_enabled,
+        "dictionary_recompiled",
+        &[NEW_KEY],
+    )?;
+    if dictionary_checkpoint.dictionary_generation == 0
+        || dictionary_checkpoint.query_revision == query_revision
+    {
+        return Err("dictionary replacement kept the old query or dictionary version".into());
+    }
+    checkpoints.push(dictionary_checkpoint);
+
+    let cancelled_started = Instant::now();
+    let cancelled_revision = engine.submit_query("zz-never-event-replay")?.wait()?;
+    checkpoints.push(replay_checkpoint(
+        engine,
+        subscription,
+        cancelled_revision,
+        commit_ack.store_revision,
+        cancelled_started,
+        cancelled_started.elapsed().as_micros(),
+        timeout,
+        memory_enabled,
+        "old_query_cancelled",
+        &[],
+    )?);
+    if engine.latest_snapshot()?.query_revision() != cancelled_revision {
+        return Err("old query snapshot resurfaced after cancellation".into());
+    }
+    Ok(checkpoints)
+}
+
+fn replay_reading(provider: &ProviderIdentity, stem: &str, reading: &str) -> RepresentationInput {
+    RepresentationInput::new(
+        RepresentationKind::ReadingRomaji,
+        reading,
+        vec![OriginSpan::new(
+            FieldId::new("stem"),
+            0,
+            0..stem.len(),
+            0..reading.len(),
+        )],
+        provider.clone(),
+        Confidence::CERTAIN,
+        1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_checkpoint(
+    engine: &Engine,
+    subscription: &Subscription,
+    query_revision: QueryRevision,
+    minimum_revision: StoreRevision,
+    started: Instant,
+    ack_us: u128,
+    timeout: Duration,
+    memory_enabled: bool,
+    name: &'static str,
+    expected_keys: &[&str],
+) -> Result<ReplayCheckpoint, Box<dyn std::error::Error>> {
+    let deadline = started + timeout;
+    loop {
+        let snapshot = engine.latest_snapshot()?;
+        if snapshot.query_revision() == query_revision
+            && snapshot.store_revision() >= minimum_revision
+            && snapshot.coverage() == Coverage::Complete
+        {
+            let mut observed = snapshot
+                .results()
+                .iter()
+                .map(|result| result.item_id().key_utf8().unwrap_or("<non-utf8>"))
+                .collect::<Vec<_>>();
+            observed.sort_unstable();
+            let mut expected = expected_keys.to_vec();
+            expected.sort_unstable();
+            if observed == expected {
+                if !snapshot.limitations().is_empty() {
+                    return Err(format!("event replay checkpoint {name} had limitations").into());
+                }
+                let visible_us = started.elapsed().as_micros();
+                let memory = if memory_enabled {
+                    Some(engine.memory_diagnostics()?)
+                } else {
+                    None
+                };
+                return Ok(ReplayCheckpoint {
+                    name,
+                    ack_us,
+                    visible_us,
+                    query_revision,
+                    store_revision: snapshot.store_revision(),
+                    candidate_index_generation: snapshot.versions().candidate_index(),
+                    dictionary_generation: snapshot.versions().dictionary(),
+                    final_top_k: snapshot_top_k(&snapshot),
+                    memory,
+                });
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("event replay checkpoint {name} timed out").into());
+        }
+        wait_for_notification(subscription, deadline, query_revision)?;
+    }
+}
+
 fn measure_cancel(
     engine: &Engine,
     subscription: &Subscription,
@@ -914,6 +1365,7 @@ fn parse_scenarios() -> Result<BTreeSet<Scenario>, Box<dyn std::error::Error>> {
             Scenario::Batch,
             Scenario::Sparse,
             Scenario::ReadingArrival,
+            Scenario::EventReplay,
         ]
         .into_iter()
         .collect());
@@ -926,10 +1378,11 @@ fn parse_scenarios() -> Result<BTreeSet<Scenario>, Box<dyn std::error::Error>> {
             "batch" | "batch_update_256" => Scenario::Batch,
             "sparse" | "sparse_mixed" => Scenario::Sparse,
             "arrival" | "reading_arrival" => Scenario::ReadingArrival,
+            "replay" | "event_replay" => Scenario::EventReplay,
             "" => continue,
             other => {
                 return Err(format!(
-                    "unknown KASANE_BENCH_SCENARIOS entry {other:?}; use search,cancel,batch,sparse,arrival"
+                    "unknown KASANE_BENCH_SCENARIOS entry {other:?}; use search,cancel,batch,sparse,arrival,replay"
                 )
                 .into());
             }
@@ -985,6 +1438,43 @@ fn process_rss_kib() -> Option<u64> {
 
 fn optional_rss_json(value: Option<u64>) -> String {
     value.map_or_else(|| "null".to_owned(), |value| value.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_memory_sample(
+    output: &mut impl Write,
+    items: usize,
+    top_k: NonZeroUsize,
+    mode: Mode,
+    sample: usize,
+    checkpoint: &str,
+    memory: MemoryDiagnostics,
+    rss_kib: Option<u64>,
+) -> io::Result<()> {
+    let rss_kib = optional_rss_json(rss_kib);
+    let dictionary = memory
+        .dictionary_payload_bytes
+        .map_or_else(|| "null".to_owned(), |bytes| bytes.to_string());
+    writeln!(
+        output,
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"memory\",\"checkpoint\":\"{checkpoint}\",\"mode\":\"{}\",\"base_items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"corpus_items\":{},\"staged_items\":{},\"item_key_payload_bytes\":{},\"original_text_capacity_bytes\":{},\"derived_text_capacity_bytes\":{},\"prepared_char_capacity_bytes\":{},\"origin_span_capacity_bytes\":{},\"corpus_header_payload_bytes\":{},\"index_tracking_payload_bytes\":{},\"index_key_capacity_bytes\":{},\"index_posting_payload_bytes\":{},\"cache_entry_payload_bytes\":{},\"queued_job_header_capacity_bytes\":{},\"latest_snapshot_payload_bytes\":{},\"dictionary_payload_bytes\":{dictionary},\"counted_payload_bytes\":{},\"process_rss_kib\":{rss_kib}}}",
+        mode.as_str(),
+        memory.corpus_items,
+        memory.staged_items,
+        memory.item_key_payload_bytes,
+        memory.original_text_capacity_bytes,
+        memory.derived_text_capacity_bytes,
+        memory.prepared_char_capacity_bytes,
+        memory.origin_span_capacity_bytes,
+        memory.corpus_header_payload_bytes,
+        memory.index_tracking_payload_bytes,
+        memory.index_key_capacity_bytes,
+        memory.index_posting_payload_bytes,
+        memory.cache_entry_payload_bytes,
+        memory.queued_job_header_capacity_bytes,
+        memory.latest_snapshot_payload_bytes,
+        memory.counted_payload_bytes(),
+    )
 }
 
 fn validate_top_k(
@@ -1053,6 +1543,26 @@ fn validate_top_k(
             }
         }
     }
+    if let (Some(full), Some(indexed)) = (&full_scan.event_replay, &indexed.event_replay) {
+        if full.len() != indexed.len() {
+            return Err("event replay checkpoint counts differ between modes".into());
+        }
+        for ((full_name, full_top_k), (indexed_name, indexed_top_k)) in full.iter().zip(indexed) {
+            let equal = full_name == indexed_name && full_top_k == indexed_top_k;
+            writeln!(
+                output,
+                "{{\"schema\":\"{SCHEMA}\",\"type\":\"validation\",\"scenario\":\"event_replay\",\"checkpoint\":\"{full_name}\",\"items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"modes\":[\"full_scan\",\"indexed\"],\"top_k_equal\":{equal},\"full_results\":{},\"indexed_results\":{}}}",
+                full_top_k.len(),
+                indexed_top_k.len(),
+            )?;
+            if !equal {
+                output.flush()?;
+                return Err(
+                    format!("event replay checkpoint {full_name} differs between modes").into(),
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1080,9 +1590,10 @@ fn emit_config(output: &mut impl Write, config: &Config) -> io::Result<()> {
         .map_or_else(|| "null".to_owned(), |value| value.to_string());
     writeln!(
         output,
-        "{{\"schema\":\"{SCHEMA}\",\"type\":\"config\",\"sizes\":[{sizes}],\"samples\":{},\"top_k\":{top_k},\"timeout_ms\":{},\"scenarios\":[{scenarios}],\"modes\":[{modes}],\"rss_scope\":\"whole_process\",\"rss_unit\":\"KiB\"}}",
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"config\",\"sizes\":[{sizes}],\"samples\":{},\"top_k\":{top_k},\"timeout_ms\":{},\"scenarios\":[{scenarios}],\"modes\":[{modes}],\"memory_enabled\":{},\"rss_scope\":\"whole_process\",\"rss_unit\":\"KiB\"}}",
         config.samples,
         config.timeout.as_millis(),
+        config.memory_enabled,
     )
 }
 
@@ -1204,6 +1715,31 @@ fn emit_reading_arrival_sample(
     )
 }
 
+fn emit_replay_sample(
+    output: &mut impl Write,
+    items: usize,
+    top_k: NonZeroUsize,
+    mode: Mode,
+    sample: usize,
+    checkpoint: &ReplayCheckpoint,
+    rss_kib: Option<u64>,
+) -> io::Result<()> {
+    let rss_kib = optional_rss_json(rss_kib);
+    writeln!(
+        output,
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"sample\",\"scenario\":\"event_replay\",\"checkpoint\":\"{}\",\"mode\":\"{}\",\"base_items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"ack_us\":{},\"visible_us\":{},\"query_revision\":{},\"store_revision\":{},\"candidate_index_generation\":{},\"dictionary_generation\":{},\"final_results\":{},\"process_rss_kib\":{rss_kib}}}",
+        checkpoint.name,
+        mode.as_str(),
+        checkpoint.ack_us,
+        checkpoint.visible_us,
+        checkpoint.query_revision.get(),
+        checkpoint.store_revision.get(),
+        checkpoint.candidate_index_generation,
+        checkpoint.dictionary_generation,
+        checkpoint.final_top_k.len(),
+    )
+}
+
 fn emit_cancel_sample(
     output: &mut impl Write,
     items: usize,
@@ -1257,6 +1793,7 @@ fn emit_summaries(
         batch,
         sparse,
         reading_arrival,
+        event_replay,
     } = samples;
     emit_summary(output, items, top_k, mode, "ingest", "ingest_us", ingest)?;
 
@@ -1448,8 +1985,52 @@ fn emit_summaries(
             &values,
         )?;
     }
+    for (&checkpoint, values) in event_replay {
+        for (metric, times) in [
+            (
+                "ack_us",
+                values.iter().map(|value| value.ack_us).collect::<Vec<_>>(),
+            ),
+            (
+                "visible_us",
+                values
+                    .iter()
+                    .map(|value| value.visible_us)
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            emit_replay_summary(output, items, top_k, mode, checkpoint, metric, &times)?;
+        }
+    }
 
     Ok(())
+}
+
+fn emit_replay_summary(
+    output: &mut impl Write,
+    items: usize,
+    top_k: NonZeroUsize,
+    mode: Mode,
+    checkpoint: &str,
+    metric: &str,
+    values: &[u128],
+) -> io::Result<()> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    writeln!(
+        output,
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"summary\",\"scenario\":\"event_replay\",\"checkpoint\":\"{checkpoint}\",\"mode\":\"{}\",\"metric\":\"{metric}\",\"unit\":\"us\",\"base_items\":{items},\"top_k\":{top_k},\"samples\":{},\"min\":{},\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}}",
+        mode.as_str(),
+        sorted.len(),
+        sorted[0],
+        percentile(&sorted, 50),
+        percentile(&sorted, 95),
+        percentile(&sorted, 99),
+        sorted[sorted.len() - 1],
+    )
 }
 
 fn emit_sparse_summary(

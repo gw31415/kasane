@@ -199,4 +199,8 @@ CLIには環境変数 `KASANE_CLI_TRACE_PATH` で任意に有効化する件数�
 
 PTY再生スクリプトは既存CLIを引数なしで制御端末上に起動し、最後の打鍵またはbracketed-pasteから目的候補を含む出力バイトまで測る。辞書あり/なし、探索完了待ち/即時入力、入力形態を同じ一時fixtureで指定できる。`--cli-trace` 指定時は最終入力世代・全世代・発見/読みのglobal段階を分けて報告する。辞書あり/なし各1標本・100雑音ファイルのrelease smokeでは目的候補がPTYに出て、最終Snapshotの既知/評価済み101件、一致1件、読み待ち0件、trace破棄0件を記録した。これも画面装置の描画完了ではない。再生中、`readline`終了後に外部printerの受信口が残るとCtrl-C終了が待つ事象を確認し、editorをjoin前に解放した。
 
-M0でなお未実施なのは、候補生成から順位・表示までの個別脱落理由、候補メモリの内訳、画面装置の描画完了計測、より大きな規模と実provider付きの品質比較、イベント再生の削除・provider交換・Atomic置換。PTYでの高速な素のbyte burstが辞書モードの全入力を再現しないことも観測した。通常のbracketed-pasteでは再現せず、入力方式を区別して調査する。これらの証拠を得てからM1の読み・入力経路を変更する。
+続いてruntimeベンチに `event_replay` を追加した。入力接頭辞の高速送信、同一query中の原表記追加、読み到着、provider交換と旧出力拒否、再読込、削除、Atomic置換のstage/commitと旧producer拒否、辞書expander交換によるquery/dictionary版更新、別queryでの旧結果除去を11時点で再生する。各時点で候補ID、Coverage::Complete、limitationsなし、版、ackと可視化までの時間を確認し、full scan/indexedのScore付きTop-Kを比較する。1万件・1標本の既存課題を含むrelease実行では21比較が一致した。これは手入力読みの逐次エンジン再生であり、実ファイル探索、並行して満杯になる読みキュー、CLI画面の再生は含まない。
+
+M0のメモリ計測として `Engine::memory_diagnostics()` を追加した。共有Arc候補を二重に数えず、原文/派生文字列、PreparedChar、原文由来span、Store、索引tracking/key/posting、cache、待ちjob header、最新Snapshot、報告可能なexpanderの保持ペイロードをオンデマンドで集計する。runtimeベンチの `KASANE_BENCH_MEMORY=1` で登録後・検索後・各イベント時点を出し、通常の速度実行では走査を省く。10万件・別プロセス各1標本の登録後下限はfull scan 174.41 MB、indexed 215.81 MB、indexedの索引tracking 33.80 MB、posting 6.80 MB、key 0.80 MBだった。RSSは204,640/333,824 KiBで、差を索引だけへ帰属させられない。Atomic commit後に1件へ減ってもindexedのtrackingが4.72 MB残る。BTree node、allocator管理領域、古いSnapshot、実行中workerとchannel、RustMigemo内部はこの下限に入らず、辞書容量は未報告として扱う。
+
+M0でなお未実施なのは、候補生成から順位・表示までの個別脱落理由、allocator実割当とRustMigemo辞書・実行中worker・再構築peakの計測、画面装置の描画完了計測、実provider付きの群別品質比較、実探索と読みキューを並行させるイベント再生。PTYでの高速な素のbyte burstが辞書モードの全入力を再現しないことも観測した。通常のbracketed-pasteでは再現せず、入力方式を区別して調査する。これらの証拠を得てからM1の読み・入力経路を変更する。

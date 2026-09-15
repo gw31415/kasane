@@ -26,10 +26,10 @@ pub use japanese::{Expansion, ExpansionError, JapaneseExpander, LiteralOnly, Sta
 pub use model::{
     AlignmentCosts, ApplyAck, Batch, Coverage, EngineConfig, FeatureCosts, FieldId, FieldInput,
     Highlight, InterpretationKind, Item, ItemId, ItemRevision, Limitation, MatchEvidence,
-    MatchQuality, Mutation, Normalization, ProducerEpoch, QueryRevision, RankTier, ReplaceMode,
-    RepresentationState, Score, SearchDiagnostics, SearchProfile, SearchResult, SessionId,
-    Snapshot, SnapshotSequence, SourceId, SourceState, StoreLimits, StoreRevision,
-    TransformationReason, VersionStamp,
+    MatchQuality, MemoryDiagnostics, Mutation, Normalization, ProducerEpoch, QueryRevision,
+    RankTier, ReplaceMode, RepresentationState, Score, SearchDiagnostics, SearchProfile,
+    SearchResult, SessionId, Snapshot, SnapshotSequence, SourceId, SourceState, StoreLimits,
+    StoreRevision, TransformationReason, VersionStamp,
 };
 pub use query::{
     CompileError, QueryCompiler, QueryInputState, QueryLimits, QueryPlan, QueryProgram, QueryTerm,

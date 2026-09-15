@@ -370,6 +370,10 @@ impl QueryCompiler {
         }
     }
 
+    pub(crate) fn retained_expander_payload_bytes(&self) -> Option<usize> {
+        self.expander.retained_payload_bytes()
+    }
+
     pub fn compile(&self, query: &str) -> Result<QueryProgram, CompileError> {
         self.check_query_bytes(query)?;
         let plan = QueryPlan::parse(query.to_owned())?;

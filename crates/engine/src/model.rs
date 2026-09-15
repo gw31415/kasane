@@ -788,6 +788,56 @@ pub struct SearchDiagnostics {
     pub query_elapsed: std::time::Duration,
 }
 
+/// On-demand retained payload accounting for the current coordinator state.
+///
+/// These values count known `String`/`Vec` capacities and tree entry payloads.
+/// They exclude allocator rounding and metadata, BTree node overhead, in-flight
+/// worker scratch, channel storage, and any expander that cannot report its
+/// retained dictionary payload. Shared candidate `Arc`s are counted once in
+/// the corpus, rather than again through the cache or latest Snapshot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryDiagnostics {
+    pub corpus_items: usize,
+    pub staged_items: usize,
+    pub item_key_payload_bytes: usize,
+    pub original_text_capacity_bytes: usize,
+    pub derived_text_capacity_bytes: usize,
+    pub prepared_char_capacity_bytes: usize,
+    pub origin_span_capacity_bytes: usize,
+    pub corpus_header_payload_bytes: usize,
+    pub index_tracking_payload_bytes: usize,
+    pub index_key_capacity_bytes: usize,
+    pub index_posting_payload_bytes: usize,
+    pub cache_entry_payload_bytes: usize,
+    pub queued_job_header_capacity_bytes: usize,
+    pub latest_snapshot_payload_bytes: usize,
+    pub dictionary_payload_bytes: Option<usize>,
+}
+
+impl MemoryDiagnostics {
+    /// Sum of the counted payload categories; missing dictionary memory is
+    /// excluded, not interpreted as zero.
+    #[must_use]
+    pub const fn counted_payload_bytes(self) -> usize {
+        self.item_key_payload_bytes
+            + self.original_text_capacity_bytes
+            + self.derived_text_capacity_bytes
+            + self.prepared_char_capacity_bytes
+            + self.origin_span_capacity_bytes
+            + self.corpus_header_payload_bytes
+            + self.index_tracking_payload_bytes
+            + self.index_key_capacity_bytes
+            + self.index_posting_payload_bytes
+            + self.cache_entry_payload_bytes
+            + self.queued_job_header_capacity_bytes
+            + self.latest_snapshot_payload_bytes
+            + match self.dictionary_payload_bytes {
+                Some(bytes) => bytes,
+                None => 0,
+            }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VersionStamp {
     corpus: StoreRevision,
@@ -908,6 +958,44 @@ impl Snapshot {
     #[must_use]
     pub fn diagnostics(&self) -> SearchDiagnostics {
         self.0.diagnostics
+    }
+}
+
+impl SnapshotData {
+    pub(crate) fn retained_payload_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + self.results.capacity() * std::mem::size_of::<SearchResult>()
+            + self.source_states.capacity() * std::mem::size_of::<(SourceId, SourceState)>()
+            + self.representation_states.capacity()
+                * std::mem::size_of::<(SourceId, RepresentationState)>()
+            + self.limitations.capacity() * std::mem::size_of::<Limitation>();
+        for result in &self.results {
+            bytes += result.highlights.capacity() * std::mem::size_of::<Highlight>();
+            bytes += result.evidence.capacity() * std::mem::size_of::<MatchEvidence>();
+            for evidence in &result.evidence {
+                bytes += evidence.reasons.capacity() * std::mem::size_of::<TransformationReason>();
+                bytes += evidence.original_ranges.capacity() * std::mem::size_of::<Range<usize>>();
+                bytes +=
+                    evidence.typo_steps.capacity() * std::mem::size_of::<crate::typo::TypoStep>();
+            }
+        }
+        for (_, state) in &self.source_states {
+            if let SourceState::Failed(detail) = state {
+                bytes += detail.capacity();
+            }
+        }
+        for (_, state) in &self.representation_states {
+            if let RepresentationState::Failed { detail, .. } = state {
+                bytes += detail.capacity();
+            }
+        }
+        for limitation in &self.limitations {
+            bytes += match limitation {
+                Limitation::ExpansionTruncated { term, .. } => term.capacity(),
+                Limitation::ResourceLimit { detail } => detail.capacity(),
+            };
+        }
+        bytes
     }
 }
 
