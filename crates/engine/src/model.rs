@@ -791,9 +791,11 @@ pub struct SearchDiagnostics {
 /// On-demand retained payload accounting for the current coordinator state.
 ///
 /// These values count known `String`/`Vec` capacities and tree entry payloads.
-/// They exclude allocator rounding and metadata, BTree node overhead, in-flight
-/// worker scratch, channel storage, and any expander that cannot report its
-/// retained dictionary payload. Shared candidate `Arc`s are counted once in
+/// They exclude allocator rounding and metadata, BTree node overhead, transient
+/// worker evaluation buffers, and any expander that cannot report its retained
+/// dictionary payload. Worker scratch is sampled at progress-batch boundaries;
+/// channel slots count their type payload capacities, without channel metadata.
+/// Shared candidate `Arc`s are counted once in
 /// the corpus, rather than again through the cache or latest Snapshot.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryDiagnostics {
@@ -810,6 +812,8 @@ pub struct MemoryDiagnostics {
     pub index_posting_payload_bytes: usize,
     pub cache_entry_payload_bytes: usize,
     pub queued_job_header_capacity_bytes: usize,
+    pub worker_channel_slot_payload_bytes: usize,
+    pub worker_scratch_capacity_bytes: usize,
     pub latest_snapshot_payload_bytes: usize,
     pub dictionary_payload_bytes: Option<usize>,
 }
@@ -830,6 +834,8 @@ impl MemoryDiagnostics {
             + self.index_posting_payload_bytes
             + self.cache_entry_payload_bytes
             + self.queued_job_header_capacity_bytes
+            + self.worker_channel_slot_payload_bytes
+            + self.worker_scratch_capacity_bytes
             + self.latest_snapshot_payload_bytes
             + match self.dictionary_payload_bytes {
                 Some(bytes) => bytes,

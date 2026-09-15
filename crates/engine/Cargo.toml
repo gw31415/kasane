@@ -23,3 +23,8 @@ workspace = true
 [[bench]]
 name = "runtime"
 harness = false
+
+[[bench]]
+name = "dictionary_memory"
+harness = false
+required-features = ["migemo", "bench-heap-profile"]

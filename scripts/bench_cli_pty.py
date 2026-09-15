@@ -113,11 +113,14 @@ def summarize_phase_trace(path):
         default=None,
     )
     target_global_first_at = {}
+    target_global_first_duration = {}
     target_final_first_at = {}
     for event in target_events:
         phase = event["phase"]
         if event["generation"] == 0:
-            target_global_first_at[phase] = min(target_global_first_at.get(phase, event["at_us"]), event["at_us"])
+            if phase not in target_global_first_at or event["at_us"] < target_global_first_at[phase]:
+                target_global_first_at[phase] = event["at_us"]
+                target_global_first_duration[phase] = event["duration_us"]
         if event["generation"] == final_generation:
             target_final_first_at[phase] = min(target_final_first_at.get(phase, event["at_us"]), event["at_us"])
     hint_at = min(
@@ -128,6 +131,18 @@ def summarize_phase_trace(path):
     final_target_diagnostics = [
         event for event in target_events
         if event["phase"] == "diagnostic" and event["generation"] == final_generation
+    ]
+    target_diagnostic_history = [
+        {
+            "generation": event["generation"],
+            "at_us": event["at_us"],
+            "item_revision": event.get("item_revision"),
+            "evaluation": event.get("evaluation"),
+            "displayed_rank": event.get("displayed_rank"),
+            "representation_mask": event.get("representation_mask"),
+            "source_reading_pending": event.get("source_reading_pending"),
+        }
+        for event in target_events if event["phase"] == "diagnostic"
     ]
     final_target_diagnostic = final_target_diagnostics[-1].copy() if final_target_diagnostics else None
     if final_target_diagnostic is not None:
@@ -178,18 +193,41 @@ def summarize_phase_trace(path):
         "cli_trace_events": header["events"],
         "cli_trace_dropped": header["dropped"],
         "cli_final_generation": final_generation,
+        "cli_final_input_at_us": last_input_at,
         "cli_input_to_repaint_api_us": repaint_at - last_input_at if repaint_at is not None else None,
         "cli_phase_total_us": phase_totals,
         "cli_final_generation_phase_total_us": final_phase_totals,
         "cli_global_phase_total_us": global_phase_totals,
         "cli_final_snapshot_counts": snapshot_counts,
+        "cli_peak_reading_pending": max(
+            (event["count"] for event in events if event["phase"] == "reading_pending"),
+            default=0,
+        ),
         "cli_target_tracking": header.get("target_tracking", False),
         "cli_target_trace_events": header.get("target_events", 0),
         "cli_target_trace_dropped": header.get("target_dropped", 0),
         "cli_target_global_first_phase_at_us": target_global_first_at,
+        "cli_target_global_first_phase_duration_us": target_global_first_duration,
         "cli_target_final_generation_first_phase_at_us": target_final_first_at,
         "cli_input_to_target_hint_api_us": hint_at - last_input_at if hint_at is not None and last_input_at is not None else None,
         "cli_target_final_diagnostic": final_target_diagnostic,
+        "cli_target_diagnostic_history": target_diagnostic_history,
+        "cli_target_discovery_after_input_us": (
+            target_global_first_at["file_discovered"] - last_input_at
+            if "file_discovered" in target_global_first_at and last_input_at is not None else None
+        ),
+        "cli_target_registration_after_input_us": (
+            target_global_first_at["original_registered"] - last_input_at
+            if "original_registered" in target_global_first_at and last_input_at is not None else None
+        ),
+        "cli_target_queue_after_input_us": (
+            target_global_first_at["reading_queued"] - last_input_at
+            if "reading_queued" in target_global_first_at and last_input_at is not None else None
+        ),
+        "cli_target_reading_after_input_us": (
+            target_global_first_at["reading_analysis"] - last_input_at
+            if "reading_analysis" in target_global_first_at and last_input_at is not None else None
+        ),
     }
 
 
@@ -264,7 +302,7 @@ def wait_for(master, deadline, accepts, label, initial=b""):
     raise TimeoutError(f"timed out waiting for {label}; last PTY output: {visible_text(captured)[-500:]!r}")
 
 
-def one_sample(binary, root, file_count, query, target, dictionary, timeout, sample, key_delay, input_mode, start_mode, cli_trace, target_trace, expect_absent):
+def one_sample(binary, root, file_count, query, target, dictionary, timeout, sample, key_delay, input_mode, start_mode, cli_trace, target_trace, expect_absent, require_overlap):
     command = [str(binary)]
     if dictionary is not None:
         command.extend(["--dictionary", str(dictionary)])
@@ -288,7 +326,12 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
     reaped = False
     try:
         deadline = time.monotonic() + timeout
-        initial = wait_for(master, deadline, lambda text: "> " in text, "CLI prompt")
+        initial = wait_for(
+            master, deadline,
+            lambda text: latest_prompt_segment(text, "") is not None,
+            "empty CLI prompt",
+        )
+        first_prompt_pty_us = (time.monotonic_ns() - started) // 1000
         ready_us = None
         if start_mode == "ready":
             ready_pattern = re.compile(rf"\d+ matches · {file_count} files")
@@ -296,9 +339,11 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
                 wait_for(master, deadline, lambda text: bool(ready_pattern.search(text)), "completed file discovery")
             ready_us = (time.monotonic_ns() - started) // 1000
 
-        # A ready repaint may have more bytes in flight. Drain them so an old
-        # target line cannot be mistaken for the new query's result.
-        while read_available(master, 0.02):
+        # Drain only already-buffered output. During incremental discovery,
+        # redraws may arrive continuously; waiting for a quiet PTY would delay
+        # input until the entire reading queue has finished.
+        drain_deadline = time.monotonic() + 0.01
+        while time.monotonic() < drain_deadline and read_available(master, 0):
             pass
         input_started = time.monotonic_ns()
         last_key_started = input_started
@@ -319,14 +364,14 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
         else:
             os.write(master, query.encode("utf-8"))
         complete_pattern = re.compile(rf"\d+ matches · {file_count} files[^\n]*")
-        if expect_absent:
-            def search_complete(text):
-                segment = latest_prompt_segment(text, query)
-                if segment is None:
-                    return False
-                statuses = list(complete_pattern.finditer(segment))
-                return bool(statuses) and "scanning" not in statuses[-1].group() and "readings" not in statuses[-1].group()
+        def search_complete(text):
+            segment = latest_prompt_segment(text, query)
+            if segment is None:
+                return False
+            statuses = list(complete_pattern.finditer(segment))
+            return bool(statuses) and "scanning" not in statuses[-1].group() and "readings" not in statuses[-1].group()
 
+        if expect_absent:
             observed = wait_for(master, time.monotonic() + timeout, search_complete, "completed search with no target", captured_during_input)
             if target in latest_prompt_segment(visible_text(observed), query):
                 raise RuntimeError("target appeared even though --expect-absent was requested")
@@ -347,6 +392,11 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
             )
         observed_us = (time.monotonic_ns() - input_started) // 1000
         last_key_observed_us = (time.monotonic_ns() - last_key_started) // 1000
+        complete_us = observed_us if expect_absent else None
+        if require_overlap:
+            wait_for(master, time.monotonic() + timeout, search_complete,
+                     "discovery and reading queue convergence", observed)
+            complete_us = (time.monotonic_ns() - input_started) // 1000
         os.write(master, b"\x03")
         exit_deadline = time.monotonic() + timeout
         while time.monotonic() < exit_deadline:
@@ -364,11 +414,13 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
             "schema": SCHEMA,
             "type": "sample",
             "sample": sample,
+            "first_prompt_pty_us": first_prompt_pty_us,
+            "input_sent_pty_us": (last_key_started - started) // 1000,
             "ready_us": ready_us,
             "target_found": not expect_absent,
             "input_to_target_pty_us": None if expect_absent else observed_us,
             "last_key_to_target_pty_us": None if expect_absent else last_key_observed_us,
-            "input_to_complete_pty_us": observed_us if expect_absent else None,
+            "input_to_complete_pty_us": complete_us,
             "exit_code": exit_code,
         }
         if trace_path is not None:
@@ -376,6 +428,18 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
                 raise RuntimeError("CLI exited without writing its requested phase trace")
             result.update(summarize_phase_trace(trace_path))
             result["cli_target_terminal_stage"] = target_terminal_stage(result)
+            if require_overlap:
+                for stage in ("discovery", "registration", "queue", "reading"):
+                    delta = result[f"cli_target_{stage}_after_input_us"]
+                    if delta is None or delta <= 0:
+                        raise RuntimeError(f"target {stage} did not follow the final input: {delta}")
+                diagnostic = result["cli_target_final_diagnostic"]
+                if (result["cli_final_snapshot_counts"].get("reading_pending") != 0
+                        or diagnostic is None
+                        or diagnostic["representation_mask"] & 1 == 0
+                        or diagnostic["representation_state"] != "ready"
+                        or result["cli_target_terminal_stage"] != "pty_visible"):
+                    raise RuntimeError("target reading did not converge to a visible current result")
         return result
     finally:
         if not reaped:
@@ -401,6 +465,7 @@ def main():
     parser.add_argument("--cli-trace", action="store_true", help="record CLI phase times without queries or file names")
     parser.add_argument("--target-trace", action="store_true", help="also follow the synthetic target by ID; no name is written to the CLI phase trace")
     parser.add_argument("--expect-absent", action="store_true", help="wait for the final no-reading-pending search instead of requiring the target to appear")
+    parser.add_argument("--require-overlap", action="store_true", help="assert target discovery, registration, queue, and reading follow the final input; wait for convergence")
     args = parser.parse_args()
     if args.samples < 1 or args.noise_files < 0 or args.timeout <= 0 or args.key_delay_ms < 0:
         parser.error("samples must be positive, noise-files/key-delay nonnegative, and timeout positive")
@@ -413,6 +478,8 @@ def main():
     dictionary = args.dictionary.resolve() if args.dictionary is not None else None
     if dictionary is not None and not dictionary.is_file():
         parser.error(f"dictionary {dictionary} is missing")
+    if args.require_overlap and (dictionary is None or not args.target_trace or args.expect_absent):
+        parser.error("--require-overlap needs --dictionary, --target-trace, and a visible target")
 
     cli_trace = args.cli_trace or args.target_trace
     with tempfile.TemporaryDirectory(prefix="kasane-cli-pty-") as temporary:
@@ -441,6 +508,7 @@ def main():
             "cli_trace": cli_trace,
             "target_trace": args.target_trace,
             "expect_absent": args.expect_absent,
+            "require_overlap": args.require_overlap,
             "system": platform.system(),
             "machine": platform.machine(),
             "cpu": platform.processor(),
@@ -453,7 +521,7 @@ def main():
         print(json.dumps(config, ensure_ascii=False), flush=True)
         values = []
         for sample in range(args.samples):
-            result = one_sample(binary, root, file_count, args.query, args.target, dictionary, args.timeout, sample, args.key_delay_ms / 1000, args.input_mode, args.start_mode, cli_trace, args.target_trace, args.expect_absent)
+            result = one_sample(binary, root, file_count, args.query, args.target, dictionary, args.timeout, sample, args.key_delay_ms / 1000, args.input_mode, args.start_mode, cli_trace, args.target_trace, args.expect_absent, args.require_overlap)
             values.append(result["input_to_complete_pty_us"] if args.expect_absent else result["last_key_to_target_pty_us"])
             print(json.dumps(result, ensure_ascii=False), flush=True)
         values.sort()

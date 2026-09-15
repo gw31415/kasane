@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1198,7 +1198,13 @@ struct Coordinator {
     job_capacity: usize,
     events: Receiver<WorkerEvent>,
     workers: Vec<JoinHandle<()>>,
+    worker_memory: Vec<Arc<WorkerMemoryGauge>>,
     last_publish: Instant,
+}
+
+#[derive(Debug, Default)]
+struct WorkerMemoryGauge {
+    scratch_capacity_bytes: AtomicUsize,
 }
 
 impl Coordinator {
@@ -1217,13 +1223,19 @@ impl Coordinator {
             .max(config.worker_count.get().saturating_mul(2));
         let (jobs_tx, jobs_rx) = bounded(queue_capacity);
         let (events_tx, events_rx) = bounded(queue_capacity);
-        let workers = (0..config.worker_count.get())
-            .map(|index| {
+        let worker_memory = (0..config.worker_count.get())
+            .map(|_| Arc::new(WorkerMemoryGauge::default()))
+            .collect::<Vec<_>>();
+        let workers = worker_memory
+            .iter()
+            .enumerate()
+            .map(|(index, gauge)| {
                 let jobs = jobs_rx.clone();
                 let events = events_tx.clone();
+                let gauge = Arc::clone(gauge);
                 thread::Builder::new()
                     .name(format!("kasane-worker-{index}"))
-                    .spawn(move || worker_loop(&jobs, &events))
+                    .spawn(move || worker_loop(&jobs, &events, &gauge))
                     .expect("worker thread creation should follow coordinator creation")
             })
             .collect();
@@ -1252,6 +1264,7 @@ impl Coordinator {
             job_capacity: queue_capacity,
             events: events_rx,
             workers,
+            worker_memory,
             last_publish: Instant::now(),
         }
     }
@@ -1685,8 +1698,14 @@ impl Coordinator {
             std::mem::size_of::<BTreeMap<ItemId, CachedEvaluation>>()
                 + self.cache.len() * std::mem::size_of::<(ItemId, CachedEvaluation)>();
         memory.queued_job_header_capacity_bytes = std::mem::size_of::<VecDeque<WorkerJob>>()
-            + self.job_backlog.capacity() * std::mem::size_of::<WorkerJob>()
-            + self.jobs.len() * std::mem::size_of::<WorkerJob>();
+            + self.job_backlog.capacity() * std::mem::size_of::<WorkerJob>();
+        memory.worker_channel_slot_payload_bytes = self.job_capacity
+            * (std::mem::size_of::<WorkerJob>() + std::mem::size_of::<WorkerEvent>());
+        memory.worker_scratch_capacity_bytes = self
+            .worker_memory
+            .iter()
+            .map(|gauge| gauge.scratch_capacity_bytes.load(Ordering::Acquire))
+            .sum();
         memory.latest_snapshot_payload_bytes = self
             .latest
             .read()
@@ -2534,7 +2553,11 @@ impl Coordinator {
     }
 }
 
-fn worker_loop(jobs: &Receiver<WorkerJob>, events: &Sender<WorkerEvent>) {
+fn worker_loop(
+    jobs: &Receiver<WorkerJob>,
+    events: &Sender<WorkerEvent>,
+    gauge: &WorkerMemoryGauge,
+) {
     let mut scratch = ScoreScratch::default();
     while let Ok(job) = jobs.recv() {
         match job {
@@ -2590,6 +2613,11 @@ fn worker_loop(jobs: &Receiver<WorkerJob>, events: &Sender<WorkerEvent>) {
                         item_index: index,
                         result,
                     });
+                    if evaluations.len() == result_batch.get() {
+                        gauge
+                            .scratch_capacity_bytes
+                            .store(scratch.retained_capacity_bytes(), Ordering::Release);
+                    }
                     if evaluations.len() == result_batch.get()
                         && events
                             .send(WorkerEvent::Progress {
@@ -2604,6 +2632,9 @@ fn worker_loop(jobs: &Receiver<WorkerJob>, events: &Sender<WorkerEvent>) {
                         return;
                     }
                 }
+                gauge
+                    .scratch_capacity_bytes
+                    .store(scratch.retained_capacity_bytes(), Ordering::Release);
                 if failed {
                     continue;
                 }
@@ -2632,6 +2663,7 @@ fn worker_loop(jobs: &Receiver<WorkerJob>, events: &Sender<WorkerEvent>) {
             }
         }
     }
+    gauge.scratch_capacity_bytes.store(0, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -2683,6 +2715,8 @@ mod tests {
         assert!(initial.origin_span_capacity_bytes > 0);
         assert!(initial.index_posting_payload_bytes > 0);
         assert_eq!(initial.dictionary_payload_bytes, Some(0));
+        assert_eq!(initial.worker_scratch_capacity_bytes, 0);
+        assert!(initial.worker_channel_slot_payload_bytes > 0);
 
         let replacement = source
             .begin_replace(ReplaceMode::Atomic)
@@ -2706,6 +2740,7 @@ mod tests {
         let searched = engine.memory_diagnostics().expect("memory after search");
         assert!(searched.cache_entry_payload_bytes > committed.cache_entry_payload_bytes);
         assert!(searched.latest_snapshot_payload_bytes > 0);
+        assert!(searched.worker_scratch_capacity_bytes > 0);
         let dictionary_revision = engine
             .replace_japanese_expander(StaticExpander::new().with(
                 "new",

@@ -69,6 +69,14 @@ impl<M> Default for Scratch<M> {
     }
 }
 
+impl<M> Scratch<M> {
+    fn retained_capacity_bytes(&self) -> usize {
+        (self.current.capacity() + self.next.capacity()) * std::mem::size_of::<Cell<M>>()
+            + (self.current_active.capacity() + self.next_active.capacity())
+                * std::mem::size_of::<usize>()
+    }
+}
+
 impl<M: Copy + Default> Scratch<M> {
     fn reset(&mut self, states: usize, root: M) {
         let cells = states.saturating_mul(MODE_COUNT);
@@ -91,6 +99,12 @@ impl<M: Copy + Default> Scratch<M> {
 #[derive(Debug, Default)]
 pub(crate) struct ScoreScratch {
     inner: Scratch<MatchMark>,
+}
+
+impl ScoreScratch {
+    pub(crate) fn retained_capacity_bytes(&self) -> usize {
+        self.inner.retained_capacity_bytes()
+    }
 }
 
 trait TracePolicy {
