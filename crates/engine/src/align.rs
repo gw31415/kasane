@@ -1,8 +1,9 @@
 use thiserror::Error;
 
 use crate::model::AlignmentCosts;
+use crate::model::{InterpretationKind, TransformationReason};
 use crate::normalize::{Boundary, PreparedText};
-use crate::query::QueryGraph;
+use crate::query::{Interpretation, QueryGraph, TermMatch};
 
 const MODE_COUNT: usize = 3;
 const BEFORE: usize = 0;
@@ -23,8 +24,10 @@ pub(crate) trait Cancellation {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+#[cfg(test)]
 pub(crate) struct NeverCancelled;
 
+#[cfg(test)]
 impl Cancellation for NeverCancelled {
     #[inline]
     fn is_cancelled(&self) -> bool {
@@ -87,7 +90,7 @@ impl<M: Copy + Default> Scratch<M> {
 
 #[derive(Debug, Default)]
 pub(crate) struct ScoreScratch {
-    inner: Scratch<()>,
+    inner: Scratch<MatchMark>,
 }
 
 trait TracePolicy {
@@ -97,15 +100,37 @@ trait TracePolicy {
     fn matched(&mut self, previous: Self::Mark, candidate_position: usize) -> Self::Mark;
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct MatchMark {
+    first: usize,
+    last: usize,
+    length: usize,
+    contiguous: bool,
+}
+
 #[derive(Default)]
-struct NoTrace;
+struct ScoreTrace;
 
-impl TracePolicy for NoTrace {
-    type Mark = ();
+impl TracePolicy for ScoreTrace {
+    type Mark = MatchMark;
 
-    fn root(&mut self) {}
+    fn root(&mut self) -> MatchMark {
+        MatchMark::default()
+    }
 
-    fn matched(&mut self, _previous: (), _candidate_position: usize) {}
+    fn matched(&mut self, previous: MatchMark, candidate_position: usize) -> MatchMark {
+        MatchMark {
+            first: if previous.length == 0 {
+                candidate_position
+            } else {
+                previous.first
+            },
+            last: candidate_position,
+            length: previous.length + 1,
+            contiguous: previous.length == 0
+                || (previous.contiguous && previous.last + 1 == candidate_position),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -153,6 +178,29 @@ impl TracePolicy for TraceArena {
 struct Best<M> {
     cost: u32,
     mark: M,
+    interpretation: Interpretation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AlignmentSummary {
+    pub cost: u32,
+    pub interpretation: InterpretationKind,
+    pub reason: TransformationReason,
+    pub quality: AlignmentQuality,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AlignmentQuality {
+    Exact,
+    Prefix,
+    Contiguous,
+    Subsequence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AlignmentTrace {
+    pub summary: AlignmentSummary,
+    pub positions: Vec<usize>,
 }
 
 #[cfg(test)]
@@ -166,6 +214,7 @@ pub(crate) fn score(
     score_cancellable(scratch, graph, candidate, costs, max_cells, &NeverCancelled)
 }
 
+#[cfg(test)]
 pub(crate) fn score_cancellable<C>(
     scratch: &mut ScoreScratch,
     graph: &QueryGraph,
@@ -179,7 +228,7 @@ where
 {
     run(
         &mut scratch.inner,
-        &mut NoTrace,
+        &mut ScoreTrace,
         graph,
         candidate,
         costs,
@@ -189,12 +238,73 @@ where
     .map(|best| best.map(|value| value.cost))
 }
 
+pub(crate) fn match_cancellable<C>(
+    scratch: &mut ScoreScratch,
+    graph: &QueryGraph,
+    candidate: &PreparedText,
+    costs: AlignmentCosts,
+    max_cells: usize,
+    match_kind: TermMatch,
+    cancellation: &C,
+) -> Result<Option<AlignmentSummary>, AlignError>
+where
+    C: Cancellation,
+{
+    match match_kind {
+        TermMatch::Fuzzy => run(
+            &mut scratch.inner,
+            &mut ScoreTrace,
+            graph,
+            candidate,
+            costs,
+            max_cells,
+            cancellation,
+        )
+        .map(|best| {
+            best.map(|value| AlignmentSummary {
+                cost: value.cost,
+                interpretation: value.interpretation.kind,
+                reason: value.interpretation.reason,
+                quality: mark_quality(candidate, value.mark),
+            })
+        }),
+        TermMatch::Contiguous => contiguous_match(graph, candidate, costs, max_cells, cancellation)
+            .map(|best| best.map(|value| value.summary)),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn trace(
     graph: &QueryGraph,
     candidate: &PreparedText,
     costs: AlignmentCosts,
     max_cells: usize,
-) -> Result<Option<(u32, Vec<usize>)>, AlignError> {
+    match_kind: TermMatch,
+) -> Result<Option<AlignmentTrace>, AlignError> {
+    trace_cancellable(
+        graph,
+        candidate,
+        costs,
+        max_cells,
+        match_kind,
+        &NeverCancelled,
+    )
+}
+
+pub(crate) fn trace_cancellable<C>(
+    graph: &QueryGraph,
+    candidate: &PreparedText,
+    costs: AlignmentCosts,
+    max_cells: usize,
+    match_kind: TermMatch,
+    cancellation: &C,
+) -> Result<Option<AlignmentTrace>, AlignError>
+where
+    C: Cancellation,
+{
+    if match_kind == TermMatch::Contiguous {
+        return contiguous_match(graph, candidate, costs, max_cells, cancellation);
+    }
     let mut scratch = Scratch::default();
     let mut traces = TraceArena::default();
     run(
@@ -204,9 +314,22 @@ pub(crate) fn trace(
         candidate,
         costs,
         max_cells,
-        &NeverCancelled,
+        cancellation,
     )
-    .map(|best| best.map(|value| (value.cost, traces.positions(value.mark))))
+    .map(|best| {
+        best.map(|value| {
+            let positions = traces.positions(value.mark);
+            AlignmentTrace {
+                summary: AlignmentSummary {
+                    cost: value.cost,
+                    interpretation: value.interpretation.kind,
+                    reason: value.interpretation.reason,
+                    quality: positions_quality(candidate, &positions),
+                },
+                positions,
+            }
+        })
+    })
 }
 
 fn run<P, C>(
@@ -327,8 +450,15 @@ where
                         ),
                         interpretation.cost,
                     );
-                    if best.is_none_or(|current| total < current.cost) {
-                        best = Some(Best { cost: total, mark });
+                    if best.is_none_or(|current| {
+                        (total, interpretation.order_key())
+                            < (current.cost, current.interpretation.order_key())
+                    }) {
+                        best = Some(Best {
+                            cost: total,
+                            mark,
+                            interpretation,
+                        });
                     }
                 }
             }
@@ -340,6 +470,119 @@ where
         scratch.next_active.sort_unstable();
         std::mem::swap(&mut scratch.current, &mut scratch.next);
         std::mem::swap(&mut scratch.current_active, &mut scratch.next_active);
+    }
+    Ok(best)
+}
+
+fn mark_quality(candidate: &PreparedText, mark: MatchMark) -> AlignmentQuality {
+    if mark.first == 0 && mark.length == candidate.chars.len() && mark.contiguous {
+        AlignmentQuality::Exact
+    } else if mark.first == 0 && mark.contiguous {
+        AlignmentQuality::Prefix
+    } else if mark.contiguous {
+        AlignmentQuality::Contiguous
+    } else {
+        AlignmentQuality::Subsequence
+    }
+}
+
+fn positions_quality(candidate: &PreparedText, positions: &[usize]) -> AlignmentQuality {
+    if positions.len() == candidate.chars.len()
+        && positions.iter().copied().eq(0..candidate.chars.len())
+    {
+        AlignmentQuality::Exact
+    } else if positions.iter().copied().eq(0..positions.len()) {
+        AlignmentQuality::Prefix
+    } else if positions
+        .windows(2)
+        .all(|window| window[1] == window[0] + 1)
+    {
+        AlignmentQuality::Contiguous
+    } else {
+        AlignmentQuality::Subsequence
+    }
+}
+
+fn contiguous_match<C>(
+    graph: &QueryGraph,
+    candidate: &PreparedText,
+    costs: AlignmentCosts,
+    max_cells: usize,
+    cancellation: &C,
+) -> Result<Option<AlignmentTrace>, AlignError>
+where
+    C: Cancellation,
+{
+    let Some(path) = graph.single_path() else {
+        return Ok(None);
+    };
+    if path.is_empty() || path.len() > candidate.chars.len() {
+        return Ok(None);
+    }
+    let required = path.len().saturating_mul(candidate.chars.len());
+    if required > max_cells {
+        return Err(AlignError::ResourceLimit {
+            actual: required,
+            limit: max_cells,
+        });
+    }
+    if graph.single_path_ascii_mask() & !candidate.ascii_mask != 0 {
+        return Ok(None);
+    }
+    let Some(interpretation) = graph.single_path_interpretation() else {
+        return Ok(None);
+    };
+    let mut best: Option<AlignmentTrace> = None;
+    for start in 0..=candidate.chars.len() - path.len() {
+        if start & 4_095 == 0 && cancellation.is_cancelled() {
+            return Err(AlignError::Cancelled);
+        }
+        if !path
+            .iter()
+            .zip(&candidate.chars[start..start + path.len()])
+            .all(|(left, right)| *left == right.ch)
+        {
+            continue;
+        }
+        let boundary_bonus = match candidate.chars[start].boundary {
+            Boundary::None => 0,
+            Boundary::Word => costs.boundary_bonus,
+            Boundary::Uppercase => costs
+                .boundary_bonus
+                .saturating_add(costs.uppercase_boundary_bonus),
+        };
+        let trailing = candidate.chars.len() - start - path.len();
+        let cost = costs
+            .leading
+            .saturating_mul(saturating_u32(start))
+            .saturating_sub(boundary_bonus)
+            .saturating_add(costs.trailing.saturating_mul(saturating_u32(trailing)))
+            .saturating_add(interpretation.cost);
+        let quality = if start == 0 && path.len() == candidate.chars.len() {
+            AlignmentQuality::Exact
+        } else if start == 0 {
+            AlignmentQuality::Prefix
+        } else {
+            AlignmentQuality::Contiguous
+        };
+        let trace = AlignmentTrace {
+            summary: AlignmentSummary {
+                cost,
+                interpretation: interpretation.kind,
+                reason: interpretation.reason,
+                quality,
+            },
+            positions: (start..start + path.len()).collect(),
+        };
+        if best.as_ref().is_none_or(|current| {
+            (trace.summary.cost, start)
+                < (
+                    current.summary.cost,
+                    current.positions.first().copied().unwrap_or(usize::MAX),
+                )
+        }) {
+            best = Some(trace);
+        }
     }
     Ok(best)
 }
@@ -445,16 +688,17 @@ mod tests {
         )
         .expect("align")
         .expect("match");
-        let (traced, positions) = trace(
+        let traced = trace(
             &program.terms()[0].graph,
             &candidate,
             AlignmentCosts::default(),
             usize::MAX,
+            TermMatch::Fuzzy,
         )
         .expect("trace")
         .expect("match");
-        assert_eq!(score, traced);
-        assert_eq!(positions.len(), 3);
+        assert_eq!(score, traced.summary.cost);
+        assert_eq!(traced.positions.len(), 3);
     }
 
     #[test]

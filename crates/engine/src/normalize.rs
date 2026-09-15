@@ -10,7 +10,7 @@ use crate::model::Normalization;
 /// `source` always covers a complete extended grapheme cluster in `original`.
 /// This lets callers use normalized character positions for matching while
 /// still producing display ranges in the original UTF-8 string.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreparedChar {
     pub(crate) ch: char,
     pub(crate) source: Range<usize>,
@@ -25,7 +25,7 @@ pub(crate) enum Boundary {
 }
 
 /// Search representation of one original string.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreparedText {
     pub(crate) original: String,
     pub(crate) chars: Vec<PreparedChar>,

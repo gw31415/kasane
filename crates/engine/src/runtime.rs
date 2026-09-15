@@ -13,14 +13,15 @@ use crossbeam_channel::{
 use thiserror::Error;
 
 use crate::align::{Cancellation, ScoreScratch};
+use crate::index::CandidateIndex;
 use crate::japanese::JapaneseExpander;
 use crate::model::{
     ApplyAck, Batch, Coverage, EngineConfig, Item, ItemId, ItemRevision, Limitation, ProducerEpoch,
-    QueryRevision, ReplaceMode, Score, SearchProfile, SearchResult, SessionId, Snapshot,
-    SnapshotData, SnapshotSequence, SourceId, SourceState, StoreRevision,
+    QueryRevision, ReplaceMode, RepresentationState, Score, SearchProfile, SearchResult, SessionId,
+    Snapshot, SnapshotData, SnapshotSequence, SourceId, SourceState, StoreRevision,
 };
 use crate::query::{CompileError, QueryCompiler, QueryProgram};
-use crate::rank::{RankError, highlights, score_item_cancellable};
+use crate::rank::{RankError, score_item_cancellable, trace_result_cancellable};
 use crate::store::{PreparedItem, Store, StoreChange, StoreError};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -85,6 +86,25 @@ impl Engine {
     where
         E: JapaneseExpander,
     {
+        Self::new_with_index_mode(config, expander, false)
+    }
+
+    /// Prioritizes indexed candidates before completing the same full scan.
+    pub fn new_indexed<E>(config: EngineConfig, expander: E) -> Result<Self, EngineError>
+    where
+        E: JapaneseExpander,
+    {
+        Self::new_with_index_mode(config, expander, true)
+    }
+
+    fn new_with_index_mode<E>(
+        config: EngineConfig,
+        expander: E,
+        indexed: bool,
+    ) -> Result<Self, EngineError>
+    where
+        E: JapaneseExpander,
+    {
         let initial = Arc::new(SnapshotData {
             session_id: SessionId::new(1),
             query_revision: QueryRevision::new(0),
@@ -96,7 +116,10 @@ impl Engine {
             matched_items: 0,
             coverage: Coverage::Complete,
             source_states: Vec::new(),
+            representation_states: Vec::new(),
             limitations: Vec::new(),
+            versions: crate::model::VersionStamp::new(StoreRevision::new(0), 0)
+                .with_candidate_index(u64::from(indexed)),
         });
         let latest = Arc::new(RwLock::new(initial));
         let query_requests = Arc::new(AtomicU64::new(0));
@@ -119,6 +142,7 @@ impl Engine {
                     coordinator_query_requests,
                     compiler,
                     config,
+                    indexed,
                 )
                 .run();
             })
@@ -179,11 +203,7 @@ impl Engine {
         query: String,
         single_term: bool,
     ) -> Result<PendingQuery, EngineError> {
-        let request = self
-            .inner
-            .query_requests
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
+        let request = self.supersede_query()?;
         let reply = self.submit(|reply| Command::SetQuery {
             query,
             single_term,
@@ -191,6 +211,21 @@ impl Engine {
             reply,
         })?;
         Ok(PendingQuery { reply })
+    }
+
+    /// Serialize request invalidation with the last snapshot assignment. A
+    /// publisher holding the same lock rechecks the request before writing.
+    fn supersede_query(&self) -> Result<u64, EngineError> {
+        let _publication = self
+            .inner
+            .latest
+            .write()
+            .map_err(|_| EngineError::Poisoned)?;
+        Ok(self
+            .inner
+            .query_requests
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1))
     }
 
     /// Replaces the Japanese expansion backend and recompiles the active
@@ -202,11 +237,7 @@ impl Engine {
     where
         E: JapaneseExpander,
     {
-        let request = self
-            .inner
-            .query_requests
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
+        let request = self.supersede_query()?;
         self.request(|reply| Command::ReplaceJapaneseExpander {
             expander: Arc::new(expander),
             request,
@@ -376,7 +407,41 @@ impl Source {
         self.apply_batch(Batch::new().upsert(item))
     }
 
-    pub fn remove(&self, key: impl Into<String>) -> Result<ApplyAck, EngineError> {
+    pub fn upsert_with_item_revision(
+        &self,
+        item: Item,
+    ) -> Result<(ApplyAck, ItemRevision), EngineError> {
+        let source = self.id.clone();
+        let epoch = ProducerEpoch::new(self.epoch.load(Ordering::Acquire));
+        self.engine.request(|reply| Command::UpsertWithRevision {
+            source,
+            epoch,
+            item,
+            reply,
+        })
+    }
+
+    pub fn upsert_representations_if_current(
+        &self,
+        id: &ItemId,
+        revision: ItemRevision,
+        epoch: ProducerEpoch,
+        provider: &crate::representation::ProviderIdentity,
+        representations: Vec<crate::representation::RepresentationInput>,
+    ) -> Result<bool, EngineError> {
+        self.engine
+            .request(|reply| Command::UpsertRepresentationsIfCurrent {
+                source: self.id.clone(),
+                epoch,
+                id: id.clone(),
+                revision,
+                provider: provider.clone(),
+                representations,
+                reply,
+            })
+    }
+
+    pub fn remove(&self, key: impl Into<std::ffi::OsString>) -> Result<ApplyAck, EngineError> {
         self.apply_batch(Batch::new().remove(key))
     }
 
@@ -401,6 +466,54 @@ impl Source {
             state,
             reply,
         })
+    }
+
+    pub fn set_representation_state(
+        &self,
+        state: RepresentationState,
+    ) -> Result<StoreRevision, EngineError> {
+        let source = self.id.clone();
+        let epoch = ProducerEpoch::new(self.epoch.load(Ordering::Acquire));
+        self.engine
+            .request(|reply| Command::SetRepresentationState {
+                source,
+                epoch,
+                state,
+                reply,
+            })
+    }
+
+    pub fn set_representation_provider(
+        &self,
+        provider: &crate::representation::ProviderIdentity,
+        state: RepresentationState,
+    ) -> Result<StoreRevision, EngineError> {
+        let source = self.id.clone();
+        let epoch = ProducerEpoch::new(self.epoch.load(Ordering::Acquire));
+        self.engine
+            .request(|reply| Command::SetRepresentationProvider {
+                source,
+                epoch,
+                provider: provider.clone(),
+                state,
+                reply,
+            })
+    }
+
+    pub fn set_representation_state_if_provider(
+        &self,
+        epoch: ProducerEpoch,
+        provider: &crate::representation::ProviderIdentity,
+        state: RepresentationState,
+    ) -> Result<bool, EngineError> {
+        self.engine
+            .request(|reply| Command::SetRepresentationStateIfProvider {
+                source: self.id.clone(),
+                epoch,
+                provider: provider.clone(),
+                state,
+                reply,
+            })
     }
 
     pub fn begin_replace(&self, mode: ReplaceMode) -> Result<ReplaceSession, EngineError> {
@@ -446,7 +559,7 @@ impl Producer {
         self.apply_batch(Batch::new().upsert(item))
     }
 
-    pub fn remove(&self, key: impl Into<String>) -> Result<ApplyAck, EngineError> {
+    pub fn remove(&self, key: impl Into<std::ffi::OsString>) -> Result<ApplyAck, EngineError> {
         self.apply_batch(Batch::new().remove(key))
     }
 
@@ -487,7 +600,7 @@ impl ReplaceSession {
         self.apply_batch(Batch::new().upsert(item))
     }
 
-    pub fn remove(&self, key: impl Into<String>) -> Result<ApplyAck, EngineError> {
+    pub fn remove(&self, key: impl Into<std::ffi::OsString>) -> Result<ApplyAck, EngineError> {
         self.apply_batch(Batch::new().remove(key))
     }
 
@@ -568,6 +681,21 @@ enum Command {
         batch: Batch,
         reply: Reply<ApplyAck>,
     },
+    UpsertWithRevision {
+        source: SourceId,
+        epoch: ProducerEpoch,
+        item: Item,
+        reply: Reply<(ApplyAck, ItemRevision)>,
+    },
+    UpsertRepresentationsIfCurrent {
+        source: SourceId,
+        epoch: ProducerEpoch,
+        id: ItemId,
+        revision: ItemRevision,
+        provider: crate::representation::ProviderIdentity,
+        representations: Vec<crate::representation::RepresentationInput>,
+        reply: Reply<bool>,
+    },
     BeginReplace {
         source: SourceId,
         epoch: ProducerEpoch,
@@ -591,6 +719,26 @@ enum Command {
         epoch: ProducerEpoch,
         state: SourceState,
         reply: Reply<StoreRevision>,
+    },
+    SetRepresentationState {
+        source: SourceId,
+        epoch: ProducerEpoch,
+        state: RepresentationState,
+        reply: Reply<StoreRevision>,
+    },
+    SetRepresentationProvider {
+        source: SourceId,
+        epoch: ProducerEpoch,
+        provider: crate::representation::ProviderIdentity,
+        state: RepresentationState,
+        reply: Reply<StoreRevision>,
+    },
+    SetRepresentationStateIfProvider {
+        source: SourceId,
+        epoch: ProducerEpoch,
+        provider: crate::representation::ProviderIdentity,
+        state: RepresentationState,
+        reply: Reply<bool>,
     },
     SetQuery {
         query: String,
@@ -634,6 +782,19 @@ impl Cancellation for SearchToken {
     }
 }
 
+struct PublicationCancellation<'a> {
+    token: &'a SearchToken,
+    requests: &'a AtomicU64,
+    request: u64,
+}
+
+impl Cancellation for PublicationCancellation<'_> {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled() || self.requests.load(Ordering::Acquire) != self.request
+    }
+}
+
 enum WorkerJob {
     Search {
         query_revision: QueryRevision,
@@ -643,6 +804,7 @@ enum WorkerJob {
         token: Arc<SearchToken>,
         profile: Arc<SearchProfile>,
         result_batch: NonZeroUsize,
+        skip_ids: Option<Arc<std::collections::BTreeSet<ItemId>>>,
     },
 }
 
@@ -677,6 +839,7 @@ enum CoordinatorEvent {
 
 struct ActiveSearch {
     revision: QueryRevision,
+    request: u64,
     program: QueryProgram,
     token: Arc<SearchToken>,
     pending_jobs: usize,
@@ -705,6 +868,7 @@ struct Coordinator {
     config: EngineConfig,
     profile: Arc<SearchProfile>,
     store: Store,
+    index: Option<CandidateIndex>,
     session_id: SessionId,
     query_revision: u64,
     current_query: Option<(String, bool)>,
@@ -728,6 +892,7 @@ impl Coordinator {
         query_requests: Arc<AtomicU64>,
         compiler: QueryCompiler,
         mut config: EngineConfig,
+        indexed: bool,
     ) -> Self {
         let queue_capacity = config
             .command_capacity
@@ -756,6 +921,7 @@ impl Coordinator {
             config,
             profile,
             store: Store::default(),
+            index: indexed.then(CandidateIndex::new),
             session_id: SessionId::new(1),
             query_revision: 0,
             current_query: None,
@@ -832,6 +998,13 @@ impl Coordinator {
             }
             Command::AdvanceEpoch { source, reply } => {
                 let result = self.store.advance_epoch(&source).map_err(EngineError::from);
+                if result.is_ok() {
+                    // Advancing a producer epoch disables its previous provider;
+                    // discard readings from that provider before publishing.
+                    let change = self.store.clear_source_representations(&source);
+                    self.apply_change(change);
+                    self.publish();
+                }
                 let _ = reply.send(result);
             }
             Command::ApplyBatch {
@@ -861,6 +1034,79 @@ impl Coordinator {
                     .map_err(EngineError::from);
                 let _ = reply.send(result);
             }
+            Command::UpsertWithRevision {
+                source,
+                epoch,
+                item,
+                reply,
+            } => {
+                let result = self
+                    .store
+                    .apply_batch_with_limits(
+                        &source,
+                        epoch,
+                        None,
+                        Batch::new().upsert(item),
+                        self.config.normalization,
+                        self.config.store_limits,
+                    )
+                    .map(|change| {
+                        let item_revision = change.changed[0].revision;
+                        let ack = ApplyAck {
+                            store_revision: change.revision,
+                        };
+                        self.apply_change(change);
+                        (ack, item_revision)
+                    })
+                    .map_err(EngineError::from);
+                let _ = reply.send(result);
+            }
+            Command::UpsertRepresentationsIfCurrent {
+                source,
+                epoch,
+                id,
+                revision,
+                provider,
+                representations,
+                reply,
+            } => {
+                let current = self.store.get(&id);
+                let eligible = id.source() == &source
+                    && self.store.current_epoch(&source) == Ok(epoch)
+                    && current.is_some_and(|item| item.revision == revision)
+                    && self.store.representation_provider(&source) == Some(&provider)
+                    && representations
+                        .iter()
+                        .all(|entry| entry.provider() == &provider);
+                let result = if eligible {
+                    let Some(item) = self.store.rehydrate(&id) else {
+                        let _ = reply.send(Ok(false));
+                        return;
+                    };
+                    let enriched = representations
+                        .into_iter()
+                        .fold(item, |item, representation| {
+                            item.representation(representation)
+                        });
+                    self.store
+                        .apply_if_revision(
+                            &source,
+                            epoch,
+                            revision,
+                            enriched,
+                            self.config.normalization,
+                            self.config.store_limits,
+                        )
+                        .map(|change| {
+                            self.apply_change(change);
+                            true
+                        })
+                        .map_err(EngineError::from)
+                } else {
+                    Ok(false)
+                };
+                let _ = reply.send(result);
+            }
             Command::BeginReplace {
                 source,
                 epoch,
@@ -872,6 +1118,7 @@ impl Coordinator {
                     .begin_replace(&source, epoch, mode)
                     .map(|(id, replacement_epoch, change)| {
                         self.apply_change(change);
+                        self.publish();
                         (id, replacement_epoch)
                     })
                     .map_err(EngineError::from);
@@ -923,6 +1170,65 @@ impl Coordinator {
                 }
                 let _ = reply.send(result);
             }
+            Command::SetRepresentationState {
+                source,
+                epoch,
+                state,
+                reply,
+            } => {
+                let result = self
+                    .store
+                    .set_representation_state(&source, epoch, state)
+                    .map_err(EngineError::from);
+                if result.is_ok() {
+                    self.publish();
+                }
+                let _ = reply.send(result);
+            }
+            Command::SetRepresentationProvider {
+                source,
+                epoch,
+                provider,
+                state,
+                reply,
+            } => {
+                let previous = self.store.representation_provider(&source).cloned();
+                let switched = previous.as_ref() != Some(&provider);
+                let result = self
+                    .store
+                    .set_representation_provider(&source, epoch, provider, state)
+                    .map(|revision| {
+                        if switched {
+                            let change = self.store.clear_source_representations(&source);
+                            let current = change.revision;
+                            self.apply_change(change);
+                            current
+                        } else {
+                            revision
+                        }
+                    })
+                    .map_err(EngineError::from);
+                if result.is_ok() {
+                    self.publish();
+                }
+                let _ = reply.send(result);
+            }
+            Command::SetRepresentationStateIfProvider {
+                source,
+                epoch,
+                provider,
+                state,
+                reply,
+            } => {
+                let result = self
+                    .store
+                    .set_representation_state_if_provider(&source, epoch, &provider, state)
+                    .map_err(EngineError::from);
+                if result == Ok(true) {
+                    self.publish();
+                }
+                let _ = reply.send(result);
+            }
             Command::SetQuery {
                 query,
                 single_term,
@@ -933,10 +1239,11 @@ impl Coordinator {
                     self.query_requests.load(Ordering::Acquire) != request
                 });
                 let result = match compiled {
-                    Ok(program) => {
+                    Ok(program) if self.query_requests.load(Ordering::Acquire) == request => {
                         self.current_query = Some((query, single_term));
-                        Ok(self.start_query(program))
+                        Ok(self.start_query_requested(program, request))
                     }
+                    Ok(_) => Err(EngineError::Compile(CompileError::Cancelled)),
                     Err(error) => Err(EngineError::from(error)),
                 };
                 let _ = reply.send(result);
@@ -956,10 +1263,11 @@ impl Coordinator {
                     })
                 };
                 let result = match compiled {
-                    Some(Ok(program)) => {
+                    Some(Ok(program)) if !superseded() => {
                         self.compiler = replacement;
-                        Ok(Some(self.start_query(program)))
+                        Ok(Some(self.start_query_requested(program, request)))
                     }
+                    Some(Ok(_)) => Err(EngineError::Compile(CompileError::Cancelled)),
                     Some(Err(error)) => Err(EngineError::from(error)),
                     None => {
                         self.compiler = replacement;
@@ -986,7 +1294,13 @@ impl Coordinator {
         }
     }
 
+    #[cfg(test)]
     fn start_query(&mut self, program: QueryProgram) -> QueryRevision {
+        let request = self.query_requests.load(Ordering::Acquire);
+        self.start_query_requested(program, request)
+    }
+
+    fn start_query_requested(&mut self, program: QueryProgram, request: u64) -> QueryRevision {
         if let Some(active) = &self.active {
             active.token.cancelled.store(true, Ordering::Release);
         }
@@ -999,6 +1313,7 @@ impl Coordinator {
         let query_limitations = program.limitations().to_vec();
         self.active = Some(ActiveSearch {
             revision,
+            request,
             program,
             token,
             pending_jobs: 0,
@@ -1008,7 +1323,7 @@ impl Coordinator {
         });
         self.cache.clear();
         let items = self.store.items_snapshot();
-        self.schedule(items, 0..self.store.len());
+        self.schedule_indexed_query(items);
         self.publish();
         revision
     }
@@ -1016,6 +1331,9 @@ impl Coordinator {
     fn apply_change(&mut self, change: StoreChange) {
         if change.changed.is_empty() && change.removed.is_empty() {
             return;
+        }
+        if let Some(index) = &mut self.index {
+            index.apply_change(&change);
         }
         for id in change.removed {
             self.cache.remove(&id);
@@ -1030,7 +1348,56 @@ impl Coordinator {
         self.publish();
     }
 
+    fn schedule_indexed_query(&mut self, items: Arc<[Arc<PreparedItem>]>) {
+        let Some(index) = &self.index else {
+            let len = items.len();
+            self.schedule(items, 0..len);
+            return;
+        };
+        let Some(active) = &self.active else {
+            return;
+        };
+        let priority_ids = index.priority_ids(&active.program);
+        if priority_ids.is_empty() {
+            let len = items.len();
+            self.schedule(items, 0..len);
+            return;
+        }
+
+        // Schedule exact/prefix/rare-character hints first. Even if an index
+        // posting were stale, only live prepared items enter the job. Every
+        // remaining item is then searched under the same query generation.
+        let mut selected = std::collections::BTreeSet::new();
+        let mut priority = Vec::with_capacity(priority_ids.len());
+        for id in priority_ids {
+            if let Some(item) = self.store.get(&id) {
+                selected.insert(id);
+                priority.push(Arc::clone(item));
+            }
+        }
+        let priority: Arc<[Arc<PreparedItem>]> = Arc::from(priority);
+        let priority_len = priority.len();
+        let full_len = items.len();
+        self.schedule(priority, 0..priority_len);
+        if selected.len() == full_len {
+            return;
+        }
+        // Reuse the complete immutable snapshot and skip the small priority
+        // set in workers. This avoids allocating a second O(N) pointer array
+        // on every keystroke while still evaluating each item exactly once.
+        self.schedule_skipping(items, 0..full_len, Some(Arc::new(selected)));
+    }
+
     fn schedule(&mut self, items: Arc<[Arc<PreparedItem>]>, full_range: std::ops::Range<usize>) {
+        self.schedule_skipping(items, full_range, None);
+    }
+
+    fn schedule_skipping(
+        &mut self,
+        items: Arc<[Arc<PreparedItem>]>,
+        full_range: std::ops::Range<usize>,
+        skip_ids: Option<Arc<std::collections::BTreeSet<ItemId>>>,
+    ) {
         if full_range.is_empty() {
             return;
         }
@@ -1050,6 +1417,7 @@ impl Coordinator {
                 token: Arc::clone(&active.token),
                 profile: Arc::clone(&self.profile),
                 result_batch: self.config.snapshot_batch,
+                skip_ids: skip_ids.clone(),
             };
             self.job_backlog.push_back(job);
             active.pending_jobs += 1;
@@ -1171,8 +1539,17 @@ impl Coordinator {
     }
 
     fn publish(&mut self) {
-        self.last_publish = Instant::now();
-        self.snapshot_sequence = self.snapshot_sequence.wrapping_add(1);
+        let cancellation = self.active.as_ref().map(|active| PublicationCancellation {
+            token: &active.token,
+            requests: &self.query_requests,
+            request: active.request,
+        });
+        if cancellation
+            .as_ref()
+            .is_some_and(Cancellation::is_cancelled)
+        {
+            return;
+        }
         let mut limitations = self
             .active
             .as_ref()
@@ -1181,6 +1558,12 @@ impl Coordinator {
         let mut evaluated_items = 0usize;
         let mut matched_items = 0usize;
         for (id, cached) in &self.cache {
+            if cancellation
+                .as_ref()
+                .is_some_and(Cancellation::is_cancelled)
+            {
+                return;
+            }
             let Some(item) = self.store.get(id) else {
                 continue;
             };
@@ -1216,16 +1599,33 @@ impl Coordinator {
         }
         ranked.sort_unstable_by(compare);
 
+        if cancellation
+            .as_ref()
+            .is_some_and(Cancellation::is_cancelled)
+        {
+            return;
+        }
+
         let mut results = Vec::new();
         if let Some(active) = &self.active {
             for (item, score) in ranked {
-                match highlights(&active.program, item, score, &self.profile) {
-                    Ok(item_highlights) => results.push(SearchResult {
+                let guard = cancellation
+                    .as_ref()
+                    .expect("active search has cancellation");
+                if guard.is_cancelled() {
+                    return;
+                }
+                match trace_result_cancellable(&active.program, item, score, &self.profile, guard) {
+                    Ok(traced) => results.push(SearchResult {
                         item: Arc::clone(item),
                         score,
-                        highlights: item_highlights,
+                        highlights: traced.highlights,
+                        evidence: traced.evidence,
                     }),
                     Err(error) => {
+                        if guard.is_cancelled() {
+                            return;
+                        }
                         let limitation = Limitation::ResourceLimit {
                             detail: error.to_string(),
                         };
@@ -1252,23 +1652,39 @@ impl Coordinator {
             session_id: self.session_id,
             query_revision,
             store_revision: self.store.revision(),
-            sequence: SnapshotSequence::new(self.snapshot_sequence),
+            sequence: SnapshotSequence::new(self.snapshot_sequence.wrapping_add(1)),
             results,
             known_items,
             evaluated_items,
             matched_items,
             coverage,
             source_states: self.store.source_states(),
+            representation_states: self.store.representation_states(),
             limitations,
+            versions: crate::model::VersionStamp::new(
+                self.store.revision(),
+                self.active
+                    .as_ref()
+                    .map_or(0, |active| active.program.dictionary_generation()),
+            )
+            .with_candidate_index(self.index.as_ref().map_or(0, CandidateIndex::generation)),
         });
-        match self.latest.write() {
-            Ok(mut latest) => *latest = snapshot,
-            Err(poisoned) => {
-                // The value is one atomic Arc assignment; recovering cannot expose
-                // a partially-written SnapshotData.
-                *poisoned.into_inner() = snapshot;
-            }
+        let mut latest = match self.latest.write() {
+            Ok(latest) => latest,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // The request counter changes only while holding this write lock. A
+        // newer submission cannot slip between this check and the Arc swap.
+        if cancellation
+            .as_ref()
+            .is_some_and(Cancellation::is_cancelled)
+        {
+            return;
         }
+        self.last_publish = Instant::now();
+        self.snapshot_sequence = self.snapshot_sequence.wrapping_add(1);
+        *latest = snapshot;
+        drop(latest);
         self.subscribers
             .retain(|subscriber| match subscriber.try_send(()) {
                 Ok(()) | Err(TrySendError::Full(())) => true,
@@ -1289,6 +1705,7 @@ fn worker_loop(jobs: &Receiver<WorkerJob>, events: &Sender<WorkerEvent>) {
                 token,
                 profile,
                 result_batch,
+                skip_ids,
             } => {
                 let dictionary_generation = program.dictionary_generation();
                 let mut evaluations = Vec::with_capacity(result_batch.get());
@@ -1296,6 +1713,12 @@ fn worker_loop(jobs: &Receiver<WorkerJob>, events: &Sender<WorkerEvent>) {
                 for index in range {
                     if token.cancelled.load(Ordering::Acquire) {
                         break;
+                    }
+                    if skip_ids
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&items[index].id))
+                    {
+                        continue;
                     }
                     let result = catch_unwind(AssertUnwindSafe(|| {
                         score_item_cancellable(
@@ -1435,6 +1858,41 @@ mod tests {
         engine.shutdown().expect("shutdown");
     }
 
+    #[test]
+    fn query_invalidation_waits_for_an_in_progress_snapshot_assignment() {
+        let engine = Engine::new(EngineConfig::default(), StaticExpander::new()).expect("engine");
+        let publication = engine.inner.latest.write().expect("publication lock");
+        let before = engine.inner.query_requests.load(Ordering::Acquire);
+        let (started_tx, started_rx) = bounded(1);
+        let (finished_tx, finished_rx) = bounded(1);
+        let submitting = engine.clone();
+        let task = thread::spawn(move || {
+            started_tx.send(()).expect("signal attempt");
+            let request = submitting.supersede_query().expect("new request");
+            finished_tx.send(request).expect("signal invalidation");
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("submission attempted");
+        assert!(
+            matches!(
+                finished_rx.recv_timeout(Duration::from_millis(20)),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout)
+            ),
+            "a new request cannot invalidate an unfinished Arc assignment"
+        );
+        assert_eq!(engine.inner.query_requests.load(Ordering::Acquire), before);
+        drop(publication);
+        assert_eq!(
+            finished_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("request released"),
+            before.wrapping_add(1)
+        );
+        task.join().expect("submitter thread");
+        engine.shutdown().expect("shutdown");
+    }
+
     fn wait_complete(engine: &Engine, revision: QueryRevision) -> Snapshot {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1512,7 +1970,9 @@ mod tests {
             matched_items: 0,
             coverage: Coverage::Complete,
             source_states: Vec::new(),
+            representation_states: Vec::new(),
             limitations: Vec::new(),
+            versions: crate::model::VersionStamp::new(StoreRevision::new(0), 0),
         })));
         let requests = Arc::new(AtomicU64::new(0));
         let config = EngineConfig {
@@ -1523,8 +1983,15 @@ mod tests {
             .normalization(config.normalization)
             .costs(config.profile.costs())
             .limits(config.query_limits);
-        let mut coordinator =
-            Coordinator::new(commands_rx, controls_rx, latest, requests, compiler, config);
+        let mut coordinator = Coordinator::new(
+            commands_rx,
+            controls_rx,
+            latest,
+            requests,
+            compiler,
+            config,
+            false,
+        );
 
         let source = SourceId::new("files");
         let epoch = coordinator
@@ -1758,7 +2225,7 @@ mod tests {
             let keys = snapshot
                 .results()
                 .iter()
-                .map(|result| result.item_id().key().to_owned())
+                .map(|result| result.item_id().key_utf8().expect("UTF-8 key").to_owned())
                 .collect();
             engine.shutdown().expect("shutdown");
             keys
@@ -1775,7 +2242,12 @@ mod tests {
             snapshot
                 .results()
                 .iter()
-                .map(|result| (result.item_id().key().to_owned(), result.score().cost()))
+                .map(|result| {
+                    (
+                        result.item_id().key_utf8().expect("UTF-8 key").to_owned(),
+                        result.score().cost(),
+                    )
+                })
                 .collect()
         }
 
@@ -1824,5 +2296,250 @@ mod tests {
             }
         }
         engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn indexed_priority_batch_arrives_before_the_complete_scan() {
+        let (_commands_tx, commands_rx) = bounded(1);
+        let (_controls_tx, controls_rx) = bounded(1);
+        let latest = Arc::new(RwLock::new(Arc::new(SnapshotData {
+            session_id: SessionId::new(1),
+            query_revision: QueryRevision::new(0),
+            store_revision: StoreRevision::new(0),
+            sequence: SnapshotSequence::new(0),
+            results: Vec::new(),
+            known_items: 0,
+            evaluated_items: 0,
+            matched_items: 0,
+            coverage: Coverage::Complete,
+            source_states: Vec::new(),
+            representation_states: Vec::new(),
+            limitations: Vec::new(),
+            versions: crate::model::VersionStamp::new(StoreRevision::new(0), 0),
+        })));
+        let config = EngineConfig {
+            worker_count: NonZeroUsize::MIN,
+            snapshot_batch: NonZeroUsize::MIN,
+            ..EngineConfig::default()
+        };
+        let compiler = QueryCompiler::new(StaticExpander::new())
+            .normalization(config.normalization)
+            .costs(config.profile.costs())
+            .limits(config.query_limits);
+        let mut coordinator = Coordinator::new(
+            commands_rx,
+            controls_rx,
+            Arc::clone(&latest),
+            Arc::new(AtomicU64::new(0)),
+            compiler,
+            config,
+            true,
+        );
+        let source = SourceId::new("files");
+        let epoch = coordinator
+            .store
+            .create_source(source.clone())
+            .expect("source");
+        let change = coordinator
+            .store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new()
+                    .upsert(Item::new("a").field("stem", "alpha"))
+                    .upsert(Item::new("b").field("stem", "an implausibly long gap to target"))
+                    .upsert(Item::new("z").field("stem", "target")),
+                coordinator.config.normalization,
+            )
+            .expect("batch");
+        coordinator.apply_change(change);
+        let revision =
+            coordinator.start_query(coordinator.compiler.compile("target").expect("query"));
+        assert!(
+            coordinator.job_backlog.len() >= 2,
+            "complement was not scheduled"
+        );
+
+        let mut scheduled = std::collections::BTreeSet::new();
+        for job in &coordinator.job_backlog {
+            let WorkerJob::Search {
+                items,
+                range,
+                skip_ids,
+                ..
+            } = job;
+            for item in &items[range.clone()] {
+                if skip_ids.as_ref().is_some_and(|ids| ids.contains(&item.id)) {
+                    continue;
+                }
+                assert!(
+                    scheduled.insert(item.id.clone()),
+                    "candidate scheduled twice"
+                );
+            }
+        }
+        assert_eq!(scheduled.len(), coordinator.store.len());
+        let WorkerJob::Search {
+            items: priority_items,
+            range: priority_range,
+            ..
+        } = coordinator.job_backlog.front().expect("priority job");
+        assert_eq!(
+            priority_items[priority_range.start].id.key_utf8(),
+            Some("z")
+        );
+
+        // The first priority item can be published while the complement is
+        // still unevaluated. Use its actual ranking score so the normal
+        // Top-K trace path is exercised.
+        let priority_item = Arc::clone(&priority_items[priority_range.start]);
+        let mut scratch = ScoreScratch::default();
+        let score = score_item_cancellable(
+            &mut scratch,
+            &coordinator.active.as_ref().expect("active").program,
+            &priority_item,
+            &coordinator.profile,
+            &*coordinator.active.as_ref().expect("active").token,
+        )
+        .expect("score")
+        .expect("match");
+        let generation = coordinator
+            .active
+            .as_ref()
+            .expect("active")
+            .program
+            .dictionary_generation();
+        coordinator.handle_event(WorkerEvent::Progress {
+            query_revision: revision,
+            dictionary_generation: generation,
+            items: Arc::from([priority_item]),
+            evaluations: vec![Evaluation {
+                item_index: 0,
+                result: Ok(Some(score)),
+            }],
+        });
+        let first = latest.read().expect("snapshot lock");
+        assert_eq!(first.results[0].item_id().key_utf8(), Some("z"));
+        assert!(matches!(first.coverage, Coverage::Partial { .. }));
+        assert_eq!(
+            first.versions.candidate_index(),
+            coordinator.index.as_ref().expect("index").generation()
+        );
+    }
+
+    #[test]
+    fn indexed_final_results_match_oracle_after_updates_and_long_gaps() {
+        fn summary(snapshot: &Snapshot) -> Vec<(String, Score)> {
+            snapshot
+                .results()
+                .iter()
+                .map(|result| {
+                    (
+                        result.item_id().key_utf8().expect("UTF-8 key").to_owned(),
+                        result.score(),
+                    )
+                })
+                .collect()
+        }
+
+        let config = EngineConfig {
+            worker_count: NonZeroUsize::MIN,
+            snapshot_batch: NonZeroUsize::new(8).expect("non-zero"),
+            ..EngineConfig::default()
+        };
+        let expander = StaticExpander::new().with(
+            "syokakinaika",
+            "消化器内科",
+            InterpretationKind::DictionaryExact,
+        );
+        let oracle = Engine::new(config.clone(), expander.clone()).expect("oracle");
+        let indexed = Engine::new_indexed(config, expander).expect("indexed");
+        let oracle_source = oracle.create_source("files").expect("oracle source");
+        let indexed_source = indexed.create_source("files").expect("indexed source");
+        let initial = Batch::new()
+            .upsert(Item::new("literal").field("stem", "syokakinaika"))
+            .upsert(Item::new("japanese").field("stem", "消化器内科"))
+            .upsert(Item::new("gap").field(
+                "stem",
+                "s_____y_____o_____k_____a_____k_____i_____n_____a_____i_____k_____a",
+            ))
+            .upsert(Item::new("misc").field("stem", "different"));
+        oracle_source
+            .apply_batch(initial.clone())
+            .expect("oracle batch");
+        indexed_source.apply_batch(initial).expect("indexed batch");
+
+        for query in ["syokakinaika", "snk", "different"] {
+            let oracle_revision = oracle.set_query(query).expect("oracle query");
+            let indexed_revision = indexed.set_query(query).expect("indexed query");
+            let oracle_snapshot = wait_complete(&oracle, oracle_revision);
+            let indexed_snapshot = wait_complete(&indexed, indexed_revision);
+            assert_eq!(
+                summary(&indexed_snapshot),
+                summary(&oracle_snapshot),
+                "query {query}"
+            );
+            assert_eq!(
+                indexed_snapshot.versions().corpus(),
+                indexed_snapshot.store_revision()
+            );
+            assert!(indexed_snapshot.versions().candidate_index() > 0);
+            assert_eq!(oracle_snapshot.versions().candidate_index(), 0);
+        }
+
+        let before_generation = indexed
+            .latest_snapshot()
+            .expect("snapshot")
+            .versions()
+            .candidate_index();
+        oracle_source
+            .upsert(Item::new("japanese").field("stem", "変更後"))
+            .expect("oracle update");
+        indexed_source
+            .upsert(Item::new("japanese").field("stem", "変更後"))
+            .expect("indexed update");
+        oracle_source.remove("literal").expect("oracle delete");
+        indexed_source.remove("literal").expect("indexed delete");
+        let oracle_revision = oracle.set_query("syokakinaika").expect("oracle query");
+        let indexed_revision = indexed.set_query("syokakinaika").expect("indexed query");
+        let oracle_snapshot = wait_complete(&oracle, oracle_revision);
+        let indexed_snapshot = wait_complete(&indexed, indexed_revision);
+        assert_eq!(summary(&indexed_snapshot), summary(&oracle_snapshot));
+        assert!(indexed_snapshot.versions().candidate_index() > before_generation);
+
+        let before_replace = indexed_snapshot.versions().candidate_index();
+        let oracle_replacement = oracle_source
+            .begin_replace(ReplaceMode::Atomic)
+            .expect("oracle replacement");
+        let indexed_replacement = indexed_source
+            .begin_replace(ReplaceMode::Atomic)
+            .expect("indexed replacement");
+        oracle_replacement
+            .upsert(Item::new("fresh").field("stem", "新しい候補"))
+            .expect("oracle staged upsert");
+        indexed_replacement
+            .upsert(Item::new("fresh").field("stem", "新しい候補"))
+            .expect("indexed staged upsert");
+        assert_eq!(
+            indexed
+                .latest_snapshot()
+                .expect("staging snapshot")
+                .versions()
+                .candidate_index(),
+            before_replace
+        );
+        oracle_replacement.commit().expect("oracle commit");
+        indexed_replacement.commit().expect("indexed commit");
+        let oracle_revision = oracle.set_query("新しい候補").expect("oracle query");
+        let indexed_revision = indexed.set_query("新しい候補").expect("indexed query");
+        let oracle_snapshot = wait_complete(&oracle, oracle_revision);
+        let indexed_snapshot = wait_complete(&indexed, indexed_revision);
+        assert_eq!(summary(&indexed_snapshot), summary(&oracle_snapshot));
+        assert_eq!(indexed_snapshot.results().len(), 1);
+        assert!(indexed_snapshot.versions().candidate_index() > before_replace);
+
+        oracle.shutdown().expect("oracle shutdown");
+        indexed.shutdown().expect("indexed shutdown");
     }
 }

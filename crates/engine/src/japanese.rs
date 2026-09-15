@@ -4,13 +4,14 @@ use std::fmt;
 #[cfg(feature = "migemo")]
 use std::path::Path;
 
-use crate::model::InterpretationKind;
+use crate::model::{InterpretationKind, TransformationReason};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expansion<'a> {
     text: Cow<'a, str>,
     kind: InterpretationKind,
     additional_cost: u32,
+    reason: Option<TransformationReason>,
 }
 
 impl<'a> Expansion<'a> {
@@ -20,6 +21,7 @@ impl<'a> Expansion<'a> {
             text: Cow::Borrowed(text),
             kind,
             additional_cost: 0,
+            reason: None,
         }
     }
 
@@ -29,12 +31,19 @@ impl<'a> Expansion<'a> {
             text: Cow::Owned(text),
             kind,
             additional_cost: 0,
+            reason: None,
         }
     }
 
     #[must_use]
     pub const fn additional_cost(mut self, cost: u32) -> Self {
         self.additional_cost = cost;
+        self
+    }
+
+    #[must_use]
+    pub const fn reason(mut self, reason: TransformationReason) -> Self {
+        self.reason = Some(reason);
         self
     }
 
@@ -51,6 +60,11 @@ impl<'a> Expansion<'a> {
     #[must_use]
     pub const fn cost(&self) -> u32 {
         self.additional_cost
+    }
+
+    #[must_use]
+    pub const fn transformation_reason(&self) -> Option<TransformationReason> {
+        self.reason
     }
 }
 
@@ -188,9 +202,11 @@ impl JapaneseExpander for StaticExpander {
 #[cfg(feature = "migemo")]
 mod migemo {
     use std::fs;
+    use std::io::Cursor;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use rustmigemo::migemo::compact_dictionary::CompactDictionary;
+    use rustmigemo::migemo::louds_trie::LoudsTrie;
     use thiserror::Error;
     use unicode_normalization::{UnicodeNormalization, is_nfc};
 
@@ -207,10 +223,49 @@ mod migemo {
 
     struct Backend {
         dictionary: CompactDictionary,
+        safe_keys: SafeKeyTrie,
         romaji: RomajiTable,
         reading_variants: ReadingVariants,
         dictionary_segmentation: DictionarySegmentation,
         generation: u64,
+    }
+
+    /// A second, bounded view of the dictionary key trie. rustmigemo's
+    /// `LoudsTrie::first_child` reads one bit past the end for an unknown key
+    /// ending at a leaf. Its panic is caught by the adapter, but the panic
+    /// hook still writes to stderr in an interactive finder. Check the
+    /// reachable path before calling the upstream lookup.
+    #[derive(Debug)]
+    struct SafeKeyTrie(LoudsTrie);
+
+    impl SafeKeyTrie {
+        fn node_for(&self, key: &[u16]) -> Option<usize> {
+            let trie = &self.0;
+            let bits = &trie.bit_vector;
+            let mut node = 1usize;
+            for &character in key {
+                if node == 0 || node >= trie.edges.len() {
+                    return None;
+                }
+                let child_bit = bits.select(node, false).checked_add(1)?;
+                if child_bit >= bits.size() || !bits.get(child_bit) {
+                    return None;
+                }
+                let first_child = bits.rank(child_bit, true).checked_add(1)?;
+                let edge_bit = bits.select(first_child, true);
+                let end_bit = bits.next_clear_bit(edge_bit).min(bits.size());
+                let child_count = end_bit.saturating_sub(edge_bit);
+                let last_child = first_child.checked_add(child_count)?;
+                let edges = trie.edges.get(first_child..last_child)?;
+                let index = edges.binary_search(&character).ok()?;
+                node = first_child + index;
+            }
+            Some(node)
+        }
+
+        fn contains(&self, key: &[u16]) -> bool {
+            self.node_for(key).is_some()
+        }
     }
 
     impl fmt::Debug for Backend {
@@ -401,9 +456,15 @@ mod migemo {
             // bounds-checking unwraps. Keep that dependency panic at this adapter.
             let dictionary = catch_unwind(AssertUnwindSafe(|| CompactDictionary::new(&bytes)))
                 .map_err(|_| MigemoError::InvalidDictionary)?;
+            let safe_keys = catch_unwind(AssertUnwindSafe(|| {
+                let mut cursor = Cursor::new(&bytes);
+                SafeKeyTrie(CompactDictionary::read_trie(&mut cursor, true))
+            }))
+            .map_err(|_| MigemoError::InvalidDictionary)?;
             Ok(Self {
                 inner: Backend {
                     dictionary,
+                    safe_keys,
                     romaji: table,
                     reading_variants: ReadingVariants::default(),
                     dictionary_segmentation: DictionarySegmentation::default(),
@@ -450,6 +511,7 @@ mod migemo {
             let lower = lower.as_ref();
             let Backend {
                 dictionary,
+                safe_keys,
                 romaji,
                 reading_variants,
                 dictionary_segmentation,
@@ -476,17 +538,23 @@ mod migemo {
                         }
                         dictionary_key.clear();
                         dictionary_key.extend(reading.encode_utf16());
-                        if !dictionary_search(dictionary, &dictionary_key, &mut |encoded| {
-                            utf16_to_string_into(&encoded, &mut dictionary_word);
-                            emit(Expansion::borrowed(
-                                &dictionary_word,
-                                InterpretationKind::DictionaryExact,
-                            ))
-                        })? {
+                        if !dictionary_search(
+                            dictionary,
+                            safe_keys,
+                            &dictionary_key,
+                            &mut |encoded| {
+                                utf16_to_string_into(&encoded, &mut dictionary_word);
+                                emit(Expansion::borrowed(
+                                    &dictionary_word,
+                                    InterpretationKind::DictionaryExact,
+                                ))
+                            },
+                        )? {
                             return Ok(false);
                         }
                         emit_two_part_dictionary_expansions(
                             dictionary,
+                            safe_keys,
                             reading,
                             InterpretationKind::DictionaryExact,
                             *dictionary_segmentation,
@@ -531,6 +599,7 @@ mod migemo {
                             dictionary_key.extend(reading.encode_utf16());
                             if !dictionary_predictive_search(
                                 dictionary,
+                                safe_keys,
                                 &dictionary_key,
                                 &mut |encoded| {
                                     utf16_to_string_into(&encoded, &mut dictionary_word);
@@ -544,6 +613,7 @@ mod migemo {
                             }
                             emit_two_part_dictionary_expansions(
                                 dictionary,
+                                safe_keys,
                                 reading,
                                 InterpretationKind::DictionaryPrefix,
                                 *dictionary_segmentation,
@@ -601,17 +671,28 @@ mod migemo {
 
     fn dictionary_search(
         dictionary: &CompactDictionary,
+        safe_keys: &SafeKeyTrie,
         key: &Vec<u16>,
         visit: &mut impl FnMut(Vec<u16>) -> bool,
     ) -> Result<bool, ExpansionError> {
+        if !safe_keys.contains(key) {
+            return Ok(true);
+        }
         dictionary_values(|| dictionary.search(key), visit)
     }
 
     fn dictionary_predictive_search(
         dictionary: &CompactDictionary,
+        safe_keys: &SafeKeyTrie,
         key: &[u16],
         visit: &mut impl FnMut(Vec<u16>) -> bool,
     ) -> Result<bool, ExpansionError> {
+        // A completed input prefix may point at a leaf entry itself (for
+        // example `kensak` predicts `けんさく`); the upstream predictive
+        // iterator includes that node before visiting descendants.
+        if !safe_keys.contains(key) {
+            return Ok(true);
+        }
         dictionary_values(|| dictionary.predictive_search(key), visit)
     }
 
@@ -639,6 +720,7 @@ mod migemo {
 
     fn emit_two_part_dictionary_expansions(
         dictionary: &CompactDictionary,
+        safe_keys: &SafeKeyTrie,
         reading: &str,
         kind: InterpretationKind,
         segmentation: DictionarySegmentation,
@@ -673,6 +755,7 @@ mod migemo {
 
             collect_dictionary_values(
                 dictionary,
+                safe_keys,
                 &left_key,
                 segmentation.max_values_per_part,
                 &mut left_values,
@@ -682,6 +765,7 @@ mod migemo {
             }
             collect_dictionary_values(
                 dictionary,
+                safe_keys,
                 &right_key,
                 segmentation.max_values_per_part,
                 &mut right_values,
@@ -714,13 +798,14 @@ mod migemo {
 
     fn collect_dictionary_values(
         dictionary: &CompactDictionary,
+        safe_keys: &SafeKeyTrie,
         key: &Vec<u16>,
         limit: usize,
         output: &mut Vec<String>,
     ) -> Result<(), ExpansionError> {
         output.clear();
         let mut exceeded = false;
-        dictionary_search(dictionary, key, &mut |encoded| {
+        dictionary_search(dictionary, safe_keys, key, &mut |encoded| {
             if output.len() >= limit {
                 exceeded = true;
                 return false;
@@ -904,6 +989,30 @@ mod migemo {
                     right.into_iter().map(str::to_owned).collect(),
                 ),
             ]))
+        }
+
+        #[test]
+        fn safe_key_guard_rejects_missing_leaf_and_preserves_prefixes() {
+            let adapter = RustMigemo::from_bytes(two_part_dictionary(vec!["消化器"], vec!["内科"]))
+                .expect("fixture dictionary");
+            let keys = &adapter.inner.safe_keys;
+            assert!(keys.contains(&"しょうかき".encode_utf16().collect::<Vec<_>>()));
+            assert!(keys.contains(&"しょう".encode_utf16().collect::<Vec<_>>()));
+            assert!(!keys.contains(&"しょうかきx".encode_utf16().collect::<Vec<_>>()));
+            assert!(keys.contains(&"ないか".encode_utf16().collect::<Vec<_>>()));
+
+            let mut visited = false;
+            dictionary_search(
+                &adapter.inner.dictionary,
+                keys,
+                &"ないかx".encode_utf16().collect(),
+                &mut |_| {
+                    visited = true;
+                    true
+                },
+            )
+            .expect("unknown key is skipped without upstream traversal");
+            assert!(!visited);
         }
 
         #[test]

@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -14,7 +14,7 @@ use std::time::Duration;
 use kasane_engine::{
     Batch, Coverage, DictionarySegmentation, Engine, EngineConfig, Expansion, ExpansionError, Item,
     JapaneseExpander, LiteralOnly, PendingQuery, QueryRevision, RustMigemo, SearchProfile,
-    Snapshot, Source, SourceState,
+    Snapshot, Source, SourceState, TypoExpanding,
 };
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
@@ -60,6 +60,17 @@ kill, yank, and undo bindings remain available.
 fn main() -> ExitCode {
     match run(env::args_os().skip(1)) {
         Ok(RunOutcome::Selected(path)) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let mut stdout = io::stdout().lock();
+                if stdout.write_all(path.as_os_str().as_bytes()).is_err()
+                    || stdout.write_all(b"\n").is_err()
+                {
+                    return ExitCode::from(2);
+                }
+            }
+            #[cfg(not(unix))]
             println!("{}", path.display());
             ExitCode::SUCCESS
         }
@@ -92,7 +103,7 @@ where
 
     let root =
         env::current_dir().map_err(|error| format!("cannot read current directory: {error}"))?;
-    let engine = Engine::new(cli_engine_config(), expander)
+    let engine = Engine::new_indexed(cli_engine_config(), expander)
         .map_err(|error| format!("cannot start search engine: {error}"))?;
 
     let result = run_editor(&engine, root);
@@ -113,6 +124,7 @@ fn cli_engine_config() -> EngineConfig {
             .field_cost(STEM_FIELD, 0)
             .field_cost(NAME_FIELD, 2)
             .field_cost(PATH_FIELD, 8)
+            .protect_original_exact(STEM_FIELD)
             .default_field_cost(8),
         ..EngineConfig::default()
     }
@@ -169,7 +181,6 @@ fn run_editor(engine: &Engine, root: PathBuf) -> Result<RunOutcome, String> {
     let outcome = match input {
         Ok(query) => shared
             .selected_path(&query)
-            .map(PathBuf::from)
             .map_or(RunOutcome::Cancelled, RunOutcome::Selected),
         Err(ReadlineError::Interrupted | ReadlineError::Eof) => RunOutcome::Cancelled,
         Err(error) => {
@@ -381,7 +392,7 @@ fn discover_files(root: PathBuf, source: Source, shared: Arc<Shared>) -> Result<
     Ok(())
 }
 
-fn apply_discovery_batch(source: &Source, paths: &mut Vec<String>) -> Result<usize, String> {
+fn apply_discovery_batch(source: &Source, paths: &mut Vec<PathBuf>) -> Result<usize, String> {
     let applied = paths.len();
     let mut batch = Batch::new();
     for path in paths.drain(..) {
@@ -393,20 +404,23 @@ fn apply_discovery_batch(source: &Source, paths: &mut Vec<String>) -> Result<usi
     Ok(applied)
 }
 
-fn file_item(path: String) -> Item {
-    let candidate = Path::new(&path);
+fn file_item(path: PathBuf) -> Item {
+    let candidate = path.as_path();
     let name = candidate
         .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or(&path);
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned();
     let stem = candidate
         .file_stem()
-        .and_then(OsStr::to_str)
-        .unwrap_or(name);
-    Item::new(path.clone())
+        .unwrap_or_else(|| OsStr::new(&name))
+        .to_string_lossy()
+        .into_owned();
+    let display = path.to_string_lossy().into_owned();
+    Item::new(path.into_os_string())
         .field(STEM_FIELD, stem)
         .field(NAME_FIELD, name)
-        .field(PATH_FIELD, path)
+        .field(PATH_FIELD, display)
 }
 
 fn fail_discovery(source: &Source, shared: &Shared, error: String) -> Result<(), String> {
@@ -463,7 +477,7 @@ where
 #[derive(Debug)]
 enum CliExpander {
     Literal(LiteralOnly),
-    Migemo(Box<RustMigemo>),
+    Migemo(Box<TypoExpanding<RustMigemo>>),
 }
 
 impl JapaneseExpander for CliExpander {
@@ -500,6 +514,7 @@ fn load_expander(dictionary: Option<&Path>) -> Result<CliExpander, String> {
     };
     RustMigemo::load(dictionary)
         .map(|expander| expander.with_dictionary_segmentation(DictionarySegmentation::TWO_PART))
+        .map(TypoExpanding::new)
         .map(Box::new)
         .map(CliExpander::Migemo)
         .map_err(|error| format!("cannot load dictionary {}: {error}", dictionary.display()))
@@ -515,14 +530,13 @@ enum RunOutcome {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct DiscoveryStats {
     skipped_unreadable: usize,
-    skipped_unrepresentable: usize,
     cancelled: bool,
 }
 
 fn walk_files(
     root: &Path,
     mut should_stop: impl FnMut() -> bool,
-    mut visit: impl FnMut(String) -> bool,
+    mut visit: impl FnMut(PathBuf) -> bool,
 ) -> io::Result<DiscoveryStats> {
     let mut stats = DiscoveryStats::default();
     let mut directories = VecDeque::from([root.to_owned()]);
@@ -581,15 +595,7 @@ fn walk_files(
                 .strip_prefix(root)
                 .expect("read_dir entries remain below the search root")
                 .to_owned();
-            let Some(relative) = relative.to_str() else {
-                stats.skipped_unrepresentable += 1;
-                continue;
-            };
-            if relative.chars().any(char::is_control) {
-                stats.skipped_unrepresentable += 1;
-                continue;
-            }
-            if !visit(relative.to_owned()) {
+            if !visit(relative) {
                 stats.cancelled = true;
                 return Ok(stats);
             }
@@ -601,8 +607,8 @@ fn walk_files(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Candidate {
-    key: String,
-    path: String,
+    key: OsString,
+    path: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -655,7 +661,6 @@ enum DiscoveryStatus {
 struct DiscoveryView {
     indexed: usize,
     skipped_unreadable: usize,
-    skipped_unrepresentable: usize,
     status: DiscoveryStatus,
 }
 
@@ -665,6 +670,7 @@ struct SharedState {
     last_input: Option<String>,
     request: Option<SearchRequest>,
     view: SearchView,
+    selected_key: Option<OsString>,
     discovery: DiscoveryView,
     stopped: bool,
 }
@@ -683,10 +689,10 @@ impl Shared {
                 last_input: None,
                 request: None,
                 view: SearchView::searching(String::new(), 0),
+                selected_key: None,
                 discovery: DiscoveryView {
                     indexed: 0,
                     skipped_unreadable: 0,
-                    skipped_unrepresentable: 0,
                     status: DiscoveryStatus::Scanning,
                 },
                 stopped: false,
@@ -708,6 +714,9 @@ impl Shared {
         }
         state.generation = state.generation.saturating_add(1);
         state.last_input = Some(input.to_owned());
+        if let Some(candidate) = state.view.candidates.get(state.view.selected) {
+            state.selected_key = Some(candidate.key.clone());
+        }
         let request = SearchRequest {
             generation: state.generation,
             query: input.to_owned(),
@@ -754,9 +763,9 @@ impl Shared {
             .results()
             .iter()
             .filter_map(|result| {
-                result.field_value(PATH_FIELD, 0).map(|path| Candidate {
+                result.field_value(PATH_FIELD, 0).map(|_| Candidate {
                     key: result.item_id().key().to_owned(),
-                    path: path.to_owned(),
+                    path: PathBuf::from(result.item_id().key()),
                 })
             })
             .collect::<Vec<_>>();
@@ -767,13 +776,14 @@ impl Shared {
             return false;
         }
 
-        let selected_key = state
-            .view
-            .candidates
-            .get(state.view.selected)
-            .map(|candidate| candidate.key.as_str());
-        let selected = selected_key
-            .and_then(|key| candidates.iter().position(|candidate| candidate.key == key))
+        let selected = state
+            .selected_key
+            .as_ref()
+            .and_then(|key| {
+                candidates
+                    .iter()
+                    .position(|candidate| &candidate.key == key)
+            })
             .unwrap_or(0);
         state.view = SearchView {
             query: request.query.clone(),
@@ -820,7 +830,6 @@ impl Shared {
         state.discovery = DiscoveryView {
             indexed,
             skipped_unreadable: stats.skipped_unreadable,
-            skipped_unrepresentable: stats.skipped_unrepresentable,
             status: DiscoveryStatus::Ready,
         };
         state.view.known_items = state.view.known_items.max(indexed);
@@ -849,9 +858,14 @@ impl Shared {
             Direction::Previous => state.view.selected.saturating_sub(1),
             Direction::Next => (state.view.selected + 1).min(state.view.candidates.len() - 1),
         };
+        state.selected_key = state
+            .view
+            .candidates
+            .get(state.view.selected)
+            .map(|candidate| candidate.key.clone());
     }
 
-    fn selected_path(&self, input: &str) -> Option<String> {
+    fn selected_path(&self, input: &str) -> Option<PathBuf> {
         let state = self.lock();
         if state.view.query != input || matches!(state.view.status, SearchStatus::Searching) {
             return None;
@@ -903,10 +917,10 @@ impl Shared {
                 output.push_str(&format!(" · discovery error: {error}"));
             }
         }
-        if state.discovery.skipped_unreadable > 0 || state.discovery.skipped_unrepresentable > 0 {
+        if state.discovery.skipped_unreadable > 0 {
             output.push_str(&format!(
-                " · {} unreadable · {} unsupported",
-                state.discovery.skipped_unreadable, state.discovery.skipped_unrepresentable
+                " · {} unreadable",
+                state.discovery.skipped_unreadable
             ));
         }
         output.push_str("\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel");
@@ -929,10 +943,22 @@ impl Shared {
             } else {
                 "  "
             });
-            output.push_str(&candidate.path);
+            output.push_str(&escape_display_path(&candidate.path));
         }
         output
     }
+}
+
+fn escape_display_path(path: &Path) -> String {
+    let mut display = String::new();
+    for ch in path.to_string_lossy().chars() {
+        if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            display.extend(ch.escape_default());
+        } else {
+            display.push(ch);
+        }
+    }
+    display
 }
 
 struct ActiveSearch {
@@ -1127,7 +1153,10 @@ mod tests {
         )
         .expect("walk files");
         paths.sort_unstable();
-        assert_eq!(paths, ["README.md", "src/main.rs"]);
+        assert_eq!(
+            paths,
+            [PathBuf::from("README.md"), PathBuf::from("src/main.rs")]
+        );
         assert_eq!(stats, DiscoveryStats::default());
         fs::remove_dir_all(&root).expect("remove temporary directory");
     }
@@ -1156,7 +1185,7 @@ mod tests {
         let position = |expected: &str| {
             paths
                 .iter()
-                .position(|path| path == expected)
+                .position(|path| path == Path::new(expected))
                 .unwrap_or_else(|| panic!("missing {expected:?} in {paths:?}"))
         };
         let last_near = position("first/near.txt").max(position("second/near.txt"));
@@ -1196,11 +1225,12 @@ mod tests {
         let expander = StaticExpander::new().with("tamitti", "たみっち", InterpretationKind::Kana);
         let engine = Engine::new(cli_engine_config(), expander).expect("engine");
         let source = engine.create_source(SOURCE_ID).expect("source");
-        let mut paths = vec![
+        let paths = vec![
             "Library/t-a-m-i-t-t-i/noise.txt".to_owned(),
             "Downloads/たみっち.jpg".to_owned(),
         ];
-        apply_discovery_batch(&source, &mut paths).expect("index fixture files");
+        apply_discovery_batch(&source, &mut paths.into_iter().map(PathBuf::from).collect())
+            .expect("index fixture files");
         source.set_state(SourceState::Ready).expect("ready");
 
         let revision = engine.set_query("tamitti").expect("query");
@@ -1253,7 +1283,12 @@ mod tests {
         let ranked = snapshot
             .results()
             .iter()
-            .map(|result| (result.item_id().key(), result.score().cost()))
+            .map(|result| {
+                (
+                    result.item_id().key_utf8().expect("fixture"),
+                    result.score().cost(),
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(ranked, [("stem", 0), ("name", 2), ("path", 8)]);
 
@@ -1287,7 +1322,7 @@ mod tests {
 
         wait_until(|| matches!(shared.lock().view.status, SearchStatus::Complete));
         source
-            .upsert(Item::new("late-file").field(PATH_FIELD, "late-file.rs"))
+            .upsert(Item::new("late-file.rs").field(PATH_FIELD, "late-file.rs"))
             .expect("add discovered file");
         wait_until(|| {
             shared
@@ -1295,7 +1330,7 @@ mod tests {
                 .view
                 .candidates
                 .iter()
-                .any(|candidate| candidate.path == "late-file.rs")
+                .any(|candidate| candidate.path == Path::new("late-file.rs"))
         });
 
         shared.stop();
@@ -1359,21 +1394,157 @@ mod tests {
             let mut state = shared.lock();
             state.view.candidates = vec![
                 Candidate {
-                    key: "a".to_owned(),
-                    path: "alpha".to_owned(),
+                    key: OsString::from("a"),
+                    path: PathBuf::from("alpha"),
                 },
                 Candidate {
-                    key: "b".to_owned(),
-                    path: "beta".to_owned(),
+                    key: OsString::from("b"),
+                    path: PathBuf::from("beta"),
                 },
             ];
             state.view.status = SearchStatus::Complete;
         }
 
         shared.move_selection("stale", Direction::Next);
-        assert_eq!(shared.selected_path("query").as_deref(), Some("alpha"));
+        assert_eq!(
+            shared.selected_path("query").as_deref(),
+            Some(Path::new("alpha"))
+        );
         shared.move_selection("query", Direction::Next);
-        assert_eq!(shared.selected_path("query").as_deref(), Some("beta"));
+        assert_eq!(
+            shared.selected_path("query").as_deref(),
+            Some(Path::new("beta"))
+        );
+    }
+
+    #[test]
+    fn selection_id_survives_a_query_extension_while_results_refresh() {
+        let engine = Engine::new(EngineConfig::default(), LiteralOnly).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        source
+            .apply_batch(
+                Batch::new()
+                    .upsert(Item::new("a.rs").field(PATH_FIELD, "a.rs"))
+                    .upsert(Item::new("bar.rs").field(PATH_FIELD, "bar.rs")),
+            )
+            .expect("candidates");
+        let shared = Shared::new();
+        shared.observe_input("r");
+        let initial = shared.take_request().expect("request");
+        let revision = engine.set_query("r").expect("query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        assert!(shared.publish_snapshot(&initial, &snapshot));
+        // The user explicitly selects bar.rs before extending the query.
+        {
+            let mut state = shared.lock();
+            state.view.candidates = vec![
+                Candidate {
+                    key: OsString::from("a.rs"),
+                    path: PathBuf::from("a.rs"),
+                },
+                Candidate {
+                    key: OsString::from("bar.rs"),
+                    path: PathBuf::from("bar.rs"),
+                },
+            ];
+            state.view.selected = 1;
+        }
+        shared.observe_input("rs");
+        let next = shared.take_request().expect("extended request");
+        assert_eq!(
+            shared.lock().selected_key.as_deref(),
+            Some(OsStr::new("bar.rs"))
+        );
+        let revision = engine.set_query("rs").expect("extended query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        assert!(shared.publish_snapshot(&next, &snapshot));
+        assert!(
+            snapshot
+                .results()
+                .iter()
+                .any(|result| result.item_id().key() == OsStr::new("bar.rs"))
+        );
+        assert_eq!(
+            shared.selected_path("rs").as_deref(),
+            Some(Path::new("bar.rs"))
+        );
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_and_control_filenames_keep_distinct_native_ids() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let root = temporary_directory("native-filename");
+        let invalid = OsString::from_vec(b"name-\xff.jpg".to_vec());
+        let control = OsString::from_vec(b"line\nname.jpg".to_vec());
+        // Some native filesystems reject invalid UTF-8 before read_dir can see
+        // it. Register the same native key directly in that environment.
+        let invalid_created = fs::write(root.join(&invalid), "one").is_ok();
+        fs::write(root.join(&control), "two").expect("control filename");
+        let mut paths = Vec::new();
+        let stats = walk_files(
+            &root,
+            || false,
+            |path| {
+                paths.push(path);
+                true
+            },
+        )
+        .expect("native file walk");
+        assert_eq!(stats, DiscoveryStats::default());
+        if invalid_created {
+            assert!(
+                paths
+                    .iter()
+                    .any(|path| path.as_os_str().as_bytes() == invalid.as_bytes())
+            );
+        } else {
+            paths.push(PathBuf::from(&invalid));
+        }
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.as_os_str().as_bytes() == control.as_bytes())
+        );
+        let escaped = escape_display_path(Path::new(&control));
+        assert_eq!(escaped, "line\\nname.jpg");
+        assert_eq!(
+            escape_display_path(Path::new("たみっち.jpg")),
+            "たみっち.jpg"
+        );
+
+        let engine = Engine::new(EngineConfig::default(), LiteralOnly).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let mut native = paths;
+        apply_discovery_batch(&source, &mut native).expect("register native names");
+        let revision = engine.set_query("name").expect("query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        let keys = snapshot
+            .results()
+            .iter()
+            .map(|result| result.item_id().key().as_bytes())
+            .collect::<Vec<_>>();
+        assert!(keys.contains(&invalid.as_bytes()));
+        assert!(keys.contains(&control.as_bytes()));
+        engine.shutdown().expect("shutdown");
+        fs::remove_dir_all(root).expect("cleanup");
     }
 
     fn temporary_directory(label: &str) -> PathBuf {

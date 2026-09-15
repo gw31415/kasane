@@ -3,13 +3,21 @@ use std::ops::Range;
 
 use thiserror::Error;
 
+#[cfg(test)]
+use crate::align::NeverCancelled;
 use crate::align::{
-    AlignError, Cancellation, NeverCancelled, ScoreScratch, score_cancellable, trace,
+    AlignError, AlignmentQuality, AlignmentSummary, Cancellation, ScoreScratch, match_cancellable,
+    trace_cancellable,
 };
-use crate::model::{FieldId, Highlight, Score, SearchProfile};
-use crate::normalize::highlight_ranges;
-use crate::query::{QueryGraph, QueryProgram};
-use crate::store::PreparedItem;
+use crate::model::{
+    AlignmentCosts, FeatureCosts, FieldId, Highlight, InterpretationKind, MatchEvidence,
+    MatchQuality, RankTier, Score, SearchProfile, TransformationReason,
+};
+use crate::normalize::{PreparedText, highlight_ranges};
+use crate::query::{QueryProgram, TermMatch, TermProgram};
+use crate::representation::{OriginSpan, RepresentationKind};
+use crate::store::{PreparedItem, PreparedRepresentation};
+use crate::typo::{TypoConfig, TypoError, TypoMatch, match_romaji_typo_cancellable};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(crate) enum RankError {
@@ -19,13 +27,62 @@ pub(crate) enum RankError {
     ScoreOverflow,
     #[error("the winning alignment no longer matches its score")]
     InconsistentTrace,
+    #[error(transparent)]
+    Typo(#[from] TypoError),
 }
 
 #[derive(Debug, Clone, Copy)]
 struct FieldChoice {
-    field_index: usize,
-    value_index: usize,
-    alignment_cost: u32,
+    target: ChoiceTarget,
+    alignment: ChoiceAlignment,
+    tier: RankTier,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChoiceTarget {
+    Original {
+        field_index: usize,
+        value_index: usize,
+    },
+    Representation {
+        representation_index: usize,
+    },
+}
+
+impl ChoiceTarget {
+    fn order_key(self) -> (u8, usize, usize) {
+        match self {
+            Self::Original {
+                field_index,
+                value_index,
+            } => (0, field_index, value_index),
+            Self::Representation {
+                representation_index,
+            } => (1, representation_index, 0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChoiceAlignment {
+    Graph(AlignmentSummary),
+    ReadingLiteral(AlignmentSummary),
+    Typo { cost: u32, edits: u16 },
+}
+
+impl ChoiceAlignment {
+    fn cost(self) -> u32 {
+        match self {
+            Self::Graph(summary) | Self::ReadingLiteral(summary) => summary.cost,
+            Self::Typo { cost, .. } => cost,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct TracedResult {
+    pub highlights: Vec<Highlight>,
+    pub evidence: Vec<MatchEvidence>,
 }
 
 #[cfg(test)]
@@ -49,86 +106,369 @@ where
     C: Cancellation,
 {
     let mut total = 0u32;
+    let single_term = program.terms().len() == 1;
+    let mut score_tier = RankTier::GENERAL;
     for term in program.terms() {
         if cancellation.is_cancelled() {
             return Err(AlignError::Cancelled.into());
         }
-        let Some((term_cost, _)) =
-            best_field(scratch, &term.graph, program, item, profile, cancellation)?
+        let Some((term_cost, choice)) = best_field(
+            scratch,
+            term,
+            program,
+            item,
+            profile,
+            single_term,
+            cancellation,
+        )?
         else {
             return Ok(None);
         };
+        if single_term {
+            score_tier = choice.tier;
+        }
         total = total
             .checked_add(term_cost)
             .ok_or(RankError::ScoreOverflow)?;
     }
-    Ok(Some(Score::new(total)))
+    Ok(Some(Score::ranked(score_tier, total)))
 }
 
 fn best_field<C>(
     scratch: &mut ScoreScratch,
-    graph: &QueryGraph,
+    term: &TermProgram,
     program: &QueryProgram,
     item: &PreparedItem,
     profile: &SearchProfile,
+    allow_protected_tier: bool,
     cancellation: &C,
 ) -> Result<Option<(u32, FieldChoice)>, RankError>
 where
     C: Cancellation,
 {
-    let mut best: Option<(u32, FieldChoice, &FieldId)> = None;
+    let mut best: Option<(u32, FieldChoice, FieldId, usize)> = None;
     for (field_index, field) in item.fields.iter().enumerate() {
         let field_cost = profile.cost_for(&field.id);
         for (value_index, value) in field.values.iter().enumerate() {
-            let Some(alignment_cost) = score_cancellable(
+            let Some(alignment) = match_cancellable(
                 scratch,
-                graph,
+                &term.graph,
                 value,
                 profile.costs(),
                 program.limits().max_dp_cells,
+                term.match_kind,
                 cancellation,
             )?
             else {
                 continue;
             };
-            let combined = alignment_cost
+            let combined = alignment
+                .cost
                 .checked_add(field_cost)
                 .ok_or(RankError::ScoreOverflow)?;
+            let tier = rank_tier(
+                term,
+                value,
+                &field.id,
+                profile,
+                allow_protected_tier,
+                alignment,
+            );
             let choice = FieldChoice {
-                field_index,
-                value_index,
-                alignment_cost,
+                target: ChoiceTarget::Original {
+                    field_index,
+                    value_index,
+                },
+                alignment: ChoiceAlignment::Graph(alignment),
+                tier,
             };
-            let replace = best.is_none_or(|(current, current_choice, current_field)| {
-                (combined, &field.id, value_index)
-                    < (current, current_field, current_choice.value_index)
-            });
-            if replace {
-                best = Some((combined, choice, &field.id));
-            }
+            consider_choice(&mut best, combined, choice, &field.id, value_index);
         }
     }
-    Ok(best.map(|(cost, choice, _)| (cost, choice)))
+
+    for (representation_index, representation) in item.representations.iter().enumerate() {
+        let origin = representation
+            .origins
+            .first()
+            .ok_or(RankError::InconsistentTrace)?;
+        let field_id = origin.field_id();
+        let value_index = origin.value_index();
+        let field_cost = profile.cost_for(field_id);
+        let representation_cost = representation_cost(representation)?;
+        let base_cost = field_cost
+            .checked_add(representation_cost)
+            .ok_or(RankError::ScoreOverflow)?;
+
+        // A tagged romaji reading has its own conservative contract: raw
+        // normalized exact/prefix, then optional bounded typing correction.
+        // Running the general subsequence graph here would bypass the typo
+        // budget by simply skipping arbitrary vowels or other characters.
+        let reading_literal = if representation.kind == RepresentationKind::ReadingRomaji {
+            literal_reading_match(term, &representation.text, profile.costs())
+                .map(ChoiceAlignment::ReadingLiteral)
+        } else {
+            match_cancellable(
+                scratch,
+                &term.graph,
+                &representation.text,
+                profile.costs(),
+                program.limits().max_dp_cells,
+                term.match_kind,
+                cancellation,
+            )?
+            .map(ChoiceAlignment::Graph)
+        };
+        if let Some(alignment) = reading_literal {
+            let quality = match alignment {
+                ChoiceAlignment::Graph(summary) | ChoiceAlignment::ReadingLiteral(summary) => {
+                    summary.quality
+                }
+                ChoiceAlignment::Typo { .. } => unreachable!("reading literal cannot be a typo"),
+            };
+            let tier = if quality == AlignmentQuality::Exact {
+                RankTier::READING_EXACT
+            } else {
+                RankTier::GENERAL
+            };
+            let choice = FieldChoice {
+                target: ChoiceTarget::Representation {
+                    representation_index,
+                },
+                alignment,
+                tier,
+            };
+            let combined = base_cost
+                .checked_add(alignment.cost())
+                .ok_or(RankError::ScoreOverflow)?;
+            consider_choice(&mut best, combined, choice, field_id, value_index);
+            if representation.kind == RepresentationKind::ReadingRomaji {
+                // A valid unfinished prefix is a prediction, not a typo.
+                continue;
+            }
+        }
+
+        if representation.kind != RepresentationKind::ReadingRomaji
+            || term.match_kind != TermMatch::Fuzzy
+        {
+            continue;
+        }
+        let Some(config) = profile.romaji_typo_config() else {
+            continue;
+        };
+        if !eligible_typo(term, representation, config) {
+            continue;
+        }
+        let corrected = match_romaji_typo_cancellable(
+            &term.original,
+            &representation.text.original,
+            config,
+            || cancellation.is_cancelled(),
+        );
+        let Some(corrected) = (match corrected {
+            Err(TypoError::Cancelled) => return Err(AlignError::Cancelled.into()),
+            Err(other) => return Err(other.into()),
+            Ok(result) => result,
+        }) else {
+            continue;
+        };
+        let tier = if corrected.edits() == 0 {
+            RankTier::READING_EXACT
+        } else {
+            RankTier::GENERAL
+        };
+        let choice = FieldChoice {
+            target: ChoiceTarget::Representation {
+                representation_index,
+            },
+            alignment: ChoiceAlignment::Typo {
+                cost: corrected.cost(),
+                edits: corrected.edits(),
+            },
+            tier,
+        };
+        let combined = base_cost
+            .checked_add(corrected.cost())
+            .ok_or(RankError::ScoreOverflow)?;
+        consider_choice(&mut best, combined, choice, field_id, value_index);
+    }
+
+    Ok(best.map(|(cost, choice, _, _)| (cost, choice)))
 }
 
+fn literal_reading_match(
+    term: &TermProgram,
+    candidate: &PreparedText,
+    costs: AlignmentCosts,
+) -> Option<AlignmentSummary> {
+    let query_len = term.normalized.chars().count();
+    if query_len == 0
+        || !term
+            .normalized
+            .chars()
+            .all(|character| character.is_ascii_alphabetic())
+        || !candidate
+            .original
+            .bytes()
+            .all(|byte| byte.is_ascii_alphabetic())
+        || !candidate
+            .chars
+            .iter()
+            .all(|prepared| prepared.ch.is_ascii_alphabetic())
+        || query_len > candidate.chars.len()
+        || !term
+            .normalized
+            .chars()
+            .zip(candidate.chars.iter().map(|prepared| prepared.ch))
+            .all(|(query, candidate)| query == candidate)
+    {
+        return None;
+    }
+    let quality = if query_len == candidate.chars.len() {
+        AlignmentQuality::Exact
+    } else {
+        AlignmentQuality::Prefix
+    };
+    Some(AlignmentSummary {
+        cost: if quality == AlignmentQuality::Exact {
+            0
+        } else {
+            costs.prefix_interpretation
+        },
+        interpretation: InterpretationKind::Literal,
+        reason: TransformationReason::Literal,
+        quality,
+    })
+}
+
+fn consider_choice(
+    best: &mut Option<(u32, FieldChoice, FieldId, usize)>,
+    combined: u32,
+    choice: FieldChoice,
+    field_id: &FieldId,
+    value_index: usize,
+) {
+    let replace =
+        best.as_ref()
+            .is_none_or(|(current, current_choice, current_field, current_value)| {
+                (
+                    choice.tier,
+                    combined,
+                    field_id,
+                    value_index,
+                    choice.target.order_key(),
+                ) < (
+                    current_choice.tier,
+                    *current,
+                    current_field,
+                    *current_value,
+                    current_choice.target.order_key(),
+                )
+            });
+    if replace {
+        *best = Some((combined, choice, field_id.clone(), value_index));
+    }
+}
+
+fn representation_cost(representation: &PreparedRepresentation) -> Result<u32, RankError> {
+    // Confidence is bounded to 0..10000. A low-confidence provider reading may
+    // remain reachable without silently outranking a trusted one at equal cost.
+    let uncertain = u32::from(10_000 - representation.confidence.basis_points());
+    let confidence_cost = uncertain.div_ceil(1_000);
+    representation
+        .cost
+        .checked_add(confidence_cost)
+        .ok_or(RankError::ScoreOverflow)
+}
+
+fn eligible_typo(
+    term: &TermProgram,
+    representation: &PreparedRepresentation,
+    config: TypoConfig,
+) -> bool {
+    let query = term.original.as_bytes();
+    let candidate = representation.text.original.as_bytes();
+    query.len() >= config.limits.min_query_chars
+        && query.len() <= config.limits.max_query_chars
+        && candidate.len() <= config.limits.max_candidate_chars
+        && query.iter().all(u8::is_ascii_alphabetic)
+        && candidate.iter().all(u8::is_ascii_alphabetic)
+        && query
+            .len()
+            .saturating_add(1)
+            .saturating_mul(candidate.len().saturating_add(1))
+            <= config.limits.max_dp_cells
+}
+
+fn rank_tier(
+    term: &TermProgram,
+    value: &crate::normalize::PreparedText,
+    field: &FieldId,
+    profile: &SearchProfile,
+    allow_protected_tier: bool,
+    alignment: AlignmentSummary,
+) -> RankTier {
+    if allow_protected_tier
+        && profile.protects_original_exact(field)
+        && term.original == value.original
+    {
+        RankTier::ORIGINAL_EXACT
+    } else if alignment.quality == AlignmentQuality::Exact {
+        if alignment.interpretation == InterpretationKind::Literal {
+            RankTier::NORMALIZED_EXACT
+        } else {
+            RankTier::READING_EXACT
+        }
+    } else {
+        RankTier::GENERAL
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn highlights(
     program: &QueryProgram,
     item: &PreparedItem,
     expected_score: Score,
     profile: &SearchProfile,
 ) -> Result<Vec<Highlight>, RankError> {
+    trace_result(program, item, expected_score, profile).map(|traced| traced.highlights)
+}
+
+#[cfg(test)]
+pub(crate) fn trace_result(
+    program: &QueryProgram,
+    item: &PreparedItem,
+    expected_score: Score,
+    profile: &SearchProfile,
+) -> Result<TracedResult, RankError> {
+    trace_result_cancellable(program, item, expected_score, profile, &NeverCancelled)
+}
+
+pub(crate) fn trace_result_cancellable<C: Cancellation>(
+    program: &QueryProgram,
+    item: &PreparedItem,
+    expected_score: Score,
+    profile: &SearchProfile,
+    cancellation: &C,
+) -> Result<TracedResult, RankError> {
     let mut grouped = BTreeMap::<(FieldId, usize), Vec<Range<usize>>>::new();
+    let mut evidence = Vec::with_capacity(program.terms().len());
     let mut scratch = ScoreScratch::default();
     let mut total = 0u32;
+    let single_term = program.terms().len() == 1;
+    let mut score_tier = RankTier::GENERAL;
 
     for term in program.terms() {
+        if cancellation.is_cancelled() {
+            return Err(AlignError::Cancelled.into());
+        }
         let Some((term_cost, choice)) = best_field(
             &mut scratch,
-            &term.graph,
+            term,
             program,
             item,
             profile,
-            &NeverCancelled,
+            single_term,
+            cancellation,
         )?
         else {
             return Err(RankError::InconsistentTrace);
@@ -137,27 +477,32 @@ pub(crate) fn highlights(
             .checked_add(term_cost)
             .ok_or(RankError::ScoreOverflow)?;
 
-        let field = &item.fields[choice.field_index];
-        let value = &field.values[choice.value_index];
-        let Some((alignment_cost, positions)) = trace(
-            &term.graph,
-            value,
-            profile.costs(),
-            program.limits().max_dp_cells,
-        )?
-        else {
-            return Err(RankError::InconsistentTrace);
-        };
-        if alignment_cost != choice.alignment_cost {
-            return Err(RankError::InconsistentTrace);
+        if single_term {
+            score_tier = choice.tier;
         }
+        let traced = trace_choice(term, program, item, profile, choice, cancellation)?;
         grouped
-            .entry((field.id.clone(), choice.value_index))
+            .entry((traced.field_id.clone(), traced.value_index))
             .or_default()
-            .extend(highlight_ranges(value, &positions));
+            .extend(traced.ranges.iter().cloned());
+        let mut match_evidence = MatchEvidence::new(
+            term.original.as_str(),
+            term.source.clone(),
+            traced.field_id,
+            traced.value_index,
+            traced.interpretation,
+            traced.quality,
+            traced.reasons,
+            traced.ranges,
+            traced.costs,
+        );
+        if let Some((kind, provider, steps)) = traced.representation {
+            match_evidence = match_evidence.with_representation(kind, provider, steps);
+        }
+        evidence.push(match_evidence);
     }
 
-    if total != expected_score.cost() {
+    if total != expected_score.cost() || score_tier != expected_score.tier() {
         return Err(RankError::InconsistentTrace);
     }
 
@@ -180,15 +525,280 @@ pub(crate) fn highlights(
                 .map(|range| Highlight::new(field.clone(), value_index, range)),
         );
     }
-    Ok(output)
+    Ok(TracedResult {
+        highlights: output,
+        evidence,
+    })
+}
+
+#[derive(Debug)]
+struct ChoiceTrace {
+    field_id: FieldId,
+    value_index: usize,
+    interpretation: InterpretationKind,
+    quality: MatchQuality,
+    reasons: Vec<TransformationReason>,
+    ranges: Vec<Range<usize>>,
+    costs: FeatureCosts,
+    representation: Option<(
+        RepresentationKind,
+        crate::representation::ProviderIdentity,
+        Vec<crate::typo::TypoStep>,
+    )>,
+}
+
+fn trace_choice<C: Cancellation>(
+    term: &TermProgram,
+    program: &QueryProgram,
+    item: &PreparedItem,
+    profile: &SearchProfile,
+    choice: FieldChoice,
+    cancellation: &C,
+) -> Result<ChoiceTrace, RankError> {
+    match choice.target {
+        ChoiceTarget::Original {
+            field_index,
+            value_index,
+        } => {
+            let field = &item.fields[field_index];
+            let value = &field.values[value_index];
+            let ChoiceAlignment::Graph(expected) = choice.alignment else {
+                return Err(RankError::InconsistentTrace);
+            };
+            let Some(alignment) = trace_cancellable(
+                &term.graph,
+                value,
+                profile.costs(),
+                program.limits().max_dp_cells,
+                term.match_kind,
+                cancellation,
+            )?
+            else {
+                return Err(RankError::InconsistentTrace);
+            };
+            if alignment.summary != expected {
+                return Err(RankError::InconsistentTrace);
+            }
+            Ok(ChoiceTrace {
+                field_id: field.id.clone(),
+                value_index,
+                interpretation: alignment.summary.interpretation,
+                quality: evidence_quality(choice.tier, alignment.summary.quality),
+                reasons: vec![alignment.summary.reason],
+                ranges: highlight_ranges(value, &alignment.positions),
+                costs: FeatureCosts {
+                    alignment: alignment.summary.cost,
+                    field: profile.cost_for(&field.id),
+                    ..FeatureCosts::default()
+                },
+                representation: None,
+            })
+        }
+        ChoiceTarget::Representation {
+            representation_index,
+        } => {
+            let representation = &item.representations[representation_index];
+            let origin = representation
+                .origins
+                .first()
+                .ok_or(RankError::InconsistentTrace)?;
+            let field_id = origin.field_id().clone();
+            let value_index = origin.value_index();
+            let representation_cost = representation_cost(representation)?;
+            let (
+                interpretation,
+                quality,
+                reasons,
+                represented_ranges,
+                alignment_cost,
+                typing_cost,
+                steps,
+            ) = match choice.alignment {
+                ChoiceAlignment::Graph(expected) => {
+                    let Some(alignment) = trace_cancellable(
+                        &term.graph,
+                        &representation.text,
+                        profile.costs(),
+                        program.limits().max_dp_cells,
+                        term.match_kind,
+                        cancellation,
+                    )?
+                    else {
+                        return Err(RankError::InconsistentTrace);
+                    };
+                    if alignment.summary != expected {
+                        return Err(RankError::InconsistentTrace);
+                    }
+                    let reasons = vec![
+                        alignment.summary.reason,
+                        representation_reason(representation.kind),
+                    ];
+                    (
+                        alignment.summary.interpretation,
+                        evidence_quality(choice.tier, alignment.summary.quality),
+                        reasons,
+                        highlight_ranges(&representation.text, &alignment.positions),
+                        alignment.summary.cost,
+                        0,
+                        Vec::new(),
+                    )
+                }
+                ChoiceAlignment::ReadingLiteral(expected) => {
+                    let Some(summary) =
+                        literal_reading_match(term, &representation.text, profile.costs())
+                    else {
+                        return Err(RankError::InconsistentTrace);
+                    };
+                    if summary != expected {
+                        return Err(RankError::InconsistentTrace);
+                    }
+                    let positions = (0..term.normalized.chars().count()).collect::<Vec<_>>();
+                    (
+                        InterpretationKind::Literal,
+                        evidence_quality(choice.tier, summary.quality),
+                        vec![
+                            TransformationReason::Literal,
+                            representation_reason(representation.kind),
+                        ],
+                        highlight_ranges(&representation.text, &positions),
+                        summary.cost,
+                        0,
+                        Vec::new(),
+                    )
+                }
+                ChoiceAlignment::Typo { cost, edits } => {
+                    let Some(config) = profile.romaji_typo_config() else {
+                        return Err(RankError::InconsistentTrace);
+                    };
+                    let Some(corrected) = match_romaji_typo_cancellable(
+                        &term.original,
+                        &representation.text.original,
+                        config,
+                        || cancellation.is_cancelled(),
+                    )?
+                    else {
+                        return Err(RankError::InconsistentTrace);
+                    };
+                    if corrected.cost() != cost || corrected.edits() != edits {
+                        return Err(RankError::InconsistentTrace);
+                    }
+                    let represented_ranges = typo_ranges(&corrected);
+                    (
+                        InterpretationKind::Literal,
+                        if edits == 0 {
+                            MatchQuality::ReadingExact
+                        } else {
+                            MatchQuality::Corrected
+                        },
+                        vec![
+                            TransformationReason::Literal,
+                            representation_reason(representation.kind),
+                            TransformationReason::Typo,
+                        ],
+                        represented_ranges,
+                        0,
+                        corrected.cost(),
+                        corrected.steps().to_vec(),
+                    )
+                }
+            };
+            let ranges = map_representation_ranges(&represented_ranges, &representation.origins);
+            if ranges.is_empty() {
+                return Err(RankError::InconsistentTrace);
+            }
+            Ok(ChoiceTrace {
+                field_id: field_id.clone(),
+                value_index,
+                interpretation,
+                quality,
+                reasons,
+                ranges,
+                costs: FeatureCosts {
+                    alignment: alignment_cost,
+                    field: profile.cost_for(&field_id),
+                    representation: representation_cost,
+                    typing: typing_cost,
+                },
+                representation: Some((representation.kind, representation.provider.clone(), steps)),
+            })
+        }
+    }
+}
+
+fn typo_ranges(corrected: &TypoMatch) -> Vec<Range<usize>> {
+    corrected
+        .steps()
+        .iter()
+        .filter(|step| step.candidate_range.start < step.candidate_range.end)
+        .map(|step| step.candidate_range.clone())
+        .collect()
+}
+
+fn map_representation_ranges(
+    represented_ranges: &[Range<usize>],
+    origins: &[OriginSpan],
+) -> Vec<Range<usize>> {
+    let mut original = Vec::new();
+    for represented in represented_ranges {
+        for origin in origins {
+            let derived = origin.representation_byte_range();
+            if represented.start < derived.end && derived.start < represented.end {
+                original.push(origin.source_byte_range().clone());
+            }
+        }
+    }
+    original.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut merged = Vec::<Range<usize>>::new();
+    for range in original {
+        if let Some(last) = merged.last_mut() {
+            if range.start <= last.end {
+                last.end = last.end.max(range.end);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged
+}
+
+fn evidence_quality(tier: RankTier, quality: AlignmentQuality) -> MatchQuality {
+    if tier == RankTier::ORIGINAL_EXACT {
+        return MatchQuality::OriginalExact;
+    }
+    if tier == RankTier::READING_EXACT {
+        return MatchQuality::ReadingExact;
+    }
+    match quality {
+        AlignmentQuality::Exact => MatchQuality::NormalizedExact,
+        AlignmentQuality::Prefix => MatchQuality::Prefix,
+        AlignmentQuality::Contiguous => MatchQuality::Contiguous,
+        AlignmentQuality::Subsequence => MatchQuality::Subsequence,
+    }
+}
+
+fn representation_reason(kind: RepresentationKind) -> TransformationReason {
+    match kind {
+        RepresentationKind::ReadingKana | RepresentationKind::ReadingRomaji => {
+            TransformationReason::Reading
+        }
+        RepresentationKind::Alias => TransformationReason::Alias,
+        RepresentationKind::Typing => TransformationReason::Typing,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::japanese::StaticExpander;
-    use crate::model::{Batch, InterpretationKind, Normalization, SourceId};
+    use crate::model::{
+        Batch, InterpretationKind, Item, MatchQuality, Normalization, SourceId,
+        TransformationReason,
+    };
     use crate::query::QueryCompiler;
+    use crate::representation::{
+        Confidence, OriginSpan, ProviderIdentity, RepresentationInput, RepresentationKind,
+    };
     use crate::store::Store;
+    use crate::typo::{TypoConfig, TypoOperation};
 
     use super::*;
 
@@ -337,5 +947,269 @@ mod tests {
         let highlights =
             highlights(&program, item, score, &SearchProfile::default()).expect("highlight");
         assert_eq!(highlights[0].byte_range(), &(0..3));
+    }
+
+    fn provider() -> ProviderIdentity {
+        ProviderIdentity::new("test-reading", "v1", 1).expect("provider")
+    }
+
+    fn whole_word_reading(original: &str, reading: &str) -> RepresentationInput {
+        RepresentationInput::new(
+            RepresentationKind::ReadingRomaji,
+            reading,
+            vec![OriginSpan::new(
+                FieldId::new("stem"),
+                0,
+                0..original.len(),
+                0..reading.len(),
+            )],
+            provider(),
+            Confidence::CERTAIN,
+            0,
+        )
+    }
+
+    #[test]
+    fn exact_tiers_keep_original_and_normalized_names_ahead_of_readings() {
+        let program = QueryCompiler::literal_only()
+            .compile_single("shoukakinaika")
+            .expect("compile");
+        let original = "消化器内科";
+        let source = SourceId::new("fixture");
+        let mut store = Store::default();
+        let epoch = store.create_source(source.clone()).expect("source");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new()
+                    .upsert(Item::new("raw").field("stem", "shoukakinaika"))
+                    .upsert(Item::new("normalized").field("stem", "SHOUKAKINAIKA"))
+                    .upsert(
+                        Item::new("reading")
+                            .field("stem", original)
+                            .representation(whole_word_reading(original, "shoukakinaika")),
+                    ),
+                Normalization::default(),
+            )
+            .expect("upsert");
+        let profile = SearchProfile::default().protect_original_exact("stem");
+        let mut scratch = ScoreScratch::default();
+        let scores = ["raw", "normalized", "reading"].map(|key| {
+            score_item(
+                &mut scratch,
+                &program,
+                store
+                    .get(&crate::model::ItemId::new(source.clone(), key))
+                    .expect("item"),
+                &profile,
+            )
+            .expect("score")
+            .expect("match")
+        });
+        assert_eq!(
+            scores.map(Score::tier),
+            [
+                RankTier::ORIGINAL_EXACT,
+                RankTier::NORMALIZED_EXACT,
+                RankTier::READING_EXACT,
+            ]
+        );
+        assert!(scores[0] < scores[1] && scores[1] < scores[2]);
+        let reading = store
+            .get(&crate::model::ItemId::new(source, "reading"))
+            .expect("item");
+        let traced = trace_result(&program, reading, scores[2], &profile).expect("trace");
+        assert_eq!(traced.highlights[0].byte_range(), &(0..original.len()));
+        assert_eq!(traced.evidence[0].quality(), MatchQuality::ReadingExact);
+        assert_eq!(traced.evidence[0].provider(), Some(&provider()));
+    }
+
+    #[test]
+    fn bounded_romaji_typo_finds_vowel_omission_and_traces_original_word() {
+        let original = "消化器内科";
+        let program = QueryCompiler::literal_only()
+            .compile_single("shkakinaika")
+            .expect("compile");
+        let source = SourceId::new("fixture");
+        let mut store = Store::default();
+        let epoch = store.create_source(source.clone()).expect("source");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(
+                    Item::new("medical")
+                        .field("stem", original)
+                        .representation(whole_word_reading(original, "shoukakinaika")),
+                ),
+                Normalization::default(),
+            )
+            .expect("upsert");
+        let item = store
+            .get(&crate::model::ItemId::new(source, "medical"))
+            .expect("item");
+        let profile = SearchProfile::default().romaji_typo(TypoConfig::default());
+        let mut scratch = ScoreScratch::default();
+        let score = score_item(&mut scratch, &program, item, &profile)
+            .expect("score")
+            .expect("match");
+        let traced = trace_result(&program, item, score, &profile).expect("trace");
+        assert_eq!(traced.highlights[0].byte_range(), &(0..original.len()));
+        assert_eq!(traced.evidence[0].quality(), MatchQuality::Corrected);
+        assert_eq!(traced.evidence[0].costs().typing, 3);
+        assert_eq!(traced.evidence[0].provider(), Some(&provider()));
+        assert!(
+            traced.evidence[0]
+                .reasons()
+                .contains(&TransformationReason::Typo)
+        );
+        assert!(
+            traced.evidence[0]
+                .typo_steps()
+                .iter()
+                .any(|step| { step.operation == TypoOperation::InternalVowelRunOmission })
+        );
+    }
+
+    #[test]
+    fn alias_alignment_maps_only_the_matching_part_to_source() {
+        let original = "消化器内科";
+        let field = FieldId::new("stem");
+        let alias = RepresentationInput::new(
+            RepresentationKind::Alias,
+            "digestcare",
+            vec![
+                OriginSpan::new(field.clone(), 0, 0..9, 0..6),
+                OriginSpan::new(field.clone(), 0, 9..original.len(), 6..10),
+            ],
+            provider(),
+            Confidence::CERTAIN,
+            0,
+        );
+        let program = QueryCompiler::literal_only()
+            .compile_single("care")
+            .expect("compile");
+        let source = SourceId::new("fixture");
+        let mut store = Store::default();
+        let epoch = store.create_source(source.clone()).expect("source");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(
+                    Item::new("medical")
+                        .field("stem", original)
+                        .representation(alias),
+                ),
+                Normalization::default(),
+            )
+            .expect("upsert");
+        let item = store
+            .get(&crate::model::ItemId::new(source, "medical"))
+            .expect("item");
+        let profile = SearchProfile::default();
+        let mut scratch = ScoreScratch::default();
+        let score = score_item(&mut scratch, &program, item, &profile)
+            .expect("score")
+            .expect("match");
+        let traced = trace_result(&program, item, score, &profile).expect("trace");
+        assert_eq!(traced.highlights.len(), 1);
+        assert_eq!(traced.highlights[0].byte_range(), &(9..original.len()));
+        assert_eq!(
+            traced.evidence[0].representation_kind(),
+            Some(RepresentationKind::Alias)
+        );
+        assert!(traced.evidence[0].typo_steps().is_empty());
+    }
+
+    #[test]
+    fn short_and_protected_terms_never_receive_typo_steps() {
+        let original = "消化器内科";
+        let source = SourceId::new("fixture");
+        let mut store = Store::default();
+        let epoch = store.create_source(source.clone()).expect("source");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(
+                    Item::new("medical")
+                        .field("stem", original)
+                        .representation(whole_word_reading(original, "shoukakinaika")),
+                ),
+                Normalization::default(),
+            )
+            .expect("upsert");
+        let item = store
+            .get(&crate::model::ItemId::new(source, "medical"))
+            .expect("item");
+        let profile = SearchProfile::default().romaji_typo(TypoConfig::default());
+        for query in ["shk", "shk1", "shk+"] {
+            let program = QueryCompiler::literal_only()
+                .compile_single(query)
+                .expect("compile");
+            let mut scratch = ScoreScratch::default();
+            assert_eq!(
+                score_item(&mut scratch, &program, item, &profile).expect("score"),
+                None,
+                "query {query} must not bypass its short-input or protected-span guard"
+            );
+        }
+        let program = QueryCompiler::literal_only()
+            .compile_single("shkakinaika")
+            .expect("compile");
+        assert_eq!(
+            score_item(
+                &mut ScoreScratch::default(),
+                &program,
+                item,
+                &SearchProfile::default()
+            )
+            .expect("score"),
+            None,
+            "general subsequence alignment must not bypass disabled typo correction"
+        );
+    }
+
+    #[test]
+    fn unfinished_romaji_prefix_uses_prediction_without_typo() {
+        let original = "消化器内科";
+        let program = QueryCompiler::literal_only()
+            .compile_single("shoukaki")
+            .expect("compile");
+        let source = SourceId::new("fixture");
+        let mut store = Store::default();
+        let epoch = store.create_source(source.clone()).expect("source");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(
+                    Item::new("medical")
+                        .field("stem", original)
+                        .representation(whole_word_reading(original, "shoukakinaika")),
+                ),
+                Normalization::default(),
+            )
+            .expect("upsert");
+        let item = store
+            .get(&crate::model::ItemId::new(source, "medical"))
+            .expect("item");
+        let profile = SearchProfile::default().romaji_typo(TypoConfig::default());
+        let score = score_item(&mut ScoreScratch::default(), &program, item, &profile)
+            .expect("score")
+            .expect("prefix match");
+        assert_eq!(score.tier(), RankTier::GENERAL);
+        assert_eq!(score.cost(), profile.costs().prefix_interpretation);
+        let traced = trace_result(&program, item, score, &profile).expect("trace");
+        assert_eq!(traced.evidence[0].quality(), MatchQuality::Prefix);
+        assert_eq!(traced.evidence[0].costs().typing, 0);
+        assert!(traced.evidence[0].typo_steps().is_empty());
     }
 }

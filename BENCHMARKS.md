@@ -1,39 +1,65 @@
-# Performance baseline
+# Search benchmark
 
-Measured on 2026-09-14 with an 8-core Apple M3, macOS/aarch64, Rust 1.98.1,
-the release profile (`lto = "thin"`, one codegen unit), and the engine's default
-eight workers.
+`crates/engine/benches/runtime.rs` compares the unindexed full scan with the
+optional mutable priority index. Both modes use the same literal query, corpus,
+Top-K, search/cancellation/256-item update sequence, and final `(ItemId, Score)`
+validation. The index only changes evaluation order: its first-stage misses
+still enter the full scan. Each NDJSON record has schema
+`kasane.runtime-benchmark.v2` and a `mode` (`full_scan` or `indexed`).
 
-The fixture has one title and three keyword values per item. Titles resemble
-`project-00001-検索-document.md`; the two-term literal query is `project md`;
-Top-K is 50. Timings exclude compilation and engine construction. Ingestion
-includes Item construction, normalization, revisioning, and Store publication.
-The dictionary feature is linked but this run explicitly uses `LiteralOnly`.
+Run the 10,000- and 100,000-item workloads, each with three samples:
 
-The table reports the median of five consecutive runs after one warm-up. The
-10,000-item case uses Top-50 and the 100,000-item case uses Top-100, matching
-the plan's two initial targets.
-
-| Items | Top-K | Ingestion | First result | Complete evaluation |
-|---:|---:|---:|---:|---:|
-| 10,000 | 50 | 33.454 ms | 2.733 ms | 7.772 ms |
-| 100,000 | 100 | 329.697 ms | 16.172 ms | 92.602 ms |
-
-Run the same workload with:
-
-~~~sh
+```sh
 mise exec -- cargo bench -p kasane-engine --bench runtime
-KASANE_BENCH_ITEMS=100000 mise exec -- cargo bench -p kasane-engine --bench runtime
-KASANE_BENCH_ITEMS=100000 KASANE_BENCH_TOP_K=50 mise exec -- cargo bench -p kasane-engine --bench runtime
-~~~
+```
 
-Both workloads are within the plan's initial targets. A macOS sampling profile
-identified progress-event backpressure and repeated Store lookups during
-Snapshot publication as the dominant costs. The measured implementation shares
-one immutable item slice per event batch, uses 256-item progress batches, and
-collects ranking, coverage, matches, and limitations in one cache traversal.
-The Aligner also visits only reachable DP cells and reuses its row storage.
+Set `KASANE_BENCH_SIZES`, `KASANE_BENCH_SAMPLES`, `KASANE_BENCH_TOP_K`,
+`KASANE_BENCH_MODES`, and `KASANE_BENCH_SCENARIOS` for smaller or targeted
+runs. `KASANE_BENCH_INCLUDE_1M=1` adds a million-item run explicitly. The
+reported p50/p95/p99 are summaries of the configured samples, not a claim
+about unseen workloads. `process_rss_kib` is the whole process at a sample
+point and may be unavailable on another platform; it does not isolate index
+memory or record the reconstruction peak.
 
-These short runs are a reproducible development baseline, not a statistically
-stable benchmark suite. The five 100,000-item completion samples ranged from
-90.028 ms to 96.395 ms; first-result latency ranged from 15.064 ms to 24.037 ms.
+The 2026-09-15 release-profile run on the local Apple M3/macOS machine used
+three samples, a single-term `project` query, Top-50 at 10,000 items and
+Top-100 at 100,000 items. Query compilation, engine construction, and UI
+rendering are measured separately or excluded; “first result” means the first
+engine snapshot with a match. The validation records for all 18 search,
+cancellation, and update comparisons reported identical final Top-K.
+
+| Items | Mode | Ingest p50 | First result p50 | Complete p50 | Observed process RSS range |
+|---:|---|---:|---:|---:|---:|
+| 10,000 | full scan | 35.606 ms | 2.138 ms | 7.443 ms | 23–39 MiB |
+| 10,000 | indexed | 52.225 ms | 2.167 ms | 7.612 ms | 39–40 MiB |
+| 100,000 | full scan | 351.512 ms | 11.655 ms | 88.931 ms | 212–346 MiB |
+| 100,000 | indexed | 520.652 ms | 11.152 ms | 85.980 ms | 344–346 MiB |
+
+In this particular all-matching corpus, indexing costs more to ingest, is
+slightly slower at 10,000 items, and slightly faster at 100,000 items.
+An earlier local run on the same day reported 100,000-item completion medians
+of 288.668 ms (full scan) and 216.141 ms (indexed); the large absolute change
+shows that these small samples are sensitive to the machine's concurrent load.
+Keep the index optional while testing sparser, mixed Japanese/path corpora, actual
+candidate arrival times, and memory including rebuilds. Three samples cannot
+establish product p95/p99 targets; the benchmark also cannot measure
+input-to-display latency.
+
+A separate 1,000,000-item run on the same day used **one** sample after the
+provider and publication fixes: full-scan ingestion 3.653 s, first result
+30.396 ms, completion 1.207 s, observed whole-process RSS 1.6–1.7 GiB;
+indexed ingestion 5.482 s, first result 31.703 ms, completion 1.204 s,
+observed whole-process RSS 2.9–3.0 GiB. Final Top-K remained equal across search,
+cancellation, and 256-item update. This is a scale smoke test, with neither
+cold-start nor reconstruction-peak measurement. The modes run sequentially in
+the same process; allocator retention can affect the later RSS reading, so this
+is not an isolated per-index memory cost.
+
+Two further **single-sample** 1,000,000-item runs started separate processes
+for each mode. Full-scan whole-process RSS was 1,936–2,120 MiB and indexed
+RSS was 2,153–2,183 MiB. Ingestion was 3.627 s versus 5.484 s; first result
+20.468 ms versus 39.503 ms; completion 1.114 s versus 1.234 s. These runs
+avoid allocator retention between modes, but their timing and RSS still vary
+with execution order and concurrent machine load. Use allocation accounting
+and a fixed mixed corpus before attributing the difference to a posting layer
+or deciding whether a compressed base would help.

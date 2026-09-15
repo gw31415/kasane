@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -5,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::query::QueryLimits;
+use crate::representation::RepresentationInput;
 
 macro_rules! numeric_id {
     ($name:ident) => {
@@ -67,15 +69,16 @@ impl fmt::Display for SourceId {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ItemId {
     source: SourceId,
-    key: Arc<str>,
+    key: Arc<OsStr>,
 }
 
 impl ItemId {
     #[must_use]
-    pub fn new(source: SourceId, key: impl Into<Arc<str>>) -> Self {
+    pub fn new(source: SourceId, key: impl Into<OsString>) -> Self {
+        let key = key.into();
         Self {
             source,
-            key: key.into(),
+            key: Arc::from(key.into_boxed_os_str()),
         }
     }
 
@@ -85,8 +88,14 @@ impl ItemId {
     }
 
     #[must_use]
-    pub fn key(&self) -> &str {
+    pub fn key(&self) -> &OsStr {
         &self.key
+    }
+
+    /// Returns the key as UTF-8 when the operating-system name is representable.
+    #[must_use]
+    pub fn key_utf8(&self) -> Option<&str> {
+        self.key.to_str()
     }
 }
 
@@ -101,7 +110,7 @@ impl fmt::Debug for ItemId {
 
 impl fmt::Display for ItemId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.source, self.key)
+        write!(f, "{}:{}", self.source, self.key.to_string_lossy())
     }
 }
 
@@ -176,17 +185,19 @@ impl FieldInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
-    key: String,
+    key: OsString,
     fields: Vec<FieldInput>,
+    representations: Vec<RepresentationInput>,
     rank_hint: i64,
 }
 
 impl Item {
     #[must_use]
-    pub fn new(key: impl Into<String>) -> Self {
+    pub fn new(key: impl Into<OsString>) -> Self {
         Self {
             key: key.into(),
             fields: Vec::new(),
+            representations: Vec::new(),
             rank_hint: 0,
         }
     }
@@ -213,8 +224,15 @@ impl Item {
         self
     }
 
+    /// Registers a reading or curated alias on the same candidate ID.
     #[must_use]
-    pub fn key(&self) -> &str {
+    pub fn representation(mut self, representation: RepresentationInput) -> Self {
+        self.representations.push(representation);
+        self
+    }
+
+    #[must_use]
+    pub fn key(&self) -> &OsStr {
         &self.key
     }
 
@@ -223,8 +241,13 @@ impl Item {
         &self.fields
     }
 
-    pub(crate) fn into_parts(self) -> (String, Vec<FieldInput>, i64) {
-        (self.key, self.fields, self.rank_hint)
+    #[must_use]
+    pub fn representations(&self) -> &[RepresentationInput] {
+        &self.representations
+    }
+
+    pub(crate) fn into_parts(self) -> (OsString, Vec<FieldInput>, Vec<RepresentationInput>, i64) {
+        (self.key, self.fields, self.representations, self.rank_hint)
     }
 }
 
@@ -273,8 +296,10 @@ impl Default for AlignmentCosts {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SearchProfile {
     field_costs: Vec<(FieldId, u32)>,
+    protected_original_exact_fields: Vec<FieldId>,
     default_field_cost: u32,
     costs: AlignmentCosts,
+    romaji_typo: Option<crate::typo::TypoConfig>,
 }
 
 impl SearchProfile {
@@ -301,6 +326,31 @@ impl SearchProfile {
         self
     }
 
+    /// Places a single-term byte-exact match in this field in the highest rank tier.
+    #[must_use]
+    pub fn protect_original_exact(mut self, field: impl Into<Arc<str>>) -> Self {
+        let field = FieldId::new(field);
+        if !self
+            .protected_original_exact_fields
+            .iter()
+            .any(|known| known == &field)
+        {
+            self.protected_original_exact_fields.push(field);
+        }
+        self
+    }
+
+    /// Enables bounded typo correction only for explicitly tagged romaji readings.
+    #[must_use]
+    pub const fn romaji_typo(mut self, config: crate::typo::TypoConfig) -> Self {
+        self.romaji_typo = Some(config);
+        self
+    }
+
+    pub(crate) const fn romaji_typo_config(&self) -> Option<crate::typo::TypoConfig> {
+        self.romaji_typo
+    }
+
     pub(crate) fn cost_for(&self, field: &FieldId) -> u32 {
         self.field_costs
             .iter()
@@ -310,6 +360,12 @@ impl SearchProfile {
 
     pub(crate) const fn costs(&self) -> AlignmentCosts {
         self.costs
+    }
+
+    pub(crate) fn protects_original_exact(&self, field: &FieldId) -> bool {
+        self.protected_original_exact_fields
+            .iter()
+            .any(|known| known == field)
     }
 }
 
@@ -377,17 +433,200 @@ pub enum InterpretationKind {
     DictionaryPrefix,
 }
 
+/// The first, lexicographically compared part of a search score.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Score(u32);
+pub struct RankTier(u8);
+
+impl RankTier {
+    pub const ORIGINAL_EXACT: Self = Self(0);
+    pub const NORMALIZED_EXACT: Self = Self(1);
+    pub const READING_EXACT: Self = Self(2);
+    pub const GENERAL: Self = Self(3);
+
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Score {
+    tier: RankTier,
+    cost: u32,
+}
 
 impl Score {
     #[must_use]
     pub const fn cost(self) -> u32 {
-        self.0
+        self.cost
     }
 
+    #[must_use]
+    pub const fn tier(self) -> RankTier {
+        self.tier
+    }
+
+    #[cfg(test)]
     pub(crate) const fn new(cost: u32) -> Self {
-        Self(cost)
+        Self {
+            tier: RankTier::GENERAL,
+            cost,
+        }
+    }
+
+    pub(crate) const fn ranked(tier: RankTier, cost: u32) -> Self {
+        Self { tier, cost }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MatchQuality {
+    OriginalExact,
+    NormalizedExact,
+    ReadingExact,
+    Prefix,
+    Contiguous,
+    Subsequence,
+    Corrected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TransformationReason {
+    Literal,
+    Kana,
+    DictionaryExact,
+    DictionaryPrefix,
+    Reading,
+    Alias,
+    Typing,
+    Typo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FeatureCosts {
+    pub alignment: u32,
+    pub field: u32,
+    pub representation: u32,
+    pub typing: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchEvidence {
+    query_term: Arc<str>,
+    query_range: Range<usize>,
+    field_id: FieldId,
+    value_index: usize,
+    interpretation: InterpretationKind,
+    quality: MatchQuality,
+    reasons: Vec<TransformationReason>,
+    original_ranges: Vec<Range<usize>>,
+    costs: FeatureCosts,
+    provider: Option<crate::representation::ProviderIdentity>,
+    representation_kind: Option<crate::representation::RepresentationKind>,
+    typo_steps: Vec<crate::typo::TypoStep>,
+}
+
+impl MatchEvidence {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        query_term: impl Into<Arc<str>>,
+        query_range: Range<usize>,
+        field_id: FieldId,
+        value_index: usize,
+        interpretation: InterpretationKind,
+        quality: MatchQuality,
+        reasons: Vec<TransformationReason>,
+        original_ranges: Vec<Range<usize>>,
+        costs: FeatureCosts,
+    ) -> Self {
+        Self {
+            query_term: query_term.into(),
+            query_range,
+            field_id,
+            value_index,
+            interpretation,
+            quality,
+            reasons,
+            original_ranges,
+            costs,
+            provider: None,
+            representation_kind: None,
+            typo_steps: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_representation(
+        mut self,
+        kind: crate::representation::RepresentationKind,
+        provider: crate::representation::ProviderIdentity,
+        typo_steps: Vec<crate::typo::TypoStep>,
+    ) -> Self {
+        self.representation_kind = Some(kind);
+        self.provider = Some(provider);
+        self.typo_steps = typo_steps;
+        self
+    }
+
+    #[must_use]
+    pub fn query_term(&self) -> &str {
+        &self.query_term
+    }
+
+    #[must_use]
+    pub const fn query_range(&self) -> &Range<usize> {
+        &self.query_range
+    }
+
+    #[must_use]
+    pub fn field_id(&self) -> &FieldId {
+        &self.field_id
+    }
+
+    #[must_use]
+    pub const fn value_index(&self) -> usize {
+        self.value_index
+    }
+
+    #[must_use]
+    pub const fn interpretation(&self) -> InterpretationKind {
+        self.interpretation
+    }
+
+    #[must_use]
+    pub const fn quality(&self) -> MatchQuality {
+        self.quality
+    }
+
+    #[must_use]
+    pub fn reasons(&self) -> &[TransformationReason] {
+        &self.reasons
+    }
+
+    #[must_use]
+    pub fn original_ranges(&self) -> &[Range<usize>] {
+        &self.original_ranges
+    }
+
+    #[must_use]
+    pub const fn costs(&self) -> FeatureCosts {
+        self.costs
+    }
+
+    #[must_use]
+    pub fn provider(&self) -> Option<&crate::representation::ProviderIdentity> {
+        self.provider.as_ref()
+    }
+
+    #[must_use]
+    pub const fn representation_kind(&self) -> Option<crate::representation::RepresentationKind> {
+        self.representation_kind
+    }
+
+    #[must_use]
+    pub fn typo_steps(&self) -> &[crate::typo::TypoStep] {
+        &self.typo_steps
     }
 }
 
@@ -430,6 +669,24 @@ pub enum SourceState {
     Failed(String),
 }
 
+/// Readings and aliases can lag behind discovery of the original candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepresentationState {
+    Disabled,
+    Building {
+        generation: u64,
+        completed: usize,
+        pending: usize,
+    },
+    Ready {
+        generation: u64,
+    },
+    Failed {
+        generation: u64,
+        detail: String,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplaceMode {
     Live,
@@ -451,7 +708,7 @@ pub enum Limitation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mutation {
     Upsert(Item),
-    Remove(String),
+    Remove(OsString),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -472,7 +729,7 @@ impl Batch {
     }
 
     #[must_use]
-    pub fn remove(mut self, key: impl Into<String>) -> Self {
+    pub fn remove(mut self, key: impl Into<OsString>) -> Self {
         self.mutations.push(Mutation::Remove(key.into()));
         self
     }
@@ -507,7 +764,60 @@ pub(crate) struct SnapshotData {
     pub matched_items: usize,
     pub coverage: Coverage,
     pub source_states: Vec<(SourceId, SourceState)>,
+    pub representation_states: Vec<(SourceId, RepresentationState)>,
     pub limitations: Vec<Limitation>,
+    pub versions: VersionStamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionStamp {
+    corpus: StoreRevision,
+    dictionary: u64,
+    normalizer: u64,
+    ranking: u64,
+    candidate_index: u64,
+}
+
+impl VersionStamp {
+    pub(crate) const fn new(corpus: StoreRevision, dictionary: u64) -> Self {
+        Self {
+            corpus,
+            dictionary,
+            normalizer: 1,
+            ranking: 1,
+            candidate_index: 0,
+        }
+    }
+
+    pub(crate) const fn with_candidate_index(mut self, generation: u64) -> Self {
+        self.candidate_index = generation;
+        self
+    }
+
+    #[must_use]
+    pub const fn corpus(self) -> StoreRevision {
+        self.corpus
+    }
+
+    #[must_use]
+    pub const fn dictionary(self) -> u64 {
+        self.dictionary
+    }
+
+    #[must_use]
+    pub const fn normalizer(self) -> u64 {
+        self.normalizer
+    }
+
+    #[must_use]
+    pub const fn ranking(self) -> u64 {
+        self.ranking
+    }
+
+    #[must_use]
+    pub const fn candidate_index(self) -> u64 {
+        self.candidate_index
+    }
 }
 
 impl Snapshot {
@@ -562,8 +872,18 @@ impl Snapshot {
     }
 
     #[must_use]
+    pub fn representation_states(&self) -> &[(SourceId, RepresentationState)] {
+        &self.0.representation_states
+    }
+
+    #[must_use]
     pub fn limitations(&self) -> &[Limitation] {
         &self.0.limitations
+    }
+
+    #[must_use]
+    pub fn versions(&self) -> VersionStamp {
+        self.0.versions
     }
 }
 
@@ -572,6 +892,7 @@ pub struct SearchResult {
     pub(crate) item: Arc<crate::store::PreparedItem>,
     pub(crate) score: Score,
     pub(crate) highlights: Vec<Highlight>,
+    pub(crate) evidence: Vec<MatchEvidence>,
 }
 
 impl SearchResult {
@@ -593,6 +914,11 @@ impl SearchResult {
     #[must_use]
     pub fn highlights(&self) -> &[Highlight] {
         &self.highlights
+    }
+
+    #[must_use]
+    pub fn evidence(&self) -> &[MatchEvidence] {
+        &self.evidence
     }
 
     #[must_use]

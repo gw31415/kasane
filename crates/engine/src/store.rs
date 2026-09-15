@@ -1,26 +1,41 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::sync::Arc;
 
 use thiserror::Error;
 
 use crate::model::{
     Batch, FieldId, Item, ItemId, ItemRevision, Mutation, Normalization, ProducerEpoch,
-    ReplaceMode, SourceId, SourceState, StoreLimits, StoreRevision,
+    ReplaceMode, RepresentationState, SourceId, SourceState, StoreLimits, StoreRevision,
 };
 use crate::normalize::{PreparedText, prepare};
+use crate::representation::{
+    CandidateText, OriginSpan, ProviderIdentity, RepresentationKind, RepresentationLimits,
+};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedItem {
     pub id: ItemId,
     pub revision: ItemRevision,
     pub fields: Vec<PreparedField>,
+    pub representations: Vec<PreparedRepresentation>,
     pub rank_hint: i64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedField {
     pub id: FieldId,
     pub values: Vec<PreparedText>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedRepresentation {
+    pub kind: RepresentationKind,
+    pub text: PreparedText,
+    pub origins: Vec<OriginSpan>,
+    pub provider: ProviderIdentity,
+    pub confidence: crate::representation::Confidence,
+    pub cost: u32,
 }
 
 impl PreparedItem {
@@ -29,8 +44,15 @@ impl PreparedItem {
         item: Item,
         revision: ItemRevision,
         normalization: Normalization,
+        active_provider: Option<&ProviderIdentity>,
+        ever_had_provider: bool,
     ) -> Self {
-        let (key, fields, rank_hint) = item.into_parts();
+        let (key, fields, mut representations, rank_hint) = item.into_parts();
+        if ever_had_provider {
+            representations.retain(|entry| {
+                active_provider.is_some_and(|provider| entry.provider() == provider)
+            });
+        }
         let fields = fields
             .into_iter()
             .map(|field| {
@@ -44,10 +66,25 @@ impl PreparedItem {
                 }
             })
             .collect();
+        let representations = representations
+            .into_iter()
+            .map(|representation| {
+                let (kind, text, origins, provider, confidence, cost) = representation.into_parts();
+                PreparedRepresentation {
+                    kind,
+                    text: prepare(text, normalization),
+                    origins,
+                    provider,
+                    confidence,
+                    cost,
+                }
+            })
+            .collect();
         Self {
             id: ItemId::new(source.clone(), key),
             revision,
             fields,
+            representations,
             rank_hint,
         }
     }
@@ -55,23 +92,23 @@ impl PreparedItem {
 
 fn validate_input(item: &Item, limits: StoreLimits) -> Result<(), StoreError> {
     let key = item.key();
+    let key_bytes = key.as_encoded_bytes().len();
+    let key_display = || key.to_string_lossy().into_owned();
     if key.is_empty() {
         return Err(StoreError::EmptyItemKey);
     }
-    if key.len() > limits.max_item_key_bytes {
+    if key_bytes > limits.max_item_key_bytes {
         return Err(StoreError::ItemKeyTooLong {
             limit: limits.max_item_key_bytes,
-            actual: key.len(),
+            actual: key_bytes,
         });
     }
     if item.fields().is_empty() {
-        return Err(StoreError::NoFields {
-            key: key.to_owned(),
-        });
+        return Err(StoreError::NoFields { key: key_display() });
     }
     if item.fields().len() > limits.max_fields_per_item {
         return Err(StoreError::TooManyFields {
-            key: key.to_owned(),
+            key: key_display(),
             limit: limits.max_fields_per_item,
             actual: item.fields().len(),
         });
@@ -80,26 +117,26 @@ fn validate_input(item: &Item, limits: StoreLimits) -> Result<(), StoreError> {
     for field in item.fields() {
         if field.id().as_str().len() > limits.max_field_id_bytes {
             return Err(StoreError::FieldIdTooLong {
-                key: key.to_owned(),
+                key: key_display(),
                 limit: limits.max_field_id_bytes,
                 actual: field.id().as_str().len(),
             });
         }
         if !seen.insert(field.id()) {
             return Err(StoreError::DuplicateField {
-                key: key.to_owned(),
+                key: key_display(),
                 field: field.id().clone(),
             });
         }
         if field.values().is_empty() {
             return Err(StoreError::NoFieldValues {
-                key: key.to_owned(),
+                key: key_display(),
                 field: field.id().clone(),
             });
         }
         if field.values().len() > limits.max_values_per_field {
             return Err(StoreError::TooManyFieldValues {
-                key: key.to_owned(),
+                key: key_display(),
                 field: field.id().clone(),
                 limit: limits.max_values_per_field,
                 actual: field.values().len(),
@@ -109,7 +146,7 @@ fn validate_input(item: &Item, limits: StoreLimits) -> Result<(), StoreError> {
             let chars = value.chars().count();
             if value.len() > limits.max_value_bytes || chars > limits.max_value_chars {
                 return Err(StoreError::FieldValueTooLong {
-                    key: key.to_owned(),
+                    key: key_display(),
                     field: field.id().clone(),
                     byte_limit: limits.max_value_bytes,
                     actual_bytes: value.len(),
@@ -118,6 +155,44 @@ fn validate_input(item: &Item, limits: StoreLimits) -> Result<(), StoreError> {
                 });
             }
         }
+    }
+    if item.representations().len() > 8 {
+        return Err(StoreError::TooManyRepresentations {
+            key: key_display(),
+            actual: item.representations().len(),
+            limit: 8,
+        });
+    }
+    for representation in item.representations() {
+        let Some(origin) = representation.origins().first() else {
+            return Err(StoreError::InvalidRepresentation {
+                key: key_display(),
+                detail: "missing origin".to_owned(),
+            });
+        };
+        let Some(original) = item
+            .fields()
+            .iter()
+            .find(|field| field.id() == origin.field_id())
+            .and_then(|field| field.values().get(origin.value_index()))
+        else {
+            return Err(StoreError::InvalidRepresentation {
+                key: key_display(),
+                detail: "origin field/value is missing".to_owned(),
+            });
+        };
+        representation
+            .validate(
+                CandidateText::new(origin.field_id(), origin.value_index(), original),
+                RepresentationLimits {
+                    max_text_bytes: limits.max_value_bytes,
+                    ..RepresentationLimits::default()
+                },
+            )
+            .map_err(|error| StoreError::InvalidRepresentation {
+                key: key_display(),
+                detail: error.to_string(),
+            })?;
     }
     Ok(())
 }
@@ -177,6 +252,20 @@ pub enum StoreError {
     },
     #[error("batch repeats item key `{0}`")]
     DuplicateMutation(String),
+    #[error("item `{key}` has {actual} representations; limit is {limit}")]
+    TooManyRepresentations {
+        key: String,
+        actual: usize,
+        limit: usize,
+    },
+    #[error("item `{key}` has an invalid derived representation: {detail}")]
+    InvalidRepresentation { key: String, detail: String },
+    #[error("candidate {id} version {actual} is stale; current version is {current:?}")]
+    StaleItemRevision {
+        id: ItemId,
+        actual: ItemRevision,
+        current: Option<ItemRevision>,
+    },
     #[error("source already has an active replacement")]
     ReplaceInProgress,
     #[error("source has no active replacement")]
@@ -189,6 +278,11 @@ pub enum StoreError {
 struct SourceRecord {
     epoch: ProducerEpoch,
     state: SourceState,
+    representation_state: RepresentationState,
+    representation_provider: Option<ProviderIdentity>,
+    /// New sources can carry explicit, unmanaged fixture/manual representations.
+    /// Once managed, disabled provider epochs cannot accept stale expressions.
+    ever_had_provider: bool,
     replacement: Option<Replacement>,
 }
 
@@ -226,6 +320,9 @@ impl Store {
             SourceRecord {
                 epoch,
                 state: SourceState::Loading,
+                representation_state: RepresentationState::Disabled,
+                representation_provider: None,
+                ever_had_provider: false,
                 replacement: None,
             },
         );
@@ -240,7 +337,11 @@ impl Store {
             .ok_or_else(|| StoreError::UnknownSource(source.clone()))?;
         record.epoch = ProducerEpoch::new(record.epoch.get().wrapping_add(1));
         record.replacement = None;
-        Ok(record.epoch)
+        record.representation_state = RepresentationState::Disabled;
+        record.representation_provider = None;
+        let next_epoch = record.epoch;
+        self.bump_store_revision();
+        Ok(next_epoch)
     }
 
     pub fn current_epoch(&self, source: &SourceId) -> Result<ProducerEpoch, StoreError> {
@@ -261,6 +362,8 @@ impl Store {
     ) -> Result<StoreChange, StoreError> {
         self.check_epoch(source, epoch)?;
         let atomic_target = self.mutation_target_is_atomic(source, replacement_id)?;
+        let active_provider = self.sources[source].representation_provider.clone();
+        let ever_had_provider = self.sources[source].ever_had_provider;
         let mutations = batch.into_mutations();
         if mutations.len() > limits.max_batch_mutations {
             return Err(StoreError::BatchTooLarge {
@@ -268,14 +371,16 @@ impl Store {
                 actual: mutations.len(),
             });
         }
-        let mut seen = BTreeSet::<&str>::new();
+        let mut seen = BTreeSet::<&OsStr>::new();
         for mutation in &mutations {
             let key = match mutation {
                 Mutation::Upsert(item) => item.key(),
-                Mutation::Remove(key) => key,
+                Mutation::Remove(key) => key.as_os_str(),
             };
             if !seen.insert(key) {
-                return Err(StoreError::DuplicateMutation(key.to_owned()));
+                return Err(StoreError::DuplicateMutation(
+                    key.to_string_lossy().into_owned(),
+                ));
             }
         }
         for mutation in &mutations {
@@ -290,7 +395,14 @@ impl Store {
                 Mutation::Upsert(item) => {
                     let revision = ItemRevision::new(self.next_item_revision());
                     prepared.push(PreparedMutation::Upsert(Arc::new(
-                        PreparedItem::from_input(source, item, revision, normalization),
+                        PreparedItem::from_input(
+                            source,
+                            item,
+                            revision,
+                            normalization,
+                            active_provider.as_ref(),
+                            ever_had_provider,
+                        ),
                     )));
                 }
                 Mutation::Remove(key) => {
@@ -380,11 +492,20 @@ impl Store {
         }
         let record = self.sources.get_mut(source).expect("checked source");
         record.epoch = next_epoch;
+        record.representation_state = RepresentationState::Disabled;
+        record.representation_provider = None;
         record.replacement = Some(Replacement {
             id,
             mode,
             staging: BTreeMap::new(),
         });
+        if mode == ReplaceMode::Atomic {
+            // The old originals remain visible until commit, but readings from
+            // the previous provider must not outlive its disabled identity.
+            let stripped = self.clear_source_representations(source);
+            change.changed.extend(stripped.changed);
+        }
+        change.revision = self.bump_store_revision();
         Ok((id, next_epoch, change))
     }
 
@@ -411,7 +532,35 @@ impl Store {
             }
             retain
         });
-        let changed = replacement.staging.into_values().collect::<Vec<_>>();
+        let active_provider = self.sources[source].representation_provider.clone();
+        let ever_had_provider = self.sources[source].ever_had_provider;
+        let changed = replacement
+            .staging
+            .into_values()
+            .map(|item| {
+                if !ever_had_provider {
+                    return item;
+                }
+                if item.representations.iter().all(|representation| {
+                    active_provider
+                        .as_ref()
+                        .is_some_and(|provider| &representation.provider == provider)
+                }) {
+                    return item;
+                }
+                // A producer can stage another provider's expression after a
+                // switch. Keep its original fields, but never publish the stale
+                // expression as part of the atomic commit.
+                let mut filtered = (*item).clone();
+                filtered.representations.retain(|entry| {
+                    active_provider
+                        .as_ref()
+                        .is_some_and(|provider| &entry.provider == provider)
+                });
+                filtered.revision = ItemRevision::new(self.next_item_revision());
+                Arc::new(filtered)
+            })
+            .collect::<Vec<_>>();
         for item in &changed {
             self.items.insert(item.id.clone(), Arc::clone(item));
         }
@@ -456,12 +605,217 @@ impl Store {
         Ok(self.bump_store_revision())
     }
 
+    pub fn set_representation_state(
+        &mut self,
+        source: &SourceId,
+        epoch: ProducerEpoch,
+        state: RepresentationState,
+    ) -> Result<StoreRevision, StoreError> {
+        self.check_epoch(source, epoch)?;
+        let record = self.sources.get_mut(source).expect("checked source");
+        if let Some(provider) = &record.representation_provider {
+            let generation = match &state {
+                RepresentationState::Disabled => None,
+                RepresentationState::Building { generation, .. }
+                | RepresentationState::Ready { generation }
+                | RepresentationState::Failed { generation, .. } => Some(*generation),
+            };
+            if generation != Some(provider.generation()) {
+                return Err(StoreError::InvalidRepresentation {
+                    key: source.as_str().to_owned(),
+                    detail: "state generation differs from active provider".to_owned(),
+                });
+            }
+        }
+        if record.representation_state == state {
+            return Ok(StoreRevision::new(self.store_revision));
+        }
+        record.representation_state = state;
+        Ok(self.bump_store_revision())
+    }
+
+    pub fn set_representation_provider(
+        &mut self,
+        source: &SourceId,
+        epoch: ProducerEpoch,
+        provider: ProviderIdentity,
+        state: RepresentationState,
+    ) -> Result<StoreRevision, StoreError> {
+        self.check_epoch(source, epoch)?;
+        let generation = match &state {
+            RepresentationState::Disabled => None,
+            RepresentationState::Building { generation, .. }
+            | RepresentationState::Ready { generation }
+            | RepresentationState::Failed { generation, .. } => Some(*generation),
+        };
+        if generation != Some(provider.generation()) {
+            return Err(StoreError::InvalidRepresentation {
+                key: source.as_str().to_owned(),
+                detail: "provider state generation differs from identity".to_owned(),
+            });
+        }
+        let record = self.sources.get_mut(source).expect("checked source");
+        if record.representation_provider.as_ref() == Some(&provider)
+            && record.representation_state == state
+        {
+            return Ok(StoreRevision::new(self.store_revision));
+        }
+        record.representation_provider = Some(provider);
+        record.ever_had_provider = true;
+        record.representation_state = state;
+        Ok(self.bump_store_revision())
+    }
+
+    /// Invalidates derived expressions in visible and atomic-staged candidates.
+    /// Original fields remain available during an atomic replacement. Sources
+    /// that have never registered a provider own their manual expressions and
+    /// do not invalidate them merely because a producer epoch changes.
+    pub fn clear_source_representations(&mut self, source: &SourceId) -> StoreChange {
+        if !self
+            .sources
+            .get(source)
+            .is_some_and(|record| record.ever_had_provider)
+        {
+            return StoreChange {
+                revision: StoreRevision::new(self.store_revision),
+                ..StoreChange::default()
+            };
+        }
+        let ids = self
+            .items
+            .iter()
+            .filter(|(id, item)| id.source() == source && !item.representations.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        let mut changed = Vec::with_capacity(ids.len());
+        for id in ids {
+            let revision = ItemRevision::new(self.next_item_revision());
+            let current = self.items.get(&id).expect("IDs retained by single writer");
+            let mut stripped = (**current).clone();
+            stripped.revision = revision;
+            stripped.representations.clear();
+            let stripped = Arc::new(stripped);
+            self.items.insert(id, Arc::clone(&stripped));
+            changed.push(stripped);
+        }
+        let staged_ids = self
+            .sources
+            .get(source)
+            .and_then(|record| record.replacement.as_ref())
+            .map(|replacement| {
+                replacement
+                    .staging
+                    .iter()
+                    .filter(|(_, item)| !item.representations.is_empty())
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for id in staged_ids {
+            let revision = ItemRevision::new(self.next_item_revision());
+            let replacement = self
+                .sources
+                .get_mut(source)
+                .and_then(|record| record.replacement.as_mut())
+                .expect("staging IDs retained by single writer");
+            let current = replacement
+                .staging
+                .get(&id)
+                .expect("staging IDs retained by single writer");
+            let mut stripped = (**current).clone();
+            stripped.revision = revision;
+            stripped.representations.clear();
+            replacement.staging.insert(id, Arc::new(stripped));
+        }
+        let revision = if changed.is_empty() {
+            StoreRevision::new(self.store_revision)
+        } else {
+            self.bump_store_revision()
+        };
+        StoreChange {
+            revision,
+            changed,
+            removed: Vec::new(),
+        }
+    }
+
+    pub fn representation_provider(&self, source: &SourceId) -> Option<&ProviderIdentity> {
+        self.sources.get(source)?.representation_provider.as_ref()
+    }
+
+    pub fn set_representation_state_if_provider(
+        &mut self,
+        source: &SourceId,
+        epoch: ProducerEpoch,
+        provider: &ProviderIdentity,
+        state: RepresentationState,
+    ) -> Result<bool, StoreError> {
+        if self.current_epoch(source)? != epoch
+            || self.representation_provider(source) != Some(provider)
+        {
+            return Ok(false);
+        }
+        let new_generation = match &state {
+            RepresentationState::Disabled => None,
+            RepresentationState::Building { generation, .. }
+            | RepresentationState::Ready { generation }
+            | RepresentationState::Failed { generation, .. } => Some(*generation),
+        };
+        if new_generation != Some(provider.generation()) {
+            return Ok(false);
+        }
+        self.set_representation_state(source, epoch, state)
+            .map(|_| true)
+    }
+
+    pub fn apply_if_revision(
+        &mut self,
+        source: &SourceId,
+        epoch: ProducerEpoch,
+        expected: ItemRevision,
+        item: Item,
+        normalization: Normalization,
+        limits: StoreLimits,
+    ) -> Result<StoreChange, StoreError> {
+        self.check_epoch(source, epoch)?;
+        let id = ItemId::new(source.clone(), item.key().to_os_string());
+        let current = self.items.get(&id).map(|item| item.revision);
+        if current != Some(expected) {
+            return Err(StoreError::StaleItemRevision {
+                id,
+                actual: expected,
+                current,
+            });
+        }
+        self.apply_batch_with_limits(
+            source,
+            epoch,
+            None,
+            Batch::new().upsert(item),
+            normalization,
+            limits,
+        )
+    }
+
     pub fn items_snapshot(&self) -> Arc<[Arc<PreparedItem>]> {
         self.items.values().map(Arc::clone).collect()
     }
 
     pub fn get(&self, id: &ItemId) -> Option<&Arc<PreparedItem>> {
         self.items.get(id)
+    }
+
+    /// Rebuilds an original candidate for enrichment without copying normalized data.
+    pub fn rehydrate(&self, id: &ItemId) -> Option<Item> {
+        let prepared = self.items.get(id)?;
+        let mut item = Item::new(id.key().to_os_string()).rank_hint(prepared.rank_hint);
+        for field in &prepared.fields {
+            item = item.field_values(
+                field.id.as_str(),
+                field.values.iter().map(|value| value.original.clone()),
+            );
+        }
+        Some(item)
     }
 
     pub fn len(&self) -> usize {
@@ -476,6 +830,13 @@ impl Store {
         self.sources
             .iter()
             .map(|(id, source)| (id.clone(), source.state.clone()))
+            .collect()
+    }
+
+    pub fn representation_states(&self) -> Vec<(SourceId, RepresentationState)> {
+        self.sources
+            .iter()
+            .map(|(id, source)| (id.clone(), source.representation_state.clone()))
             .collect()
     }
 
@@ -585,10 +946,33 @@ enum PreparedMutation {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
+    use crate::japanese::LiteralOnly;
+    use crate::model::{Coverage, EngineConfig};
+    use crate::representation::{Confidence, RepresentationInput};
+    use crate::runtime::Engine;
 
     fn item(key: &str, title: &str) -> Item {
         Item::new(key).field("title", title)
+    }
+
+    fn item_with_reading(key: &str, title: &str, provider: &ProviderIdentity) -> Item {
+        let reading = "shoukakinaika";
+        item(key, title).representation(RepresentationInput::new(
+            RepresentationKind::ReadingRomaji,
+            reading,
+            vec![OriginSpan::new(
+                FieldId::new("title"),
+                0,
+                0..title.len(),
+                0..reading.len(),
+            )],
+            provider.clone(),
+            Confidence::CERTAIN,
+            4,
+        ))
     }
 
     #[test]
@@ -662,6 +1046,308 @@ mod tests {
             .expect("commit");
         assert!(store.get(&ItemId::new(source.clone(), "old")).is_none());
         assert!(store.get(&ItemId::new(source, "new")).is_some());
+    }
+
+    #[test]
+    fn provider_switch_strips_atomic_staging_before_commit() {
+        let mut store = Store::default();
+        let source = SourceId::new("files");
+        let epoch = store.create_source(source.clone()).expect("source");
+        let old = ProviderIdentity::new("fixture", "1", 1).expect("old provider");
+        let new = ProviderIdentity::new("fixture", "1", 2).expect("new provider");
+        store
+            .set_representation_provider(
+                &source,
+                epoch,
+                old.clone(),
+                RepresentationState::Ready { generation: 1 },
+            )
+            .expect("register old provider");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(item_with_reading("old", "消化器内科", &old)),
+                Normalization::default(),
+            )
+            .expect("old visible candidate");
+        let (replacement, next_epoch, change) = store
+            .begin_replace(&source, epoch, ReplaceMode::Atomic)
+            .expect("begin atomic replacement");
+        assert_eq!(change.changed.len(), 1, "old visible reading invalidated");
+        assert!(
+            store
+                .get(&ItemId::new(source.clone(), "old"))
+                .expect("old original remains visible")
+                .representations
+                .is_empty()
+        );
+        store
+            .set_representation_provider(
+                &source,
+                next_epoch,
+                old.clone(),
+                RepresentationState::Ready { generation: 1 },
+            )
+            .expect("register old provider during replacement");
+        store
+            .apply_batch(
+                &source,
+                next_epoch,
+                Some(replacement),
+                Batch::new().upsert(item_with_reading("new", "消化器内科", &old)),
+                Normalization::default(),
+            )
+            .expect("stage old provider reading");
+        assert_eq!(
+            store.sources[&source]
+                .replacement
+                .as_ref()
+                .expect("active replacement")
+                .staging[&ItemId::new(source.clone(), "new")]
+                .representations
+                .len(),
+            1,
+            "old-provider expression was genuinely staged before the switch"
+        );
+        store
+            .set_representation_provider(
+                &source,
+                next_epoch,
+                new,
+                RepresentationState::Ready { generation: 2 },
+            )
+            .expect("switch provider");
+        store.clear_source_representations(&source);
+        let change = store
+            .commit_replace(&source, next_epoch, replacement)
+            .expect("commit replacement");
+        assert_eq!(change.changed.len(), 1);
+        assert_eq!(change.removed, vec![ItemId::new(source.clone(), "old")]);
+        assert!(change.changed[0].representations.is_empty());
+        assert!(
+            store
+                .get(&ItemId::new(source, "new"))
+                .expect("new original is visible")
+                .representations
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn unmanaged_manual_reading_survives_epoch_and_atomic_begin() {
+        let mut store = Store::default();
+        let source = SourceId::new("files");
+        let epoch = store.create_source(source.clone()).expect("source");
+        let manual = ProviderIdentity::new("manual", "1", 1).expect("manual identity");
+        let old_id = ItemId::new(source.clone(), "old");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(item_with_reading("old", "消化器内科", &manual)),
+                Normalization::default(),
+            )
+            .expect("manual old candidate");
+        let old = Arc::clone(store.get(&old_id).expect("old candidate"));
+        assert_eq!(old.representations.len(), 1);
+
+        let epoch = store
+            .advance_epoch(&source)
+            .expect("advance unmanaged epoch");
+        assert!(
+            store
+                .clear_source_representations(&source)
+                .changed
+                .is_empty()
+        );
+        assert!(Arc::ptr_eq(
+            store.get(&old_id).expect("old after epoch"),
+            &old
+        ));
+        let (replacement, replacement_epoch, change) = store
+            .begin_replace(&source, epoch, ReplaceMode::Atomic)
+            .expect("begin atomic replacement");
+        assert!(change.changed.is_empty(), "old manual expression remains");
+        assert!(Arc::ptr_eq(
+            store.get(&old_id).expect("old during replace"),
+            &old
+        ));
+        store
+            .apply_batch(
+                &source,
+                replacement_epoch,
+                Some(replacement),
+                Batch::new().upsert(item("new", "別の診療科")),
+                Normalization::default(),
+            )
+            .expect("stage replacement");
+        assert_eq!(
+            store
+                .get(&old_id)
+                .expect("old until commit")
+                .representations
+                .len(),
+            1
+        );
+        let change = store
+            .commit_replace(&source, replacement_epoch, replacement)
+            .expect("commit replacement");
+        assert_eq!(change.removed, vec![old_id.clone()]);
+        assert!(store.get(&old_id).is_none());
+        assert!(store.get(&ItemId::new(source, "new")).is_some());
+    }
+
+    #[test]
+    fn unmanaged_manual_reading_remains_searchable_until_atomic_commit() {
+        let engine = Engine::new(EngineConfig::default(), LiteralOnly).expect("engine");
+        let source = engine.create_source("files").expect("source");
+        source.set_state(SourceState::Ready).expect("source ready");
+        let manual = ProviderIdentity::new("manual", "1", 1).expect("manual identity");
+        let old_id = ItemId::new(source.id().clone(), "old");
+        source
+            .upsert(item_with_reading("old", "消化器内科", &manual))
+            .expect("manual old candidate");
+        engine.set_query("shoukakinaika").expect("query reading");
+        let wait = |predicate: &dyn Fn(&crate::model::Snapshot) -> bool| {
+            let subscription = engine.subscribe().expect("subscribe");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let snapshot = engine.latest_snapshot().expect("snapshot");
+                if predicate(&snapshot) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "search snapshot did not converge"
+                );
+                subscription
+                    .recv_timeout(Duration::from_millis(50))
+                    .expect("snapshot update");
+            }
+        };
+        wait(&|snapshot| {
+            snapshot.coverage() == Coverage::Complete
+                && snapshot
+                    .results()
+                    .iter()
+                    .any(|result| result.item_id() == &old_id)
+        });
+
+        let before_replace = engine
+            .latest_snapshot()
+            .expect("pre-replacement snapshot")
+            .store_revision();
+        let replacement = source
+            .begin_replace(ReplaceMode::Atomic)
+            .expect("begin replace");
+        replacement
+            .upsert(item("new", "別の診療科"))
+            .expect("stage new item");
+        wait(&|snapshot| {
+            snapshot.store_revision() > before_replace
+                && snapshot.coverage() == Coverage::Complete
+                && snapshot
+                    .results()
+                    .iter()
+                    .any(|result| result.item_id() == &old_id)
+        });
+        replacement.commit().expect("commit replace");
+        wait(&|snapshot| {
+            snapshot.coverage() == Coverage::Complete
+                && snapshot.known_items() == 1
+                && snapshot
+                    .results()
+                    .iter()
+                    .all(|result| result.item_id() != &old_id)
+        });
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn atomic_commit_discards_expression_staged_after_provider_switch() {
+        let mut store = Store::default();
+        let source = SourceId::new("files");
+        let epoch = store.create_source(source.clone()).expect("source");
+        let old = ProviderIdentity::new("fixture", "1", 1).expect("old provider");
+        let new = ProviderIdentity::new("fixture", "1", 2).expect("new provider");
+        let (replacement, next_epoch, _) = store
+            .begin_replace(&source, epoch, ReplaceMode::Atomic)
+            .expect("begin atomic replacement");
+        store
+            .set_representation_provider(
+                &source,
+                next_epoch,
+                new,
+                RepresentationState::Ready { generation: 2 },
+            )
+            .expect("new provider");
+        store
+            .apply_batch(
+                &source,
+                next_epoch,
+                Some(replacement),
+                Batch::new().upsert(item_with_reading("new", "消化器内科", &old)),
+                Normalization::default(),
+            )
+            .expect("stage another provider's expression");
+        let change = store
+            .commit_replace(&source, next_epoch, replacement)
+            .expect("commit replacement");
+        assert_eq!(change.changed.len(), 1);
+        assert!(change.changed[0].representations.is_empty());
+    }
+
+    #[test]
+    fn managed_source_upsert_strips_other_provider_but_unmanaged_fixture_accepts_it() {
+        let mut store = Store::default();
+        let source = SourceId::new("files");
+        let epoch = store.create_source(source.clone()).expect("source");
+        let old = ProviderIdentity::new("fixture", "1", 1).expect("old provider");
+        let new = ProviderIdentity::new("fixture", "1", 2).expect("new provider");
+        let candidate = item_with_reading("one", "消化器内科", &old);
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(candidate.clone()),
+                Normalization::default(),
+            )
+            .expect("unmanaged fixture reading");
+        assert_eq!(
+            store
+                .get(&ItemId::new(source.clone(), "one"))
+                .expect("unmanaged candidate")
+                .representations
+                .len(),
+            1
+        );
+        store
+            .set_representation_provider(
+                &source,
+                epoch,
+                new,
+                RepresentationState::Ready { generation: 2 },
+            )
+            .expect("register managed provider");
+        store.clear_source_representations(&source);
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(candidate),
+                Normalization::default(),
+            )
+            .expect("original still registers");
+        let prepared = store
+            .get(&ItemId::new(source, "one"))
+            .expect("managed candidate");
+        assert!(prepared.representations.is_empty());
+        assert_eq!(prepared.fields[0].values[0].original, "消化器内科");
     }
 
     #[test]

@@ -6,15 +6,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kasane_engine::{
-    Batch, Coverage, DictionarySegmentation, Engine, EngineConfig, Item, JapaneseExpander,
-    LiteralOnly, RustMigemo, SearchProfile, SourceState,
+    Batch, Confidence, Coverage, DictionarySegmentation, Engine, EngineConfig, FieldId, Item,
+    JapaneseExpander, LiteralOnly, OriginSpan, ProviderIdentity, RepresentationInput,
+    RepresentationKind, RustMigemo, SearchProfile, SourceState, TypoConfig, TypoExpanding,
 };
 use rustmigemo::migemo::compact_dictionary_builder;
 
 const STEM_FIELD: &str = "stem";
 const NAME_FIELD: &str = "name";
 const PATH_FIELD: &str = "path";
-const READING_ROMAJI_FIELD: &str = "reading_romaji";
 
 #[test]
 fn input_side_segmentation_reaches_a_two_word_compound_without_a_whole_entry() {
@@ -85,6 +85,19 @@ fn abc_fixture_records_the_current_reachability_boundary() {
 }
 
 #[test]
+fn input_side_typo_fallback_reaches_a_compound_without_candidate_readings() {
+    let expander = TypoExpanding::new(
+        RustMigemo::from_bytes(compound_dictionary())
+            .expect("fixture dictionary")
+            .with_dictionary_segmentation(DictionarySegmentation::TWO_PART),
+    );
+    let corrected = search(expander, compound_candidates(false), "shkakinaika");
+    assert!(contains(&corrected, "digestive"));
+    assert!(contains(&corrected, "input-only"));
+    assert!(!contains(&corrected, "reversed"));
+}
+
+#[test]
 fn dense_name_matches_rank_before_an_accidental_path_subsequence() {
     let items = vec![
         file_item("a-roman", "Downloads/tamitti.jpg"),
@@ -148,7 +161,13 @@ where
     let results = snapshot
         .results()
         .iter()
-        .map(|result| result.item_id().key().to_owned())
+        .map(|result| {
+            result
+                .item_id()
+                .key_utf8()
+                .expect("UTF-8 fixture")
+                .to_owned()
+        })
         .collect();
     engine.shutdown().expect("engine shutdown");
     results
@@ -173,7 +192,8 @@ fn file_profile() -> SearchProfile {
         .field_cost(STEM_FIELD, 0)
         .field_cost(NAME_FIELD, 2)
         .field_cost(PATH_FIELD, 8)
-        .field_cost(READING_ROMAJI_FIELD, 0)
+        .protect_original_exact(STEM_FIELD)
+        .romaji_typo(TypoConfig::default())
         .default_field_cost(8)
 }
 
@@ -199,7 +219,29 @@ fn compound_candidates(with_readings: bool) -> Vec<Item> {
     .map(|(id, path)| {
         let item = file_item(id, path);
         if with_readings && matches!(id, "digestive" | "fire") {
-            item.field_values(READING_ROMAJI_FIELD, ["syoukakinaika", "shoukakinaika"])
+            let stem = path
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.rsplit_once('.'))
+                .map_or(path, |(stem, _)| stem);
+            let provider = ProviderIdentity::new("fixture", "1", 1).expect("provider identity");
+            ["syoukakinaika", "shoukakinaika"]
+                .into_iter()
+                .fold(item, |item, reading| {
+                    item.representation(RepresentationInput::new(
+                        RepresentationKind::ReadingRomaji,
+                        reading,
+                        vec![OriginSpan::new(
+                            FieldId::new(STEM_FIELD),
+                            0,
+                            0..stem.len(),
+                            0..reading.len(),
+                        )],
+                        provider.clone(),
+                        Confidence::CERTAIN,
+                        1,
+                    ))
+                })
         } else {
             item
         }

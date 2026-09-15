@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 use thiserror::Error;
 
 use crate::japanese::{ExpansionError, JapaneseExpander, LiteralOnly};
-use crate::model::{AlignmentCosts, InterpretationKind, Limitation, Normalization};
+use crate::model::{
+    AlignmentCosts, InterpretationKind, Limitation, Normalization, TransformationReason,
+};
 use crate::normalize::{normalize_query, normalize_query_into};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,12 +62,242 @@ pub enum CompileError {
     },
     #[error("Japanese expansion failed: {0}")]
     Expansion(String),
+    #[error("query contains unsupported invisible character {character:?} at byte {byte}")]
+    InvisibleCharacter { character: char, byte: usize },
+    #[error("query ends with an incomplete escape at byte {byte}")]
+    IncompleteEscape { byte: usize },
+    #[error("query has an unterminated {quote} quote starting at byte {byte}")]
+    UnterminatedQuote { quote: char, byte: usize },
 }
 
 impl From<ExpansionError> for CompileError {
     fn from(value: ExpansionError) -> Self {
         Self::Expansion(value.to_string())
     }
+}
+
+/// How one parsed query term may align to a candidate value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TermMatch {
+    /// Query characters must stay ordered but may skip candidate characters.
+    Fuzzy,
+    /// The complete term must occur contiguously in one candidate value.
+    Contiguous,
+}
+
+/// State retained when a query is parsed while the user is still typing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QueryInputState {
+    Complete,
+    IncompleteEscape,
+    UnterminatedQuote(char),
+}
+
+/// One AND clause in a parsed query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryTerm {
+    text: String,
+    source: Range<usize>,
+    match_kind: TermMatch,
+}
+
+impl QueryTerm {
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    #[must_use]
+    pub const fn source(&self) -> &Range<usize> {
+        &self.source
+    }
+
+    #[must_use]
+    pub const fn match_kind(&self) -> TermMatch {
+        self.match_kind
+    }
+}
+
+/// Parsed query contract shared by the compiler, ranker, and diagnostics.
+///
+/// Whitespace outside quotes separates AND clauses. Single or double quotes
+/// retain whitespace and request a contiguous literal match. A term containing
+/// an ASCII digit or punctuation is also contiguous so `2mg`, `v1.2`, and
+/// `C++` cannot become equal merely by skipping candidate characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryPlan {
+    source: String,
+    terms: Vec<QueryTerm>,
+    state: QueryInputState,
+}
+
+impl QueryPlan {
+    pub fn parse(query: impl Into<String>) -> Result<Self, CompileError> {
+        parse_query(query.into(), false)
+    }
+
+    pub fn parse_incremental(query: impl Into<String>) -> Result<Self, CompileError> {
+        parse_query(query.into(), true)
+    }
+
+    #[must_use]
+    pub fn single(term: impl Into<String>) -> Self {
+        let source = term.into();
+        let end = source.len();
+        Self {
+            terms: (!source.is_empty())
+                .then(|| QueryTerm {
+                    match_kind: protected_term(&source),
+                    text: source.clone(),
+                    source: 0..end,
+                })
+                .into_iter()
+                .collect(),
+            source,
+            state: QueryInputState::Complete,
+        }
+    }
+
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    #[must_use]
+    pub fn terms(&self) -> &[QueryTerm] {
+        &self.terms
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> QueryInputState {
+        self.state
+    }
+}
+
+fn parse_query(source: String, incremental: bool) -> Result<QueryPlan, CompileError> {
+    let mut terms = Vec::new();
+    let mut text = String::new();
+    let mut term_start = None;
+    let mut quote = None::<(char, usize)>;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut escape_byte = 0usize;
+
+    for (byte, character) in source.char_indices() {
+        if unsupported_invisible(character) {
+            return Err(CompileError::InvisibleCharacter { character, byte });
+        }
+        if escaped {
+            text.push(character);
+            escaped = false;
+            continue;
+        }
+        if character == '\\' {
+            term_start.get_or_insert(byte);
+            escaped = true;
+            escape_byte = byte;
+            quoted = true;
+            continue;
+        }
+        if let Some((active, _)) = quote {
+            if character == active {
+                quote = None;
+                quoted = true;
+            } else {
+                text.push(character);
+            }
+            continue;
+        }
+        if matches!(character, '\'' | '"') {
+            term_start.get_or_insert(byte);
+            quote = Some((character, byte));
+            quoted = true;
+            continue;
+        }
+        if character.is_whitespace() {
+            finish_query_term(&mut terms, &mut text, &mut term_start, byte, quoted);
+            quoted = false;
+            continue;
+        }
+        term_start.get_or_insert(byte);
+        text.push(character);
+    }
+
+    let state = if escaped {
+        if !incremental {
+            return Err(CompileError::IncompleteEscape { byte: escape_byte });
+        }
+        text.push('\\');
+        QueryInputState::IncompleteEscape
+    } else if let Some((active, byte)) = quote {
+        if !incremental {
+            return Err(CompileError::UnterminatedQuote {
+                quote: active,
+                byte,
+            });
+        }
+        QueryInputState::UnterminatedQuote(active)
+    } else {
+        QueryInputState::Complete
+    };
+    finish_query_term(&mut terms, &mut text, &mut term_start, source.len(), quoted);
+    Ok(QueryPlan {
+        source,
+        terms,
+        state,
+    })
+}
+
+fn finish_query_term(
+    terms: &mut Vec<QueryTerm>,
+    text: &mut String,
+    start: &mut Option<usize>,
+    end: usize,
+    quoted: bool,
+) {
+    let Some(source_start) = start.take() else {
+        return;
+    };
+    if text.is_empty() {
+        return;
+    }
+    let match_kind = if quoted {
+        TermMatch::Contiguous
+    } else {
+        protected_term(text)
+    };
+    terms.push(QueryTerm {
+        text: std::mem::take(text),
+        source: source_start..end,
+        match_kind,
+    });
+}
+
+fn protected_term(term: &str) -> TermMatch {
+    if term
+        .chars()
+        .any(|character| character.is_ascii_digit() || character.is_ascii_punctuation())
+    {
+        TermMatch::Contiguous
+    } else {
+        TermMatch::Fuzzy
+    }
+}
+
+fn unsupported_invisible(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0000}'..='\u{0008}'
+            | '\u{000b}'
+            | '\u{000c}'
+            | '\u{000e}'..='\u{001f}'
+            | '\u{007f}'..='\u{009f}'
+            | '\u{200b}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
 }
 
 #[derive(Clone)]
@@ -138,11 +371,21 @@ impl QueryCompiler {
     }
 
     pub fn compile(&self, query: &str) -> Result<QueryProgram, CompileError> {
-        self.compile_cancellable(query, false, &|| false)
+        self.check_query_bytes(query)?;
+        let plan = QueryPlan::parse(query.to_owned())?;
+        self.compile_plan_cancellable(&plan, &|| false)
     }
 
     pub fn compile_single(&self, term: &str) -> Result<QueryProgram, CompileError> {
-        self.compile_cancellable(term, true, &|| false)
+        self.check_query_bytes(term)?;
+        check_invisible_characters(term)?;
+        self.compile_plan_cancellable(&QueryPlan::single(term), &|| false)
+    }
+
+    pub fn compile_plan(&self, plan: &QueryPlan) -> Result<QueryProgram, CompileError> {
+        self.check_query_bytes(plan.source())?;
+        check_invisible_characters(plan.source())?;
+        self.compile_plan_cancellable(plan, &|| false)
     }
 
     pub(crate) fn compile_cancellable(
@@ -155,11 +398,13 @@ impl QueryCompiler {
         if is_cancelled() {
             return Err(CompileError::Cancelled);
         }
-        if single_term {
-            self.compile_terms(std::iter::once(query), is_cancelled)
+        let plan = if single_term {
+            check_invisible_characters(query)?;
+            QueryPlan::single(query)
         } else {
-            self.compile_terms(query.split_whitespace(), is_cancelled)
-        }
+            QueryPlan::parse_incremental(query.to_owned())?
+        };
+        self.compile_plan_cancellable(&plan, is_cancelled)
     }
 
     fn check_query_bytes(&self, query: &str) -> Result<(), CompileError> {
@@ -173,25 +418,25 @@ impl QueryCompiler {
         }
     }
 
-    fn compile_terms<'a, I>(
+    fn compile_plan_cancellable(
         &self,
-        terms: I,
+        plan: &QueryPlan,
         is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<QueryProgram, CompileError>
-    where
-        I: IntoIterator<Item = &'a str>,
-    {
+    ) -> Result<QueryProgram, CompileError> {
         let mut normalized_terms = Vec::new();
-        for raw in terms {
+        for term in plan.terms() {
             if is_cancelled() {
                 return Err(CompileError::Cancelled);
             }
-            let normalized = normalize_query(raw, self.normalization);
-            let duplicate = normalized_terms
-                .iter()
-                .any(|(_, known): &(String, String)| known == &normalized);
+            let normalized = normalize_query(term.text(), self.normalization);
+            let duplicate =
+                normalized_terms
+                    .iter()
+                    .any(|(_, known, mode): &(QueryTerm, String, TermMatch)| {
+                        known == &normalized && *mode == term.match_kind()
+                    });
             if !normalized.is_empty() && !duplicate {
-                normalized_terms.push((raw.to_owned(), normalized));
+                normalized_terms.push((term.clone(), normalized, term.match_kind()));
             }
         }
         if normalized_terms.len() > self.limits.max_terms {
@@ -203,22 +448,27 @@ impl QueryCompiler {
 
         let compiled = normalized_terms
             .into_iter()
-            .map(|(original, normalized)| self.compile_term(original, normalized, is_cancelled))
+            .map(|(term, normalized, match_kind)| {
+                self.compile_term(term, normalized, match_kind, is_cancelled)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(QueryProgram(Arc::new(QueryProgramData {
             terms: compiled,
             dictionary_generation: self.dictionary_generation,
             limits: self.limits,
             limitations: Vec::new(),
+            input_state: plan.state(),
         })))
     }
 
     fn compile_term(
         &self,
-        original: String,
+        term: QueryTerm,
         normalized: String,
+        match_kind: TermMatch,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<TermProgram, CompileError> {
+        let original = term.text;
         if is_cancelled() {
             return Err(CompileError::Cancelled);
         }
@@ -237,6 +487,7 @@ impl QueryCompiler {
             Interpretation {
                 kind: InterpretationKind::Literal,
                 cost: 0,
+                reason: TransformationReason::Literal,
             },
             self.limits,
             true,
@@ -263,46 +514,51 @@ impl QueryCompiler {
         let mut cancelled = false;
         let mut build_limit = None;
         let mut expansion_text = String::new();
-        self.expander.expand(&normalized, &mut |expansion| {
-            if is_cancelled() {
-                cancelled = true;
-                return false;
-            }
-            normalize_query_into(expansion.text(), self.normalization, &mut expansion_text);
-            if expansion_text.is_empty() {
-                return true;
-            }
-            let kind_cost = match expansion.kind() {
-                InterpretationKind::DictionaryPrefix => self.costs.prefix_interpretation,
-                _ => 0,
-            };
-            let interpretation = Interpretation {
-                kind: expansion.kind(),
-                cost: kind_cost.saturating_add(expansion.cost()),
-            };
-            match graph.insert(
-                &expansion_text,
-                interpretation,
-                self.limits,
-                emitted < self.limits.max_expansions_per_term,
-            ) {
-                InsertResult::Inserted => emitted += 1,
-                InsertResult::Duplicate => {}
-                InsertResult::PathLimit => {
-                    exceeded = true;
+        if match_kind == TermMatch::Fuzzy {
+            self.expander.expand(&normalized, &mut |expansion| {
+                if is_cancelled() {
+                    cancelled = true;
                     return false;
                 }
-                InsertResult::StatesExceeded(actual) => {
-                    build_limit = Some(BuildLimit::States(actual));
-                    return false;
+                normalize_query_into(expansion.text(), self.normalization, &mut expansion_text);
+                if expansion_text.is_empty() {
+                    return true;
                 }
-                InsertResult::EdgesExceeded(actual) => {
-                    build_limit = Some(BuildLimit::Edges(actual));
-                    return false;
+                let kind_cost = match expansion.kind() {
+                    InterpretationKind::DictionaryPrefix => self.costs.prefix_interpretation,
+                    _ => 0,
+                };
+                let interpretation = Interpretation {
+                    kind: expansion.kind(),
+                    cost: kind_cost.saturating_add(expansion.cost()),
+                    reason: expansion
+                        .transformation_reason()
+                        .unwrap_or_else(|| default_reason(expansion.kind())),
+                };
+                match graph.insert(
+                    &expansion_text,
+                    interpretation,
+                    self.limits,
+                    emitted < self.limits.max_expansions_per_term,
+                ) {
+                    InsertResult::Inserted => emitted += 1,
+                    InsertResult::Duplicate => {}
+                    InsertResult::PathLimit => {
+                        exceeded = true;
+                        return false;
+                    }
+                    InsertResult::StatesExceeded(actual) => {
+                        build_limit = Some(BuildLimit::States(actual));
+                        return false;
+                    }
+                    InsertResult::EdgesExceeded(actual) => {
+                        build_limit = Some(BuildLimit::Edges(actual));
+                        return false;
+                    }
                 }
-            }
-            true
-        })?;
+                true
+            })?;
+        }
         if cancelled || is_cancelled() {
             return Err(CompileError::Cancelled);
         }
@@ -348,8 +604,19 @@ impl QueryCompiler {
             original,
             normalized,
             graph,
+            source: term.source,
+            match_kind,
         })
     }
+}
+
+fn check_invisible_characters(query: &str) -> Result<(), CompileError> {
+    for (byte, character) in query.char_indices() {
+        if unsupported_invisible(character) {
+            return Err(CompileError::InvisibleCharacter { character, byte });
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -393,6 +660,11 @@ impl QueryProgram {
         self.0.terms.iter().map(|term| term.normalized.as_ref())
     }
 
+    #[must_use]
+    pub fn input_state(&self) -> QueryInputState {
+        self.0.input_state
+    }
+
     pub(crate) fn terms(&self) -> &[TermProgram] {
         &self.0.terms
     }
@@ -412,6 +684,7 @@ pub(crate) struct QueryProgramData {
     dictionary_generation: u64,
     limits: QueryLimits,
     limitations: Vec<Limitation>,
+    input_state: QueryInputState,
 }
 
 #[derive(Debug)]
@@ -419,23 +692,36 @@ pub(crate) struct TermProgram {
     pub original: String,
     pub normalized: Arc<str>,
     pub graph: QueryGraph,
+    pub source: Range<usize>,
+    pub match_kind: TermMatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Interpretation {
     pub kind: InterpretationKind,
     pub cost: u32,
+    pub reason: TransformationReason,
 }
 
 impl Interpretation {
-    fn order_key(self) -> (u32, u8) {
+    pub(crate) fn order_key(self) -> (u32, u8, u8) {
         let kind = match self.kind {
             InterpretationKind::Literal => 0,
             InterpretationKind::Kana => 1,
             InterpretationKind::DictionaryExact => 2,
             InterpretationKind::DictionaryPrefix => 3,
         };
-        (self.cost, kind)
+        let reason = u8::from(self.reason == TransformationReason::Typo);
+        (self.cost, kind, reason)
+    }
+}
+
+fn default_reason(kind: InterpretationKind) -> TransformationReason {
+    match kind {
+        InterpretationKind::Literal => TransformationReason::Literal,
+        InterpretationKind::Kana => TransformationReason::Kana,
+        InterpretationKind::DictionaryExact => TransformationReason::DictionaryExact,
+        InterpretationKind::DictionaryPrefix => TransformationReason::DictionaryPrefix,
     }
 }
 
@@ -615,6 +901,18 @@ impl QueryGraph {
         self.single_path.as_deref()
     }
 
+    pub(crate) fn single_path_interpretation(&self) -> Option<Interpretation> {
+        let mut state = 0usize;
+        for character in self.single_path()? {
+            state = self
+                .outgoing(state)
+                .iter()
+                .find(|edge| edge.ch == *character)?
+                .to;
+        }
+        self.states.get(state)?.accepting
+    }
+
     pub(crate) fn single_path_ascii_mask(&self) -> u128 {
         self.single_path_ascii_mask
     }
@@ -685,6 +983,67 @@ mod tests {
     }
 
     #[test]
+    fn query_plan_keeps_quoted_and_escaped_values_in_one_and_clause() {
+        let query = "foo \"bar baz\" a\\ b";
+        let plan = QueryPlan::parse(query).expect("parse");
+        assert_eq!(
+            plan.terms().iter().map(QueryTerm::text).collect::<Vec<_>>(),
+            ["foo", "bar baz", "a b"]
+        );
+        assert_eq!(plan.terms()[0].match_kind(), TermMatch::Fuzzy);
+        assert_eq!(plan.terms()[1].match_kind(), TermMatch::Contiguous);
+        assert_eq!(plan.terms()[2].match_kind(), TermMatch::Contiguous);
+        assert_eq!(&query[plan.terms()[1].source().clone()], "\"bar baz\"");
+        assert_eq!(&query[plan.terms()[2].source().clone()], "a\\ b");
+    }
+
+    #[test]
+    fn incomplete_input_is_retained_until_the_user_finishes_typing() {
+        let open = QueryPlan::parse_incremental("foo \"bar").expect("open quote");
+        assert_eq!(open.state(), QueryInputState::UnterminatedQuote('"'));
+        assert_eq!(open.terms()[1].text(), "bar");
+        assert!(matches!(
+            QueryPlan::parse("foo \"bar"),
+            Err(CompileError::UnterminatedQuote { .. })
+        ));
+        let escaped = QueryPlan::parse_incremental("foo\\").expect("partial escape");
+        assert_eq!(escaped.state(), QueryInputState::IncompleteEscape);
+        assert!(matches!(
+            QueryPlan::parse("foo\\"),
+            Err(CompileError::IncompleteEscape { .. })
+        ));
+    }
+
+    #[test]
+    fn protected_terms_remain_literal_and_reject_invisible_paste() {
+        let expander =
+            StaticExpander::new().with("v1.2", "v1.3", InterpretationKind::DictionaryExact);
+        let compiler = QueryCompiler::new(expander);
+        let plan = QueryPlan::parse("2mg v1.2 C++\nfoo").expect("terms");
+        assert_eq!(plan.terms().len(), 4);
+        assert_eq!(plan.terms()[3].text(), "foo");
+        assert!(
+            plan.terms()[..3]
+                .iter()
+                .all(|term| term.match_kind() == TermMatch::Contiguous)
+        );
+        let program = compiler.compile("v1.2").expect("protected compile");
+        assert_eq!(
+            program.terms()[0]
+                .graph
+                .states
+                .iter()
+                .filter(|state| state.accepting.is_some())
+                .count(),
+            1
+        );
+        assert!(matches!(
+            compiler.compile_single("foo\u{200b}bar"),
+            Err(CompileError::InvisibleCharacter { byte: 3, .. })
+        ));
+    }
+
+    #[test]
     fn graph_is_a_prefix_arena_without_cross_path_edges() {
         let expander = StaticExpander::new()
             .with("x", "ab", InterpretationKind::DictionaryExact)
@@ -724,6 +1083,7 @@ mod tests {
         let interpretation = Interpretation {
             kind: InterpretationKind::Literal,
             cost: 0,
+            reason: TransformationReason::Literal,
         };
         let mut graph = QueryGraphBuilder::new();
         let limits = QueryLimits {
