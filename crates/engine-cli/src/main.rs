@@ -1,7 +1,8 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
+#[cfg(test)]
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::ops::Range;
@@ -42,10 +43,10 @@ const REPAINT_INTERVAL: Duration = Duration::from_millis(8);
 const REPAINT_MESSAGE: &str = "\x1b[A\n";
 const MATCH_STYLE: &str = "\x1b[1;33m";
 const RESET_STYLE: &str = "\x1b[0m";
-const EXCLUDED_DIRECTORIES: [&str; 3] = [".git", "target", "node_modules"];
 
 mod diagnostics;
 mod reading;
+mod walk;
 
 use diagnostics::{CliTrace, Phase, TargetPhase};
 
@@ -1258,72 +1259,15 @@ struct DiscoveryStats {
 
 fn walk_files(
     root: &Path,
-    mut should_stop: impl FnMut() -> bool,
-    mut visit: impl FnMut(PathBuf) -> bool,
+    should_stop: impl FnMut() -> bool,
+    visit: impl FnMut(PathBuf) -> bool,
     trace: Option<&CliTrace>,
 ) -> io::Result<DiscoveryStats> {
-    let started = Instant::now();
-    let mut visit_elapsed = Duration::ZERO;
-    let mut visited = 0;
-    let mut stats = DiscoveryStats::default();
-    let mut directories = VecDeque::from([root.to_owned()]);
-
-    while let Some(directory) = directories.pop_front() {
-        if should_stop() {
-            stats.cancelled = true;
-            record_walk_trace(trace, started, visit_elapsed, visited);
-            return Ok(stats);
-        }
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) if directory == root => return Err(error),
-            Err(_) => {
-                stats.skipped_unreadable += 1;
-                continue;
-            }
-        };
-
-        for entry in entries {
-            if should_stop() {
-                stats.cancelled = true;
-                record_walk_trace(trace, started, visit_elapsed, visited);
-                return Ok(stats);
-            }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => {
-                    stats.skipped_unreadable += 1;
-                    continue;
-                }
-            };
-            let file_type = match entry.file_type() {
-                Ok(file_type) => file_type,
-                Err(_) => {
-                    stats.skipped_unreadable += 1;
-                    continue;
-                }
-            };
-            if file_type.is_symlink() {
-                continue;
-            }
-            if file_type.is_dir() {
-                if !EXCLUDED_DIRECTORIES
-                    .iter()
-                    .any(|excluded| entry.file_name() == OsStr::new(excluded))
-                {
-                    directories.push_back(entry.path());
-                }
-                continue;
-            }
-            if !file_type.is_file() {
-                continue;
-            }
-
-            let relative = entry
-                .path()
-                .strip_prefix(root)
-                .expect("read_dir entries remain below the search root")
-                .to_owned();
+    let stats = walk::walk_files(
+        root,
+        walk::WalkOptions::round_robin(),
+        should_stop,
+        |relative| {
             if let Some(trace) = trace
                 && trace.is_target_key(relative.as_os_str())
             {
@@ -1336,36 +1280,36 @@ fn walk_files(
                     None,
                 );
             }
-            let visit_started = Instant::now();
-            let keep_walking = visit(relative);
-            visit_elapsed += visit_started.elapsed();
-            visited += 1;
-            if !keep_walking {
-                stats.cancelled = true;
-                record_walk_trace(trace, started, visit_elapsed, visited);
-                return Ok(stats);
-            }
-        }
-    }
-
-    record_walk_trace(trace, started, visit_elapsed, visited);
-    Ok(stats)
+        },
+        visit,
+    )?;
+    record_walk_trace(trace, &stats);
+    Ok(DiscoveryStats {
+        skipped_unreadable: stats.skipped_unreadable,
+        cancelled: stats.cancelled,
+    })
 }
 
-fn record_walk_trace(
-    trace: Option<&CliTrace>,
-    started: Instant,
-    visit_elapsed: Duration,
-    visited: usize,
-) {
+fn record_walk_trace(trace: Option<&CliTrace>, stats: &walk::WalkStats) {
     if let Some(trace) = trace {
         trace.record(
             Phase::DiscoveryEnumerate,
             0,
-            started.elapsed().saturating_sub(visit_elapsed),
-            visited,
+            stats.enumerate_elapsed,
+            stats.visited_files,
         );
-        trace.record(Phase::DiscoveryVisit, 0, visit_elapsed, visited);
+        trace.record(
+            Phase::DiscoveryVisit,
+            0,
+            stats.visit_elapsed,
+            stats.visited_files,
+        );
+        trace.record(
+            Phase::DiscoveryOpenDirectoriesPeak,
+            0,
+            Duration::ZERO,
+            stats.peak_open_directories,
+        );
     }
 }
 

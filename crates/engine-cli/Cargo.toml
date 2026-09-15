@@ -26,3 +26,15 @@ harness = false
 [[bench]]
 name = "reading_priority"
 harness = false
+
+[[bench]]
+name = "reading_pool"
+harness = false
+
+[[bench]]
+name = "provider_cache"
+harness = false
+
+[[bench]]
+name = "walk_schedule"
+harness = false

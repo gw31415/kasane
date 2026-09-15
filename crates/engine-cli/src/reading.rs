@@ -4,7 +4,9 @@
 //! miss therefore leaves literal matching intact rather than inventing a
 //! pronunciation for an unknown name.
 
-use std::sync::Mutex;
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
 
 use kasane_engine::{
     CandidateText, Confidence, OriginSpan, ProviderIdentity, RepresentationError,
@@ -21,14 +23,111 @@ const MAX_STEM_BYTES: usize = 512;
 const MAX_REPRESENTATIONS: usize = 8;
 const DICTIONARY_VERSION: &str = "ipadic-6.0.0";
 const READING_RULES_VERSION: &str = "kana-romaji-v2";
+const DEFAULT_CACHE_ENTRIES: usize = 4_096;
+const DEFAULT_CACHE_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+struct StemPiece {
+    source_range: Range<usize>,
+    reading: Option<String>,
+    has_han: bool,
+}
+
+enum StemPieces {
+    Owned(Vec<StemPiece>),
+    Cached(Arc<Vec<StemPiece>>),
+}
+
+impl StemPieces {
+    fn as_slice(&self) -> &[StemPiece] {
+        match self {
+            Self::Owned(pieces) => pieces,
+            Self::Cached(pieces) => pieces,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StemCacheDiagnostics {
+    pub hits: usize,
+    pub misses: usize,
+    pub evictions: usize,
+    pub entries: usize,
+    pub retained_payload_bytes_lower_bound: usize,
+}
+
+struct StemCache {
+    max_entries: usize,
+    max_payload_bytes: usize,
+    entries: HashMap<Arc<str>, (Arc<Vec<StemPiece>>, usize)>,
+    insertion_order: VecDeque<Arc<str>>,
+    diagnostics: StemCacheDiagnostics,
+}
+
+impl StemCache {
+    fn new(max_entries: usize, max_payload_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_payload_bytes,
+            entries: HashMap::new(),
+            insertion_order: VecDeque::new(),
+            diagnostics: StemCacheDiagnostics::default(),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.max_entries > 0 && self.max_payload_bytes > 0
+    }
+
+    fn insert(&mut self, stem: &str, pieces: Arc<Vec<StemPiece>>) {
+        let payload_bytes = stem.len()
+            + pieces.capacity() * std::mem::size_of::<StemPiece>()
+            + pieces
+                .iter()
+                .filter_map(|piece| piece.reading.as_ref())
+                .map(String::capacity)
+                .sum::<usize>();
+        if payload_bytes > self.max_payload_bytes || self.entries.contains_key(stem) {
+            return;
+        }
+        while self.entries.len() >= self.max_entries
+            || self
+                .diagnostics
+                .retained_payload_bytes_lower_bound
+                .saturating_add(payload_bytes)
+                > self.max_payload_bytes
+        {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            if let Some((_, bytes)) = self.entries.remove(oldest.as_ref()) {
+                self.diagnostics.retained_payload_bytes_lower_bound = self
+                    .diagnostics
+                    .retained_payload_bytes_lower_bound
+                    .saturating_sub(bytes);
+                self.diagnostics.evictions += 1;
+            }
+        }
+        let key: Arc<str> = Arc::from(stem);
+        self.insertion_order.push_back(Arc::clone(&key));
+        self.entries.insert(key, (pieces, payload_bytes));
+        self.diagnostics.entries = self.entries.len();
+        self.diagnostics.retained_payload_bytes_lower_bound += payload_bytes;
+    }
+}
 
 pub struct JapaneseReadingProvider {
     identity: ProviderIdentity,
     worker: Mutex<SegmentWorker>,
+    cache: Mutex<StemCache>,
 }
 
 impl JapaneseReadingProvider {
     pub fn new() -> Result<Self, String> {
+        Self::with_cache_limits(DEFAULT_CACHE_ENTRIES, DEFAULT_CACHE_PAYLOAD_BYTES)
+    }
+
+    /// Use zero limits to compare the uncached provider on the same workload.
+    pub fn with_cache_limits(max_entries: usize, max_payload_bytes: usize) -> Result<Self, String> {
         let dictionary = load_dictionary("embedded://ipadic")
             .map_err(|error| format!("cannot load embedded IPADIC: {error}"))?;
         let segmenter = Segmenter::new(Mode::Normal, dictionary, None)
@@ -46,28 +145,42 @@ impl JapaneseReadingProvider {
         Ok(Self {
             identity,
             worker: Mutex::new(segmenter.into_worker()),
+            cache: Mutex::new(StemCache::new(max_entries, max_payload_bytes)),
         })
     }
-}
 
-impl RepresentationProvider for JapaneseReadingProvider {
-    fn identity(&self) -> &ProviderIdentity {
-        &self.identity
+    #[allow(dead_code)] // The benchmark includes this module; the CLI only consumes representations.
+    pub fn cache_diagnostics(&self) -> Result<StemCacheDiagnostics, String> {
+        self.cache
+            .lock()
+            .map(|cache| cache.diagnostics)
+            .map_err(|error| error.to_string())
     }
 
-    fn representations(
-        &self,
-        candidate: CandidateText<'_>,
-    ) -> Result<Vec<RepresentationInput>, RepresentationError> {
-        let stem = candidate.text();
-        if candidate.field_id().as_str() != STEM_FIELD
-            || stem.is_empty()
-            || stem.len() > MAX_STEM_BYTES
-            || !contains_han(stem)
-        {
-            return Ok(Vec::new());
+    fn pieces(&self, stem: &str) -> Result<StemPieces, RepresentationError> {
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|error| provider_error(error.to_string()))?;
+        if !cache.enabled() {
+            drop(cache);
+            return self.parse_pieces(stem).map(StemPieces::Owned);
         }
+        if let Some((pieces, _)) = cache.entries.get(stem).cloned() {
+            cache.diagnostics.hits += 1;
+            return Ok(StemPieces::Cached(pieces));
+        }
+        cache.diagnostics.misses += 1;
+        drop(cache);
+        let pieces = Arc::new(self.parse_pieces(stem)?);
+        self.cache
+            .lock()
+            .map_err(|error| provider_error(error.to_string()))?
+            .insert(stem, Arc::clone(&pieces));
+        Ok(StemPieces::Cached(pieces))
+    }
 
+    fn parse_pieces(&self, stem: &str) -> Result<Vec<StemPiece>, RepresentationError> {
         let mut worker = self
             .worker
             .lock()
@@ -95,12 +208,38 @@ impl RepresentationProvider for JapaneseReadingProvider {
                         .map(katakana_to_hiragana)
                 }
             } else {
-                // Keep exact spelling for numbers, symbols, Latin names and
-                // whitespace.  Kana can be folded to hiragana for reading.
                 Some(katakana_to_hiragana(surface))
             };
-            pieces.push((source_range, reading, has_han));
+            pieces.push(StemPiece {
+                source_range,
+                reading,
+                has_han,
+            });
         }
+        Ok(pieces)
+    }
+}
+
+impl RepresentationProvider for JapaneseReadingProvider {
+    fn identity(&self) -> &ProviderIdentity {
+        &self.identity
+    }
+
+    fn representations(
+        &self,
+        candidate: CandidateText<'_>,
+    ) -> Result<Vec<RepresentationInput>, RepresentationError> {
+        let stem = candidate.text();
+        if candidate.field_id().as_str() != STEM_FIELD
+            || stem.is_empty()
+            || stem.len() > MAX_STEM_BYTES
+            || !contains_han(stem)
+        {
+            return Ok(Vec::new());
+        }
+
+        let cached_pieces = self.pieces(stem)?;
+        let pieces = cached_pieces.as_slice();
 
         let mut result = Vec::new();
         let mut full_text = String::new();
@@ -108,14 +247,17 @@ impl RepresentationProvider for JapaneseReadingProvider {
         let mut covered = 0;
         let mut all_readable = true;
         let mut known_han_tokens = 0;
-        for (source_range, reading, has_han) in &pieces {
+        for piece in pieces {
+            let source_range = &piece.source_range;
+            let reading = &piece.reading;
+            let has_han = piece.has_han;
             if source_range.start != covered {
                 all_readable = false;
             }
             covered = source_range.end;
             match reading {
                 Some(reading) if !reading.is_empty() => {
-                    if *has_han {
+                    if has_han {
                         known_han_tokens += 1;
                     }
                     let representation_range = full_text.len()..full_text.len() + reading.len();
@@ -171,14 +313,15 @@ impl RepresentationProvider for JapaneseReadingProvider {
         // A known component may still be useful when another kanji token has
         // no credible reading. Keep the full reading and its two typing paths
         // first; component readings use the remaining representation slots.
-        for (source_range, reading, has_han) in pieces {
-            if result.len() >= MAX_REPRESENTATIONS || !has_han {
+        for piece in pieces {
+            if result.len() >= MAX_REPRESENTATIONS || !piece.has_han {
                 continue;
             }
-            let Some(reading) = reading else {
+            let Some(reading) = &piece.reading else {
                 continue;
             };
-            if reading == stem[source_range.clone()] {
+            let source_range = &piece.source_range;
+            if reading.as_str() == &stem[source_range.clone()] {
                 continue;
             }
             let token_representation = RepresentationInput::new(
@@ -187,7 +330,7 @@ impl RepresentationProvider for JapaneseReadingProvider {
                 vec![OriginSpan::new(
                     candidate.field_id().clone(),
                     candidate.value_index(),
-                    source_range,
+                    source_range.clone(),
                     0..reading.len(),
                 )],
                 self.identity.clone(),
@@ -301,6 +444,63 @@ mod tests {
             full.origins()[0].representation_byte_range(),
             &(0.."こんかい".len())
         );
+    }
+
+    #[test]
+    fn repeated_stem_uses_cache_but_rebinds_every_origin_to_the_current_value() {
+        let provider =
+            JapaneseReadingProvider::with_cache_limits(8, 64 * 1024).expect("embedded dictionary");
+        let field = FieldId::new(STEM_FIELD);
+        let first = provider
+            .representations(CandidateText::new(&field, 0, "消化器内科"))
+            .expect("first reading");
+        let second = provider
+            .representations(CandidateText::new(&field, 1, "消化器内科"))
+            .expect("cached reading");
+        assert_eq!(
+            first
+                .iter()
+                .map(RepresentationInput::text)
+                .collect::<Vec<_>>(),
+            second
+                .iter()
+                .map(RepresentationInput::text)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            first
+                .iter()
+                .flat_map(RepresentationInput::origins)
+                .all(|origin| origin.value_index() == 0)
+        );
+        assert!(
+            second
+                .iter()
+                .flat_map(RepresentationInput::origins)
+                .all(|origin| origin.value_index() == 1)
+        );
+        let stats = provider.cache_diagnostics().expect("cache stats");
+        assert_eq!((stats.hits, stats.misses, stats.entries), (1, 1, 1));
+    }
+
+    #[test]
+    fn cache_is_bounded_and_a_new_provider_starts_with_a_new_namespace() {
+        let field = FieldId::new(STEM_FIELD);
+        let provider =
+            JapaneseReadingProvider::with_cache_limits(1, 64 * 1024).expect("embedded dictionary");
+        for stem in ["今回", "東京", "今回"] {
+            provider
+                .representations(CandidateText::new(&field, 0, stem))
+                .expect("reading");
+        }
+        let stats = provider.cache_diagnostics().expect("cache stats");
+        assert_eq!(
+            (stats.hits, stats.misses, stats.evictions, stats.entries),
+            (0, 3, 2, 1)
+        );
+        let next = JapaneseReadingProvider::with_cache_limits(1, 64 * 1024)
+            .expect("new provider namespace");
+        assert_eq!(next.cache_diagnostics().expect("new cache").entries, 0);
     }
 
     #[test]

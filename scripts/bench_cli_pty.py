@@ -232,6 +232,11 @@ def summarize_phase_trace(path):
             (event["count"] for event in events if event["phase"] == "reading_pending"),
             default=0,
         ),
+        "cli_discovery_open_directory_peak": max(
+            (event["count"] for event in events
+             if event["phase"] == "discovery_open_directories_peak"),
+            default=None,
+        ),
         "cli_peak_reading_ticket_bytes_lower_bound": max(
             (event["count"] for event in events
              if event["phase"] == "reading_ticket_backlog_bytes_lower_bound"),
@@ -497,6 +502,7 @@ def main():
     parser.add_argument("--dictionary", type=Path)
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--noise-files", type=int, default=1000)
+    parser.add_argument("--noise-stems", type=int, help="repeat this many Han stems across directory groups")
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--key-delay-ms", type=float, default=5.0)
     parser.add_argument("--input-mode", choices=("typed", "paste", "burst"), default="typed")
@@ -508,6 +514,8 @@ def main():
     args = parser.parse_args()
     if args.samples < 1 or args.noise_files < 0 or args.timeout <= 0 or args.key_delay_ms < 0:
         parser.error("samples must be positive, noise-files/key-delay nonnegative, and timeout positive")
+    if args.noise_stems is not None and (args.noise_stems < 1 or args.noise_stems > args.noise_files):
+        parser.error("noise-stems must be between 1 and noise-files")
     target_path = Path(args.target)
     if target_path.is_absolute() or not target_path.parts or any(part in (".", "..") for part in target_path.parts):
         parser.error("target must be a root-relative file path")
@@ -524,7 +532,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix="kasane-cli-pty-") as temporary:
         root = Path(temporary)
         for index in range(args.noise_files):
-            (root / f"project-{index:07}-検索.txt").touch()
+            if args.noise_stems is None:
+                (root / f"project-{index:07}-検索.txt").touch()
+            else:
+                group = root / f"group-{index // args.noise_stems:04}"
+                group.mkdir(exist_ok=True)
+                (group / f"project-{index % args.noise_stems:04}-検索.txt").touch()
         synthetic_target = root / target_path
         synthetic_target.parent.mkdir(parents=True, exist_ok=True)
         synthetic_target.touch()
@@ -540,6 +553,7 @@ def main():
             "target": args.target,
             "samples": args.samples,
             "noise_files": args.noise_files,
+            "noise_stems": args.noise_stems,
             "timeout_seconds": args.timeout,
             "key_delay_ms": args.key_delay_ms,
             "input_mode": args.input_mode,
