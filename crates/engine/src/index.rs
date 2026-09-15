@@ -401,10 +401,10 @@ fn append(
         if selected.len() == limit {
             break;
         }
-        if seen.insert(slot) {
-            if let Some(id) = slots[slot as usize].as_ref() {
-                selected.push(id.clone());
-            }
+        if seen.insert(slot)
+            && let Some(id) = slots[slot as usize].as_ref()
+        {
+            selected.push(id.clone());
         }
     }
 }

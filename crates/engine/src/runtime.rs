@@ -457,6 +457,24 @@ impl Source {
         })
     }
 
+    /// Applies a visible batch and returns the submitted epoch and committed
+    /// revision ticket for each upsert. Removals do not produce tickets.
+    #[allow(clippy::type_complexity)]
+    pub fn apply_batch_with_item_revisions(
+        &self,
+        batch: Batch,
+    ) -> Result<(ApplyAck, ProducerEpoch, Vec<(ItemId, ItemRevision)>), EngineError> {
+        let source = self.id.clone();
+        let epoch = ProducerEpoch::new(self.epoch.load(Ordering::Acquire));
+        self.engine
+            .request(|reply| Command::ApplyBatchWithItemRevisions {
+                source,
+                epoch,
+                batch,
+                reply,
+            })
+    }
+
     pub fn set_state(&self, state: SourceState) -> Result<StoreRevision, EngineError> {
         let source = self.id.clone();
         let epoch = ProducerEpoch::new(self.epoch.load(Ordering::Acquire));
@@ -681,6 +699,12 @@ enum Command {
         batch: Batch,
         reply: Reply<ApplyAck>,
     },
+    ApplyBatchWithItemRevisions {
+        source: SourceId,
+        epoch: ProducerEpoch,
+        batch: Batch,
+        reply: Reply<BatchRevisionReply>,
+    },
     UpsertWithRevision {
         source: SourceId,
         epoch: ProducerEpoch,
@@ -769,6 +793,8 @@ enum Control {
 }
 
 type Reply<T> = Sender<Result<T, EngineError>>;
+
+type BatchRevisionReply = (ApplyAck, ProducerEpoch, Vec<(ItemId, ItemRevision)>);
 
 #[derive(Debug)]
 struct SearchToken {
@@ -1030,6 +1056,37 @@ impl Coordinator {
                         ApplyAck {
                             store_revision: revision,
                         }
+                    })
+                    .map_err(EngineError::from);
+                let _ = reply.send(result);
+            }
+            Command::ApplyBatchWithItemRevisions {
+                source,
+                epoch,
+                batch,
+                reply,
+            } => {
+                let result = self
+                    .store
+                    .apply_batch_with_limits(
+                        &source,
+                        epoch,
+                        None,
+                        batch,
+                        self.config.normalization,
+                        self.config.store_limits,
+                    )
+                    .map(|change| {
+                        let ack = ApplyAck {
+                            store_revision: change.revision,
+                        };
+                        let tickets = change
+                            .changed
+                            .iter()
+                            .map(|item| (item.id.clone(), item.revision))
+                            .collect();
+                        self.apply_change(change);
+                        (ack, epoch, tickets)
                     })
                     .map_err(EngineError::from);
                 let _ = reply.send(result);
@@ -1926,6 +1983,70 @@ mod tests {
             !engine
                 .validate_item(old.results()[0].item_id(), old_revision)
                 .expect("validate")
+        );
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn batch_revision_tickets_track_upserts_across_update_delete_and_epoch_advance() {
+        let engine = Engine::new(EngineConfig::default(), StaticExpander::new()).expect("engine");
+        let source = engine.create_source("files").expect("source");
+        let stale_producer = source.producer();
+        let (first_ack, first_epoch, first_tickets) = source
+            .apply_batch_with_item_revisions(
+                Batch::new()
+                    .upsert(Item::new("a").field("title", "alpha"))
+                    .upsert(Item::new("b").field("title", "beta")),
+            )
+            .expect("initial batch");
+        assert_eq!(first_epoch, stale_producer.epoch());
+        assert_eq!(first_tickets.len(), 2);
+        let (a_id, a_old_revision) = &first_tickets[0];
+        let (b_id, b_revision) = &first_tickets[1];
+        assert_eq!(a_id.key(), "a");
+        assert_eq!(b_id.key(), "b");
+        assert_ne!(a_old_revision, b_revision);
+        assert_ne!(a_old_revision.get(), first_ack.store_revision.get());
+        assert!(
+            engine
+                .validate_item(a_id, *a_old_revision)
+                .expect("validate a")
+        );
+        assert!(engine.validate_item(b_id, *b_revision).expect("validate b"));
+
+        let current_producer = source.advance_epoch().expect("advance epoch");
+        assert_ne!(current_producer.epoch(), first_epoch);
+        assert!(matches!(
+            stale_producer.upsert(Item::new("late").field("title", "late")),
+            Err(EngineError::Store(StoreError::StaleEpoch { .. }))
+        ));
+        let (second_ack, second_epoch, second_tickets) = source
+            .apply_batch_with_item_revisions(
+                Batch::new()
+                    .upsert(Item::new("a").field("title", "updated"))
+                    .remove("b"),
+            )
+            .expect("update and delete batch");
+        assert_eq!(second_epoch, current_producer.epoch());
+        assert!(second_ack.store_revision > first_ack.store_revision);
+        assert_eq!(second_tickets.len(), 1, "removal has no revision ticket");
+        let (updated_a_id, updated_a_revision) = &second_tickets[0];
+        assert_eq!(updated_a_id, a_id);
+        assert_ne!(updated_a_revision, a_old_revision);
+        assert!(
+            !engine
+                .validate_item(a_id, *a_old_revision)
+                .expect("validate old a")
+        );
+        assert!(
+            !engine
+                .validate_item(b_id, *b_revision)
+                .expect("validate removed b")
+        );
+        assert!(
+            engine
+                .validate_item(updated_a_id, *updated_a_revision)
+                .expect("validate updated a")
         );
         engine.shutdown().expect("shutdown");
     }

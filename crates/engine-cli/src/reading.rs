@@ -1,0 +1,317 @@
+//! Candidate-side Japanese readings for the sample CLI.
+//!
+//! The original stem is searchable before this provider runs.  A dictionary
+//! miss therefore leaves literal matching intact rather than inventing a
+//! pronunciation for an unknown name.
+
+use std::sync::Mutex;
+
+use kasane_engine::{
+    CandidateText, Confidence, OriginSpan, ProviderIdentity, RepresentationError,
+    RepresentationInput, RepresentationKind, RepresentationLimits, RepresentationProvider,
+};
+use lindera::dictionary::load_dictionary;
+use lindera::mode::Mode;
+use lindera::segmenter::Segmenter;
+use lindera::worker::SegmentWorker;
+
+const STEM_FIELD: &str = "stem";
+const MAX_STEM_BYTES: usize = 512;
+const MAX_REPRESENTATIONS: usize = 8;
+const DICTIONARY_VERSION: &str = "ipadic-6.0.0";
+const READING_RULES_VERSION: &str = "kana-v1";
+
+pub struct JapaneseReadingProvider {
+    identity: ProviderIdentity,
+    worker: Mutex<SegmentWorker>,
+}
+
+impl JapaneseReadingProvider {
+    pub fn new() -> Result<Self, String> {
+        let dictionary = load_dictionary("embedded://ipadic")
+            .map_err(|error| format!("cannot load embedded IPADIC: {error}"))?;
+        let segmenter = Segmenter::new(Mode::Normal, dictionary, None)
+            .keep_whitespace(true)
+            .max_grouping_len(Some(24));
+        let identity = ProviderIdentity::new(
+            "lindera-ipadic-stem",
+            format!(
+                "lindera-{}-{DICTIONARY_VERSION}-{READING_RULES_VERSION}",
+                lindera::get_version()
+            ),
+            1,
+        )
+        .map_err(|error| format!("invalid reading provider identity: {error}"))?;
+        Ok(Self {
+            identity,
+            worker: Mutex::new(segmenter.into_worker()),
+        })
+    }
+}
+
+impl RepresentationProvider for JapaneseReadingProvider {
+    fn identity(&self) -> &ProviderIdentity {
+        &self.identity
+    }
+
+    fn representations(
+        &self,
+        candidate: CandidateText<'_>,
+    ) -> Result<Vec<RepresentationInput>, RepresentationError> {
+        let stem = candidate.text();
+        if candidate.field_id().as_str() != STEM_FIELD
+            || stem.is_empty()
+            || stem.len() > MAX_STEM_BYTES
+            || !contains_han(stem)
+        {
+            return Ok(Vec::new());
+        }
+
+        let mut worker = self
+            .worker
+            .lock()
+            .map_err(|error| provider_error(error.to_string()))?;
+        let mut tokens = worker
+            .segment(stem)
+            .map_err(|error| provider_error(error.to_string()))?;
+        let mut pieces = Vec::with_capacity(tokens.len());
+        for token in &mut tokens {
+            let source_range = token.byte_start..token.byte_end;
+            let Some(surface) = stem.get(source_range.clone()) else {
+                return Ok(Vec::new());
+            };
+            if surface != token.surface.as_ref() {
+                return Ok(Vec::new());
+            }
+            let has_han = contains_han(surface);
+            let reading = if has_han {
+                if token.word_id.is_unknown() {
+                    None
+                } else {
+                    token
+                        .get("reading")
+                        .filter(|reading| credible_kana_reading(reading))
+                        .map(katakana_to_hiragana)
+                }
+            } else {
+                // Keep exact spelling for numbers, symbols, Latin names and
+                // whitespace.  Kana can be folded to hiragana for reading.
+                Some(katakana_to_hiragana(surface))
+            };
+            pieces.push((source_range, reading, has_han));
+        }
+
+        let mut result = Vec::new();
+        let mut full_text = String::new();
+        let mut full_origins = Vec::new();
+        let mut covered = 0;
+        let mut all_readable = true;
+        let mut known_han_tokens = 0;
+        for (source_range, reading, has_han) in &pieces {
+            if source_range.start != covered {
+                all_readable = false;
+            }
+            covered = source_range.end;
+            match reading {
+                Some(reading) if !reading.is_empty() => {
+                    if *has_han {
+                        known_han_tokens += 1;
+                    }
+                    let representation_range = full_text.len()..full_text.len() + reading.len();
+                    full_text.push_str(reading);
+                    full_origins.push(OriginSpan::new(
+                        candidate.field_id().clone(),
+                        candidate.value_index(),
+                        source_range.clone(),
+                        representation_range,
+                    ));
+                }
+                _ => all_readable = false,
+            }
+        }
+        if covered != stem.len() {
+            all_readable = false;
+        }
+
+        if all_readable && known_han_tokens > 0 && full_text != stem {
+            let confidence = Confidence::from_percent(90)?;
+            let full = RepresentationInput::new(
+                RepresentationKind::ReadingKana,
+                full_text,
+                full_origins,
+                self.identity.clone(),
+                confidence,
+                180,
+            );
+            if full
+                .validate(candidate, RepresentationLimits::default())
+                .is_ok()
+            {
+                result.push(full);
+            }
+        }
+
+        // A known component may still be useful when another kanji token has
+        // no credible reading.  Cap these at seven so the engine's per-item
+        // representation limit is never exceeded.
+        for (source_range, reading, has_han) in pieces {
+            if result.len() >= MAX_REPRESENTATIONS || !has_han {
+                continue;
+            }
+            let Some(reading) = reading else {
+                continue;
+            };
+            if reading == stem[source_range.clone()] {
+                continue;
+            }
+            let token_representation = RepresentationInput::new(
+                RepresentationKind::ReadingKana,
+                reading.clone(),
+                vec![OriginSpan::new(
+                    candidate.field_id().clone(),
+                    candidate.value_index(),
+                    source_range,
+                    0..reading.len(),
+                )],
+                self.identity.clone(),
+                Confidence::from_percent(88)?,
+                230,
+            );
+            if token_representation
+                .validate(candidate, RepresentationLimits::default())
+                .is_ok()
+                && !result.iter().any(|existing| {
+                    existing.text() == token_representation.text()
+                        && existing.origins() == token_representation.origins()
+                })
+            {
+                result.push(token_representation);
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn provider_error(message: String) -> RepresentationError {
+    RepresentationError::ProviderFailure {
+        provider: "lindera-ipadic-stem".to_owned(),
+        message,
+    }
+}
+
+/// Fast admission check used before enqueuing expensive dictionary work.
+pub(crate) fn contains_han(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x3007 | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+                | 0x20000..=0x2FA1F
+        )
+    })
+}
+
+fn credible_kana_reading(reading: &str) -> bool {
+    !reading.is_empty()
+        && reading.chars().all(|ch| {
+            matches!(
+                ch as u32,
+                0x3041..=0x3096 | 0x30A1..=0x30FA | 0x30FC
+            )
+        })
+}
+
+fn katakana_to_hiragana(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch as u32 {
+            0x30A1..=0x30F6 => char::from_u32(ch as u32 - 0x60).unwrap_or(ch),
+            _ => ch,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kasane_engine::FieldId;
+
+    fn readings(stem: &str) -> Vec<RepresentationInput> {
+        let provider = JapaneseReadingProvider::new().expect("embedded dictionary");
+        let field = FieldId::new(STEM_FIELD);
+        provider
+            .representations(CandidateText::new(&field, 0, stem))
+            .expect("reading analysis")
+    }
+
+    #[test]
+    fn konkai_reading_points_back_to_original_kanji() {
+        let representations = readings("今回");
+        let full = representations
+            .iter()
+            .find(|representation| representation.text() == "こんかい")
+            .expect("今回 has the こんかい reading");
+        assert_eq!(full.kind(), RepresentationKind::ReadingKana);
+        assert_eq!(full.origins()[0].source_byte_range(), &(0.."今回".len()));
+        assert_eq!(
+            full.origins()[0].representation_byte_range(),
+            &(0.."こんかい".len())
+        );
+    }
+
+    #[test]
+    fn compound_reading_keeps_order_and_source_ranges() {
+        let stem = "消化器内科";
+        let representations = readings(stem);
+        let full = representations
+            .iter()
+            .find(|representation| representation.text() == "しょうかきないか")
+            .expect("compound reading");
+        assert_eq!(full.origins().first().unwrap().source_byte_range().start, 0);
+        assert_eq!(
+            full.origins().last().unwrap().source_byte_range().end,
+            stem.len()
+        );
+        assert!(full.origins().windows(2).all(|pair| {
+            pair[0].source_byte_range().end == pair[1].source_byte_range().start
+                && pair[0].representation_byte_range().end
+                    == pair[1].representation_byte_range().start
+        }));
+    }
+
+    #[test]
+    fn numeric_and_symbol_spans_keep_exact_spelling() {
+        for stem in ["今回2mg", "今回+C++"] {
+            let representations = readings(stem);
+            let full = representations
+                .iter()
+                .find(|representation| representation.text().starts_with("こんかい"))
+                .expect("known kanji reading");
+            let suffix = stem.strip_prefix("今回").unwrap();
+            assert!(full.text().ends_with(suffix));
+            assert_eq!(
+                full.origins().last().unwrap().source_byte_range().end,
+                stem.len()
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_kanji_and_other_fields_do_not_get_guessed_readings() {
+        let provider = JapaneseReadingProvider::new().expect("embedded dictionary");
+        let field = FieldId::new(STEM_FIELD);
+        let unknown = "𪚥𪚥";
+        assert!(
+            provider
+                .representations(CandidateText::new(&field, 0, unknown))
+                .unwrap()
+                .is_empty()
+        );
+        let path = FieldId::new("path");
+        assert!(
+            provider
+                .representations(CandidateText::new(&path, 0, "今回"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(readings("konkai").is_empty());
+    }
+}

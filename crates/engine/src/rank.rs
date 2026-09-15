@@ -511,11 +511,11 @@ pub(crate) fn trace_result_cancellable<C: Cancellation>(
         ranges.sort_unstable_by_key(|range| (range.start, range.end));
         let mut merged = Vec::<Range<usize>>::new();
         for range in ranges {
-            if let Some(previous) = merged.last_mut() {
-                if range.start <= previous.end {
-                    previous.end = previous.end.max(range.end);
-                    continue;
-                }
+            if let Some(previous) = merged.last_mut()
+                && range.start <= previous.end
+            {
+                previous.end = previous.end.max(range.end);
+                continue;
             }
             merged.push(range);
         }
@@ -750,11 +750,11 @@ fn map_representation_ranges(
     original.sort_unstable_by_key(|range| (range.start, range.end));
     let mut merged = Vec::<Range<usize>>::new();
     for range in original {
-        if let Some(last) = merged.last_mut() {
-            if range.start <= last.end {
-                last.end = last.end.max(range.end);
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+            continue;
         }
         merged.push(range);
     }

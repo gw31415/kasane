@@ -359,10 +359,10 @@ where
     if graph.single_path_ascii_mask() & !candidate.ascii_mask != 0 {
         return Ok(None);
     }
-    if let Some(path) = graph.single_path() {
-        if !contains_subsequence(path, candidate, cancellation)? {
-            return Ok(None);
-        }
+    if let Some(path) = graph.single_path()
+        && !contains_subsequence(path, candidate, cancellation)?
+    {
+        return Ok(None);
     }
 
     scratch.reset(graph.states.len(), trace.root());

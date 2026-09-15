@@ -95,7 +95,7 @@ CLI の各候補を `stem`、`name`、`path` に分けた。CLI 用 SearchProfil
 
 実装では `QueryPlan` が AND、引用した連続 literal、escape、未完入力、保護する数字・ASCII 記号を解析する。候補 ID は `OsString` に変更し、CLI は損失を伴う path 表現を検索専用にして、選択した元の OS パスを出力する。NFC/NFD と選択可能な互換正規化は原文に戻せる書記素範囲を保ち、原文 byte 完全一致を別順位区分にした。不可視文字は `CompileError`、不正な候補の由来範囲は `StoreError` として分ける。相互に異なる `2mg` / `20mg`、`v1.2` / `v1.3`、`C` / `C++` の回帰 fixture と非 UTF-8 ID fixture が通る。
 
-### M7: B の候補側読み・別名パイプライン — interface and lifecycle implemented
+### M7: B の候補側読み・別名パイプライン — CLI の自動読みを追加、評価は継続
 
 - 候補表記を即時登録し、読み付与は別キューで行う。各派生表現に候補 ID / version、field / value、原文範囲、辞書・解析器の版、出典、信頼度を持たせる。
 - 形態素解析器は一つの最良読みだけを保存せず、信頼できる複数読み、明示別名、ユーザー辞書、未知語 fallback を同じ interface で比較する。Lindera / Sudachi 系を採るかは、辞書の利用条件、登録遅延、未知の固有名詞・医学語の精度を実測して決める。
@@ -103,9 +103,9 @@ CLI の各候補を `stem`、`name`、`path` に分けた。CLI 用 SearchProfil
 
 完了条件は、A と同じ候補・評価器で B の Candidate Recall@M、Recall@K、登録 p95、候補当たりメモリを測り、`syokakinaika`、複数読み、人名・地名・医学語、読み未知語の群別結果を出せることである。
 
-`RepresentationProvider` と手入力の provider、語の原文範囲付き派生表現、8表現/候補の登録上限、独立した1024件キューを実装した。原文を先に登録し、遅れた仕事は候補 revision・source epoch・provider identity の条件付き更新で拒否する。探索状態と読み付与状態を snapshot で別に確認できる。管理中の provider を変更・無効化したときは、表示中と Atomic 置換の待機領域の旧読みを外し、commit 時にも現在の identity を確認する。通常の登録にも同じ identity 制約を適用する。provider 未登録の手保証読みは epoch 更新や Atomic 置換開始で維持し、旧候補を commit まで検索できる。キュー投入後は worker に渡す前から `Building`、投入失敗後は `Failed` と表示する。失敗した全 ticket の回復を追跡する台帳がないため、再投入後も `Failed` は保守的に残り得る。手保証読みの A/B/C fixture は M4 の同一評価器で比較した。Lindera/Sudachi の自動読み精度、登録 p95、群別 Recall、候補当たりメモリと B の内部 Candidate Recall@M は未測定であるため、CLI の自動読み付与は未採用。
+`RepresentationProvider` と手入力の provider、語の原文範囲付き派生表現、8表現/候補の登録上限、独立した1024件キューを実装した。原文を先に登録し、遅れた仕事は候補 revision・source epoch・provider identity の条件付き更新で拒否する。探索状態と読み付与状態を snapshot で別に確認できる。管理中の provider を変更・無効化したときは、表示中と Atomic 置換の待機領域の旧読みを外し、commit 時にも現在の identity を確認する。通常の登録にも同じ identity 制約を適用する。provider 未登録の手保証読みは epoch 更新や Atomic 置換開始で維持し、旧候補を commit まで検索できる。キュー投入後は worker に渡す前から `Building`、投入失敗後は `Failed` と表示する。失敗した全 ticket の回復を追跡する台帳がないため、再投入後も `Failed` は保守的に残り得る。手保証読みの A/B/C fixture は M4 の同一評価器で比較した。CLI には Lindera/IPADIC の候補側読みを辞書モードで非同期登録する実装を加えた。登録 p95、群別 Recall、候補当たりメモリと B の内部 Candidate Recall@M は引き続き未測定であり、解析器の読み精度は小さな回帰 fixture から一般化しない。
 
-解析器の比較候補は、現行 MSRV 1.85.1 と辞書配布条件を先に確認する。[Lindera の現行 manifest](https://github.com/lindera/lindera/blob/main/Cargo.toml) は 6.x 系を Rust 1.88 としており、その版は今の workspace へ入れない。[Sudachi.rs v0.6.11 manifest](https://github.com/WorksApplications/sudachi.rs/blob/v0.6.11/Cargo.toml) は Rust 1.74.1 で、[Morpheme API](https://github.com/WorksApplications/sudachi.rs/blob/v0.6.11/sudachi/src/analysis/morpheme.rs) は byte 範囲、読み、辞書外状態を返すため、限定的な比較候補にはなる。ただし依存解決後の locked MSRV build、実際の辞書 asset の [LEGAL](https://github.com/WorksApplications/SudachiDict/blob/develop/LEGAL)、未知の固有名詞・医学語の実測は未確認。正式採用や CLI の自動解析をこの情報だけで決めない。
+Rust 1.85.1 を workspace 要件としたのはこの計画の作成時に私が置いた制約で、ユーザー指定ではなかったため撤回した。CLI の読み付与には Lindera 6 と組込み IPADIC を採用した。未知の固有名詞・医学語の読み精度や実際の辞書 asset の利用条件、登録遅延は別途評価する。Sudachi 系との比較もこれらの同じ評価条件で行う。
 
 ### M8: 打鍵・ローマ字・読みの重み付き誤りモデル — bounded OSA and input fallback implemented
 
@@ -163,12 +163,13 @@ mise exec -- cargo fmt --all -- --check
 mise exec -- cargo test --workspace --all-features
 mise exec -- cargo test -p kasane-engine --no-default-features
 mise exec -- cargo clippy --workspace --all-targets --all-features -- -D warnings
-mise exec rust@1.85.1 -- cargo check --workspace --all-features --locked
 mise exec -- cargo bench -p kasane-engine --bench runtime
 KASANE_BENCH_SIZES=1000000 KASANE_BENCH_SAMPLES=1 mise exec -- cargo bench -p kasane-engine --bench runtime
 ```
 
-この差分では workspace all-features の CLI 16件、engine unit 118件、契約統合2件、品質統合4件、A/B/C 評価統合2件が成功した。engine no-default-features は unit 91件と契約統合2件が成功した。workspace 全 target の Clippy `-D warnings`、Rust 1.85.1 の locked check、fmt check、`git diff --check` も成功した。実辞書付き CLI では `/Users/ama/Documents` から `shkakinaika` を入力し、探索中の `9 matches · 512/7352 checked` 時点で「消化器内科」を含むファイルを先頭に観測し、探索完了後も先頭に残った。最終ビルドの `/Users/ama` から `tamitti` を入力すると、探索中の `66 matches · 8261/12032 checked` 時点で `Downloads/たみっち.jpg` が1位だった。最終ビルドの `/Users/ama/Documents` から `syokakinaika` を入力すると、探索中の `9 matches · 1024/7352 checked` 時点で「消化器内科」を含む候補が先頭に現れ、`9 matches · 7352 files` の探索完了後も並びを維持した。M5 の過去の観測と、今回の実端末・品質 fixture はそれぞれ別の証拠として記録する。benchmark v2 の1万/10万件は同値検証18件成功、100万件の一標本は3件成功した。ベンチの結果は [BENCHMARKS.md](BENCHMARKS.md) に記録した。
+前回までの差分では workspace all-features の CLI 16件、engine unit 118件、契約統合2件、品質統合4件、A/B/C 評価統合2件が成功した。当時の構成で Rust 1.85.1 の locked check も成功したが、これは現在の要件ではない。実辞書付き CLI では `/Users/ama/Documents` から `shkakinaika` を入力し、探索中の `9 matches · 512/7352 checked` 時点で「消化器内科」を含むファイルを先頭に観測し、探索完了後も先頭に残った。最終ビルドの `/Users/ama` から `tamitti` を入力すると、探索中の `66 matches · 8261/12032 checked` 時点で `Downloads/たみっち.jpg` が1位だった。最終ビルドの `/Users/ama/Documents` から `syokakinaika` を入力すると、探索中の `9 matches · 1024/7352 checked` 時点で「消化器内科」を含む候補が先頭に現れ、`9 matches · 7352 files` の探索完了後も並びを維持した。benchmark v2 の1万/10万件は同値検証18件成功、100万件の一標本は3件成功した。ベンチの結果は [BENCHMARKS.md](BENCHMARKS.md) に記録した。
+
+今回の `konkai` 修正では CLI 25件、engine unit 119件、統合8件、workspace の厳格な Clippy が成功した。実 compact 辞書と一時ファイル `今回.txt` を使った端末試験で、`konkai` の入力中に 0件から1件へ更新され、`今回` の強調表示と Enter での選択を確認した。辞書の `こんかい` に `今回` がないため、候補側の読み付与による到達として切り分けた。読み付与待ちは `readings…` と表示し、更新後に消す。x86_64 と aarch64 の静的 Linux 版を Rust 1.98.1 でビルドし、両方を OCI ホストへ送った。aarch64 ホスト上では実辞書による `konkai` → `今回.txt` の検索と選択まで確認し、x86_64 版は amd64 コンテナで `--help` を実行した。
 
 実辞書の検証では、辞書内容と RustMigemo の展開を確認せずにローマ字入力の成功を仮定しない。失敗時は、発見、登録、表現付与、候補生成、照合、順位・Top-K、表示の順に切り分ける。
 

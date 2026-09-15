@@ -12,9 +12,10 @@ mise exec -- cargo test --workspace --all-features
 mise exec -- cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-MSRV は Rust 1.85 です。`rustmigemo` は upstream の特定 revision に固定され、
-既定 feature `migemo` で有効です。辞書自体は同梱しません。標準ローマ字表の
-ライセンス表示は [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) にあります。
+`rustmigemo` は upstream の特定 revision に固定され、
+既定 feature `migemo` で有効です。Migemo の compact 辞書は同梱しません。
+標準ローマ字表と CLI に組み込む IPADIC のライセンス表示は
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) にあります。
 
 ## CLI
 
@@ -33,8 +34,15 @@ mise exec -- cargo run -p kasane-cli -- \
   --dictionary /path/to/migemo-compact-dict
 ```
 
+辞書モードでは、漢字を含むファイルの stem に Lindera/IPADIC で読みを付け、別の
+worker で検索へ反映します。元のファイル名は先に検索でき、読みの登録後には現在の
+入力の結果も更新されます。compact 辞書に `今回` がなくても、`konkai` → `こんかい`
+の経路と候補側の読み `今回` → `こんかい` で検索できます。解析器が読みを取得できない
+未知の名前については、その読みを推測して登録しません。
+
 入力編集には rustyline の Emacs モードを使います。上下キーまたは `Ctrl-P` / `Ctrl-N`
-で候補を移動し、Enter で選択した相対パスを出力します。Esc、`Ctrl-C`、空入力での
+で候補を移動し、Enter で選択した相対パスを出力します。候補の一致位置は表示する
+相対パス上で強調します。Esc、`Ctrl-C`、空入力での
 `Ctrl-D` は選択せず終了します。`Ctrl-A` / `Ctrl-E`、`Alt-B` / `Alt-F`、kill、yank、
 undo など、その他の Emacs 風編集も利用できます。
 

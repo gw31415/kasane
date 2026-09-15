@@ -206,7 +206,7 @@ where
 
     let rows = query_len.saturating_add(1);
     let columns = candidate_len.saturating_add(1);
-    let required = rows.checked_mul(columns).unwrap_or(usize::MAX);
+    let required = rows.saturating_mul(columns);
     if required > config.limits.max_dp_cells {
         return Err(TypoError::ResourceLimit {
             actual: required,
@@ -235,7 +235,7 @@ where
     for query_position in 0..=query_len {
         for candidate_position in 0..=candidate_len {
             processed = processed.saturating_add(1);
-            if processed % 256 == 0 && is_cancelled() {
+            if processed.is_multiple_of(256) && is_cancelled() {
                 return Err(TypoError::Cancelled);
             }
             let current_index = index(query_position, candidate_position, columns);

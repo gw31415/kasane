@@ -247,6 +247,67 @@ impl EnrichmentQueue {
         }
     }
 
+    /// Admit a registered item without dropping its reading job when the bounded
+    /// queue is temporarily full. Call from a discovery worker, never an input
+    /// or search thread. Original fields are already searchable while this waits.
+    pub fn enqueue_registered_blocking(
+        &self,
+        item: &Item,
+        id: ItemId,
+        revision: ItemRevision,
+        epoch: ProducerEpoch,
+    ) -> Result<(), EnrichmentError> {
+        if id.source() != self.source.id() || id.key() != item.key() {
+            return Err(EnrichmentError::WrongItemId);
+        }
+        let guard = self
+            .sender
+            .lock()
+            .map_err(|_| EnrichmentError::Worker("queue lock is poisoned".to_owned()))?;
+        let Some(sender) = guard.as_ref() else {
+            let _state_guard = self
+                .state_gate
+                .lock()
+                .map_err(|_| EnrichmentError::Worker("queue state lock is poisoned".to_owned()))?;
+            self.mark_admission_failed_locked(epoch);
+            return Err(EnrichmentError::Closed);
+        };
+        let state_guard = self
+            .state_gate
+            .lock()
+            .map_err(|_| EnrichmentError::Worker("queue state lock is poisoned".to_owned()))?;
+        let pending = self.pending.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.source.set_representation_state_if_provider(
+            epoch,
+            &self.provider,
+            pending_state(
+                self.provider.generation(),
+                0,
+                pending,
+                &self.admission_failed,
+            ),
+        );
+        // Other jobs may finish while this send waits for capacity. The pending
+        // count keeps the source in Building until this job is processed.
+        drop(state_guard);
+        match sender.send(Message::Enrich(Job {
+            item: item.clone(),
+            id,
+            revision,
+            epoch,
+        })) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let _state_guard = self.state_gate.lock().map_err(|_| {
+                    EnrichmentError::Worker("queue state lock is poisoned".to_owned())
+                })?;
+                self.mark_admission_failed_locked(epoch);
+                self.pending.fetch_sub(1, Ordering::AcqRel);
+                Err(EnrichmentError::Closed)
+            }
+        }
+    }
+
     /// Wait until jobs already enqueued by this caller have been processed.
     /// Concurrent producers may submit more jobs after the barrier.
     pub fn flush(&self, timeout: Duration) -> Result<bool, EnrichmentError> {

@@ -22,7 +22,7 @@ fzf の完全互換、複数選択、プレビュー、ファイルを開く処�
 - `crates/engine-cli/src/main.rs`: 行入力、引数解析、NDJSON 処理とそのテストが同居している。対話サンプルへ置き換え、旧モードと専用テストを削除する。検索エンジン自体のテストは維持する。
 - `crates/engine/src/runtime.rs`: `Engine::submit_query`、`PendingQuery::try_recv`、`Subscription::recv_timeout` がある。入力スレッドでコンパイル完了を待たずに新しい query を送れる。
 - `crates/engine/src/model.rs`: `EngineConfig::result_limit` は既定 50 件。検索結果は Top-K であり、表示件数を総一致件数として扱わない。
-- `Cargo.toml`: workspace の MSRV は Rust 1.85。rustyline と推移依存を含めて互換性を確認する必要がある。
+- `Cargo.toml`: 当初この計画で Rust 1.85 を workspace の要件として置いたが、ユーザー指定ではなかったため撤回した。現在は workspace に `rust-version` を指定しない。
 - `plan.md` §12.2: 既存 CLI は検証用フロントエンドという位置付け。本書ではその方針を対話サンプルへ変更し、実装時に同節と関連する構成・完了条件を整合させる。エンジンの検索契約は変更しない。
 
 ## 操作と画面
@@ -74,7 +74,7 @@ rustyline は行編集ライブラリなので、`readline()` の戻り値を検
 5. 長い入力、日本語、端末サイズ変更、キャンセル時にカーソルや端末設定が壊れない。
 6. Emacs 風の移動・削除・yank・Undo と候補移動が共存し、Alt キーおよび Esc 前置の Meta 操作がキャンセル扱いにならない。
 
-採用する rustyline の版と feature はこの段階で確定し、Rust 1.85 でビルドする。上流は [README](https://github.com/kkawakam/rustyline#minimum-supported-rust-version-msrv) でリリース時の最新 stable を MSRV 方針としているため、最新版の採用を前提にしない。
+採用する rustyline の版と feature はこの段階で確定する。依存を更新した際は、その版で実際にビルドできる Rust を確認する。
 
 公開 API だけで要件を満たせない場合は、成立しない点と必要な最小の追加対応を本書に記録する。rustyline の fork、別の入力ライブラリへの置換、Enter ごとの検索への縮小を黙って実施しない。この実現性確認を、本体実装へ進む前の判定条件とする。
 
@@ -90,7 +90,7 @@ PendingQuery の返答前は新クエリの結果待ちとし、返された Que
 
 ## 実装結果
 
-- **M1 / implemented:** rustyline 17.0.2 の複数行 Hint、custom bindings、ExternalPrinter を使い、入力中の検索、候補移動、検索完了時の再描画を実装した。Rust 1.85.1 で `cargo check --locked` に合格した。
+- **M1 / implemented:** rustyline 17.0.2 の複数行 Hint、custom bindings、ExternalPrinter を使い、入力中の検索、候補移動、検索完了時の再描画を実装した。当時の依存構成では Rust 1.85.1 で `cargo check --locked` に合格した。この過去の検証は現在の Rust 要件ではない。
 - **M2 / implemented:** `crates/engine-cli/src/main.rs` を対話サンプルへ置き換えた。引数なしの fuzzy 検索と任意の `--dictionary PATH` による Migemo 検索、バックグラウンド探索と逐次 batch 登録を実装した。旧行入力、NDJSON、Vim アダプタ、更新 fixture、serde 依存を削除した。
 - **M3 / implemented:** Emacs モード、上下キーと Ctrl-P/N の候補移動、Enter の確定、Esc・Ctrl-C・Ctrl-D の終了、旧 Snapshot の拒否、段階更新中の選択維持を実装した。
 - **M4 / implemented:** README と `plan.md` を対話 CLI に合わせ、単体テスト、workspace test、Clippy、実端末での fuzzy/Migemo 検索と探索中の候補追加を確認した。
@@ -105,7 +105,6 @@ mise exec -- cargo test --workspace --all-features --all-targets
 mise exec -- cargo clippy --workspace --all-targets --all-features -- -D warnings
 mise exec -- cargo run -q -p kasane-cli
 mise exec -- cargo run -q -p kasane-cli -- --dictionary /path/to/migemo-compact-dict
-mise exec rust@1.85.1 -- cargo check -p kasane-cli --locked
 ```
 
 実端末では `rmd` で README 等へ絞り込み、Ctrl-N 後の Enter で `BENCHMARKS.md` を選択した。`Ctrl-A`、`Alt-F`、`Ctrl-K`、`Ctrl-Y`、`Ctrl-_` による移動、kill、yank、Undo と再検索も確認した。`/Users/ama/Downloads/migemo-compact-dict` と一時ファイル「東京都庁」「東京駅」を使い、`toukyou` で2件へ絞り込み、Ctrl-N 後の Enter で「東京駅」を選択した。受入れ用の一時ファイルは削除済み。

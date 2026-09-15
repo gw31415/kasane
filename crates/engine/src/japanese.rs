@@ -873,28 +873,28 @@ mod migemo {
             .next()
             .expect("position is before input end");
         let next_position = position + ch.len_utf8();
-        if variants.marked_long_vowels {
-            if let Some(spellings) = marked_long_vowel_spellings(ch) {
-                for spelling in spellings {
-                    let previous_len = buffer.len();
-                    buffer.push_str(spelling);
-                    let flow = visit_long_vowel_variants(
-                        input,
-                        next_position,
-                        true,
-                        variants,
-                        buffer,
-                        generated,
-                        visit,
-                    )?;
-                    if flow != SpellingFlow::Continue {
-                        buffer.truncate(previous_len);
-                        return Ok(flow);
-                    }
+        if variants.marked_long_vowels
+            && let Some(spellings) = marked_long_vowel_spellings(ch)
+        {
+            for spelling in spellings {
+                let previous_len = buffer.len();
+                buffer.push_str(spelling);
+                let flow = visit_long_vowel_variants(
+                    input,
+                    next_position,
+                    true,
+                    variants,
+                    buffer,
+                    generated,
+                    visit,
+                )?;
+                if flow != SpellingFlow::Continue {
                     buffer.truncate(previous_len);
+                    return Ok(flow);
                 }
-                return Ok(SpellingFlow::Continue);
+                buffer.truncate(previous_len);
             }
+            return Ok(SpellingFlow::Continue);
         }
 
         let previous_len = buffer.len();

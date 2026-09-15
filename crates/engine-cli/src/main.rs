@@ -1,9 +1,10 @@
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -12,9 +13,10 @@ use std::thread;
 use std::time::Duration;
 
 use kasane_engine::{
-    Batch, Coverage, DictionarySegmentation, Engine, EngineConfig, Expansion, ExpansionError, Item,
-    JapaneseExpander, LiteralOnly, PendingQuery, QueryRevision, RustMigemo, SearchProfile,
-    Snapshot, Source, SourceState, TypoExpanding,
+    Batch, Coverage, DictionarySegmentation, Engine, EngineConfig, EnrichmentQueue, Expansion,
+    ExpansionError, Item, JapaneseExpander, LiteralOnly, PendingQuery, QueryRevision,
+    RepresentationState, RustMigemo, SearchProfile, SearchResult, Snapshot, Source, SourceState,
+    TypoExpanding,
 };
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
@@ -36,7 +38,11 @@ const NAME_FIELD: &str = "name";
 const PATH_FIELD: &str = "path";
 const REPAINT_INTERVAL: Duration = Duration::from_millis(8);
 const REPAINT_MESSAGE: &str = "\x1b[A\n";
+const MATCH_STYLE: &str = "\x1b[1;33m";
+const RESET_STYLE: &str = "\x1b[0m";
 const EXCLUDED_DIRECTORIES: [&str; 3] = [".git", "target", "node_modules"];
+
+mod reading;
 
 const HELP: &str = r#"kasane - interactive fuzzy file finder
 
@@ -106,7 +112,7 @@ where
     let engine = Engine::new_indexed(cli_engine_config(), expander)
         .map_err(|error| format!("cannot start search engine: {error}"))?;
 
-    let result = run_editor(&engine, root);
+    let result = run_editor(&engine, root, options.dictionary.is_some());
     let shutdown = engine
         .shutdown()
         .map_err(|error| format!("cannot stop search engine: {error}"));
@@ -130,7 +136,7 @@ fn cli_engine_config() -> EngineConfig {
     }
 }
 
-fn run_editor(engine: &Engine, root: PathBuf) -> Result<RunOutcome, String> {
+fn run_editor(engine: &Engine, root: PathBuf, with_readings: bool) -> Result<RunOutcome, String> {
     let source = engine
         .create_source(SOURCE_ID)
         .map_err(|error| format!("cannot create file source: {error}"))?;
@@ -166,7 +172,7 @@ fn run_editor(engine: &Engine, root: PathBuf) -> Result<RunOutcome, String> {
     let discovery_shared = Arc::clone(&shared);
     let discovery_worker = match thread::Builder::new()
         .name("kasane-cli-discovery".to_owned())
-        .spawn(move || discover_files(root, source, discovery_shared))
+        .spawn(move || discover_files(root, source, discovery_shared, with_readings))
     {
         Ok(worker) => worker,
         Err(error) => {
@@ -295,7 +301,10 @@ fn search_loop(engine: Engine, shared: Arc<Shared>, repaint_tx: SyncSender<()>) 
                         search.last_sequence = Some(snapshot.sequence().get());
                         repaint_needed |= shared.publish_snapshot(&search.request, &snapshot);
                         stop_active_search = snapshot.coverage() == Coverage::Complete
-                            && shared.discovery_is_terminal();
+                            && shared.discovery_is_terminal()
+                            && snapshot.representation_states().iter().all(|(_, state)| {
+                                !matches!(state, RepresentationState::Building { .. })
+                            });
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -328,7 +337,56 @@ where
     }
 }
 
-fn discover_files(root: PathBuf, source: Source, shared: Arc<Shared>) -> Result<(), String> {
+fn discover_files(
+    root: PathBuf,
+    source: Source,
+    shared: Arc<Shared>,
+    with_readings: bool,
+) -> Result<(), String> {
+    let queue = if with_readings {
+        let provider = match reading::JapaneseReadingProvider::new() {
+            Ok(provider) => provider,
+            Err(error) => {
+                return fail_discovery(
+                    &source,
+                    &shared,
+                    format!("cannot initialize Japanese readings: {error}"),
+                );
+            }
+        };
+        match EnrichmentQueue::new(source.clone(), provider) {
+            Ok(queue) => Some(queue),
+            Err(error) => {
+                return fail_discovery(
+                    &source,
+                    &shared,
+                    format!("cannot start Japanese reading worker: {error}"),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let state_source = source.clone();
+    let result = discover_files_with_queue(root, source, &shared, queue.as_ref());
+    let shutdown = queue.map(EnrichmentQueue::shutdown).transpose();
+    match (result, shutdown) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => fail_discovery(
+            &state_source,
+            &shared,
+            format!("cannot stop Japanese reading worker: {error}"),
+        ),
+        (Ok(()), Ok(_)) => Ok(()),
+    }
+}
+
+fn discover_files_with_queue(
+    root: PathBuf,
+    source: Source,
+    shared: &Arc<Shared>,
+    queue: Option<&EnrichmentQueue>,
+) -> Result<(), String> {
     let mut pending = Vec::with_capacity(DISCOVERY_BATCH_SIZE);
     let mut indexed = 0;
     let mut apply_error = None;
@@ -341,7 +399,7 @@ fn discover_files(root: PathBuf, source: Source, shared: Arc<Shared>) -> Result<
             if pending.len() < DISCOVERY_BATCH_SIZE {
                 return true;
             }
-            match apply_discovery_batch(&source, &mut pending) {
+            match apply_discovery_batch(&source, &mut pending, queue) {
                 Ok(applied) => {
                     indexed += applied;
                     shared.publish_discovery_progress(indexed);
@@ -359,14 +417,14 @@ fn discover_files(root: PathBuf, source: Source, shared: Arc<Shared>) -> Result<
         return Ok(());
     }
     if let Some(error) = apply_error {
-        return fail_discovery(&source, &shared, error);
+        return fail_discovery(&source, shared, error);
     }
     let stats = match result {
         Ok(stats) => stats,
         Err(error) => {
             return fail_discovery(
                 &source,
-                &shared,
+                shared,
                 format!("cannot enumerate {}: {error}", root.display()),
             );
         }
@@ -376,31 +434,61 @@ fn discover_files(root: PathBuf, source: Source, shared: Arc<Shared>) -> Result<
     }
 
     if !pending.is_empty() {
-        match apply_discovery_batch(&source, &mut pending) {
+        match apply_discovery_batch(&source, &mut pending, queue) {
             Ok(applied) => indexed += applied,
-            Err(error) => return fail_discovery(&source, &shared, error),
+            Err(error) => return fail_discovery(&source, shared, error),
         }
     }
     shared.publish_discovery_ready(indexed, stats);
     if let Err(error) = source.set_state(SourceState::Ready) {
         return fail_discovery(
             &source,
-            &shared,
+            shared,
             format!("cannot finish file indexing: {error}"),
         );
     }
     Ok(())
 }
 
-fn apply_discovery_batch(source: &Source, paths: &mut Vec<PathBuf>) -> Result<usize, String> {
+fn apply_discovery_batch(
+    source: &Source,
+    paths: &mut Vec<PathBuf>,
+    queue: Option<&EnrichmentQueue>,
+) -> Result<usize, String> {
     let applied = paths.len();
     let mut batch = Batch::new();
+    let mut eligible = HashMap::<OsString, Item>::new();
     for path in paths.drain(..) {
-        batch = batch.upsert(file_item(path));
+        let item = file_item(path);
+        if queue.is_some()
+            && item.fields().iter().any(|field| {
+                field.id().as_str() == STEM_FIELD
+                    && field
+                        .values()
+                        .first()
+                        .is_some_and(|stem| reading::contains_han(stem))
+            })
+        {
+            eligible.insert(item.key().to_os_string(), item.clone());
+        }
+        batch = batch.upsert(item);
     }
-    source
-        .apply_batch(batch)
-        .map_err(|error| format!("cannot index files: {error}"))?;
+    if let Some(queue) = queue {
+        let (_ack, epoch, revisions) = source
+            .apply_batch_with_item_revisions(batch)
+            .map_err(|error| format!("cannot index files: {error}"))?;
+        for (id, revision) in revisions {
+            if let Some(item) = eligible.remove(id.key()) {
+                queue
+                    .enqueue_registered_blocking(&item, id, revision, epoch)
+                    .map_err(|error| format!("cannot queue Japanese readings: {error}"))?;
+            }
+        }
+    } else {
+        source
+            .apply_batch(batch)
+            .map_err(|error| format!("cannot index files: {error}"))?;
+    }
     Ok(applied)
 }
 
@@ -609,6 +697,99 @@ fn walk_files(
 struct Candidate {
     key: OsString,
     path: PathBuf,
+    display_path: String,
+    highlight_ranges: Vec<Range<usize>>,
+}
+
+impl Candidate {
+    fn from_result(result: &SearchResult) -> Option<Self> {
+        let display_path = result.field_value(PATH_FIELD, 0)?.to_owned();
+        Some(Self {
+            key: result.item_id().key().to_owned(),
+            path: PathBuf::from(result.item_id().key()),
+            highlight_ranges: project_highlights(result, &display_path),
+            display_path,
+        })
+    }
+
+    fn render_path(&self) -> String {
+        let mut rendered = String::new();
+        let mut end = 0;
+        for range in &self.highlight_ranges {
+            rendered.push_str(&escape_display_text(&self.display_path[end..range.start]));
+            rendered.push_str(MATCH_STYLE);
+            rendered.push_str(&escape_display_text(&self.display_path[range.clone()]));
+            rendered.push_str(RESET_STYLE);
+            end = range.end;
+        }
+        rendered.push_str(&escape_display_text(&self.display_path[end..]));
+        rendered
+    }
+}
+
+fn project_highlights(result: &SearchResult, display_path: &str) -> Vec<Range<usize>> {
+    let file_start = display_path
+        .rfind(std::path::MAIN_SEPARATOR)
+        .map_or(0, |offset| offset + std::path::MAIN_SEPARATOR.len_utf8());
+    let file_name = &display_path[file_start..];
+    let mut ranges = Vec::new();
+
+    for highlight in result.highlights() {
+        if highlight.value_index() != 0 {
+            continue;
+        }
+        let field = highlight.field_id().as_str();
+        let Some(source) = result.field_value(field, 0) else {
+            continue;
+        };
+        let offset = match field {
+            PATH_FIELD if source == display_path => Some(0),
+            NAME_FIELD if source == file_name => Some(file_start),
+            STEM_FIELD
+                if source == file_name
+                    || file_name
+                        .strip_prefix(source)
+                        .is_some_and(|suffix| suffix.starts_with('.')) =>
+            {
+                Some(file_start)
+            }
+            _ => None,
+        };
+        let Some(offset) = offset else {
+            continue;
+        };
+        let original = highlight.byte_range();
+        if original.start >= original.end
+            || !source.is_char_boundary(original.start)
+            || !source.is_char_boundary(original.end)
+            || original.end > source.len()
+        {
+            continue;
+        }
+        let Some(start) = offset.checked_add(original.start) else {
+            continue;
+        };
+        let Some(end) = offset.checked_add(original.end) else {
+            continue;
+        };
+        if display_path.get(start..end) != source.get(original.clone()) {
+            continue;
+        }
+        ranges.push(start..end);
+    }
+
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut merged = Vec::<Range<usize>>::new();
+    for range in ranges {
+        if let Some(previous) = merged.last_mut()
+            && range.start <= previous.end
+        {
+            previous.end = previous.end.max(range.end);
+            continue;
+        }
+        merged.push(range);
+    }
+    merged
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -626,6 +807,7 @@ struct SearchView {
     selected: usize,
     known_items: usize,
     matched_items: usize,
+    reading_pending: usize,
     limited: bool,
     status: SearchStatus,
 }
@@ -638,6 +820,7 @@ impl SearchView {
             selected: 0,
             known_items,
             matched_items: 0,
+            reading_pending: 0,
             limited: false,
             status: SearchStatus::Searching,
         }
@@ -762,12 +945,7 @@ impl Shared {
         let candidates = snapshot
             .results()
             .iter()
-            .filter_map(|result| {
-                result.field_value(PATH_FIELD, 0).map(|_| Candidate {
-                    key: result.item_id().key().to_owned(),
-                    path: PathBuf::from(result.item_id().key()),
-                })
-            })
+            .filter_map(Candidate::from_result)
             .collect::<Vec<_>>();
         let mut state = self.lock();
         if state.generation != request.generation
@@ -791,6 +969,14 @@ impl Shared {
             selected,
             known_items: snapshot.known_items(),
             matched_items: snapshot.matched_items(),
+            reading_pending: snapshot
+                .representation_states()
+                .iter()
+                .filter_map(|(_, state)| match state {
+                    RepresentationState::Building { pending, .. } => Some(*pending),
+                    _ => None,
+                })
+                .sum(),
             limited: !snapshot.limitations().is_empty(),
             status: match snapshot.coverage() {
                 Coverage::Complete => SearchStatus::Complete,
@@ -910,6 +1096,9 @@ impl Shared {
         if state.view.limited {
             output.push_str(" · limited");
         }
+        if state.view.reading_pending > 0 {
+            output.push_str(&format!(" · {} readings…", state.view.reading_pending));
+        }
         match &state.discovery.status {
             DiscoveryStatus::Scanning => output.push_str(" · scanning…"),
             DiscoveryStatus::Ready => {}
@@ -943,16 +1132,27 @@ impl Shared {
             } else {
                 "  "
             });
-            output.push_str(&escape_display_path(&candidate.path));
+            output.push_str(&candidate.render_path());
         }
         output
     }
 }
 
-fn escape_display_path(path: &Path) -> String {
+fn escape_display_text(text: &str) -> String {
     let mut display = String::new();
-    for ch in path.to_string_lossy().chars() {
-        if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+    for ch in text.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        {
             display.extend(ch.escape_default());
         } else {
             display.push(ch);
@@ -1229,8 +1429,12 @@ mod tests {
             "Library/t-a-m-i-t-t-i/noise.txt".to_owned(),
             "Downloads/たみっち.jpg".to_owned(),
         ];
-        apply_discovery_batch(&source, &mut paths.into_iter().map(PathBuf::from).collect())
-            .expect("index fixture files");
+        apply_discovery_batch(
+            &source,
+            &mut paths.into_iter().map(PathBuf::from).collect(),
+            None,
+        )
+        .expect("index fixture files");
         source.set_state(SourceState::Ready).expect("ready");
 
         let revision = engine.set_query("tamitti").expect("query");
@@ -1247,6 +1451,107 @@ mod tests {
         );
         assert_eq!(target.field_value(NAME_FIELD, 0), Some("たみっち.jpg"));
         assert_eq!(target.field_value(STEM_FIELD, 0), Some("たみっち"));
+
+        engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
+    fn migemo_stem_match_highlights_the_original_japanese_path() {
+        let expander = StaticExpander::new().with("tamitti", "たみっち", InterpretationKind::Kana);
+        let engine = Engine::new(cli_engine_config(), expander).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        source
+            .upsert(file_item(PathBuf::from("Downloads/たみっち.jpg")))
+            .expect("file");
+        source.set_state(SourceState::Ready).expect("ready");
+
+        let revision = engine.set_query("tamitti").expect("query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        let result = snapshot.results().first().expect("result");
+        assert!(
+            result
+                .highlights()
+                .iter()
+                .any(|highlight| highlight.field_id().as_str() == STEM_FIELD)
+        );
+        let candidate = Candidate::from_result(result).expect("path field");
+        assert_eq!(candidate.highlight_ranges, vec![10..22]);
+        assert_eq!(
+            candidate.render_path(),
+            format!("Downloads/{MATCH_STYLE}たみっち{RESET_STYLE}.jpg")
+        );
+        assert_eq!(candidate.path, Path::new("Downloads/たみっち.jpg"));
+
+        engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
+    fn path_and_name_highlights_merge_on_the_displayed_path() {
+        let engine = Engine::new(cli_engine_config(), LiteralOnly).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        source
+            .upsert(file_item(PathBuf::from("src/report.md")))
+            .expect("file");
+        source.set_state(SourceState::Ready).expect("ready");
+
+        let revision = engine.set_query("src/report.md report.md").expect("query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        let result = snapshot.results().first().expect("result");
+        for field in [PATH_FIELD, NAME_FIELD] {
+            assert!(
+                result
+                    .highlights()
+                    .iter()
+                    .any(|highlight| highlight.field_id().as_str() == field)
+            );
+        }
+        let candidate = Candidate::from_result(result).expect("path field");
+        assert_eq!(candidate.highlight_ranges, vec![0.."src/report.md".len()]);
+        assert_eq!(
+            candidate.render_path(),
+            format!("{MATCH_STYLE}src/report.md{RESET_STYLE}")
+        );
+
+        engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
+    fn highlighting_preserves_graphemes_and_escapes_control_and_bidi_characters() {
+        let engine = Engine::new(cli_engine_config(), LiteralOnly).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let path = PathBuf::from("src/a\u{301}\n\u{202e}.rs");
+        source.upsert(file_item(path.clone())).expect("file");
+        source.set_state(SourceState::Ready).expect("ready");
+
+        let revision = engine.set_query("a\u{301}").expect("query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        let result = snapshot.results().first().expect("result");
+        let candidate = Candidate::from_result(result).expect("path field");
+        let rendered = candidate.render_path();
+        assert_eq!(candidate.path, path);
+        assert!(rendered.contains(&format!("{MATCH_STYLE}a\u{301}{RESET_STYLE}")));
+        assert!(rendered.contains("\\n\\u{202e}.rs"));
+        assert!(!rendered.contains('\n'));
+        assert!(!rendered.contains('\u{202e}'));
+        assert_eq!(
+            escape_display_text("\u{061c}\u{200e}\u{2028}"),
+            "\\u{61c}\\u{200e}\\u{2028}"
+        );
 
         engine.shutdown().expect("engine shutdown");
     }
@@ -1339,6 +1644,97 @@ mod tests {
     }
 
     #[test]
+    fn completed_discovery_keeps_search_live_until_reading_arrives() {
+        let expander = StaticExpander::new().with("konkai", "こんかい", InterpretationKind::Kana);
+        let engine = Engine::new(cli_engine_config(), expander).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        source
+            .upsert(file_item(PathBuf::from("今回.txt")))
+            .expect("original file");
+        source
+            .set_representation_state(RepresentationState::Building {
+                generation: 1,
+                completed: 0,
+                pending: 1,
+            })
+            .expect("reading pending");
+        source
+            .set_state(SourceState::Ready)
+            .expect("discovery ready");
+
+        let shared = Arc::new(Shared::new());
+        shared.publish_discovery_ready(1, DiscoveryStats::default());
+        let worker_engine = engine.clone();
+        let worker_shared = Arc::clone(&shared);
+        let (repaint_tx, _repaint_rx) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || search_loop(worker_engine, worker_shared, repaint_tx));
+
+        shared.observe_input("konkai");
+        wait_until(|| {
+            let state = shared.lock();
+            state.view.query == "konkai"
+                && state.view.candidates.is_empty()
+                && matches!(state.view.status, SearchStatus::Complete)
+        });
+        assert!(shared.render("konkai").contains("1 readings…"));
+
+        source
+            .upsert(file_item(PathBuf::from("今回.txt")).field("test-reading", "こんかい"))
+            .expect("late reading");
+        source
+            .set_representation_state(RepresentationState::Ready { generation: 1 })
+            .expect("readings ready");
+        wait_until(|| {
+            shared
+                .lock()
+                .view
+                .candidates
+                .iter()
+                .any(|candidate| candidate.path == Path::new("今回.txt"))
+        });
+        assert!(!shared.render("konkai").contains("readings…"));
+
+        shared.stop();
+        worker.join().expect("search worker");
+        engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
+    fn dictionary_reading_provider_matches_konkai_without_a_kanji_dictionary_entry() {
+        let expander = StaticExpander::new().with("konkai", "こんかい", InterpretationKind::Kana);
+        let engine = Engine::new(cli_engine_config(), expander).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let provider = reading::JapaneseReadingProvider::new().expect("IPADIC");
+        let queue = EnrichmentQueue::new(source.clone(), provider).expect("reading worker");
+        let mut paths = vec![PathBuf::from("今回.txt")];
+        apply_discovery_batch(&source, &mut paths, Some(&queue)).expect("original and ticket");
+        assert!(queue.flush(Duration::from_secs(2)).expect("reading flush"));
+        source
+            .set_state(SourceState::Ready)
+            .expect("discovery ready");
+
+        let revision = engine.set_query("konkai").expect("query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision
+                    && snapshot.coverage() == Coverage::Complete
+                    && snapshot
+                        .results()
+                        .iter()
+                        .any(|result| result.item_id().key() == OsStr::new("今回.txt"))
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        assert_eq!(
+            snapshot.results()[0].field_value(STEM_FIELD, 0),
+            Some("今回")
+        );
+
+        queue.shutdown().expect("reading worker shutdown");
+        engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
     fn latest_query_completes_after_discovery_is_ready() {
         let engine = Engine::new(EngineConfig::default(), LiteralOnly).expect("engine");
         let source = engine.create_source(SOURCE_ID).expect("source");
@@ -1396,10 +1792,14 @@ mod tests {
                 Candidate {
                     key: OsString::from("a"),
                     path: PathBuf::from("alpha"),
+                    display_path: "alpha".to_owned(),
+                    highlight_ranges: Vec::new(),
                 },
                 Candidate {
                     key: OsString::from("b"),
                     path: PathBuf::from("beta"),
+                    display_path: "beta".to_owned(),
+                    highlight_ranges: Vec::new(),
                 },
             ];
             state.view.status = SearchStatus::Complete;
@@ -1446,10 +1846,14 @@ mod tests {
                 Candidate {
                     key: OsString::from("a.rs"),
                     path: PathBuf::from("a.rs"),
+                    display_path: "a.rs".to_owned(),
+                    highlight_ranges: Vec::new(),
                 },
                 Candidate {
                     key: OsString::from("bar.rs"),
                     path: PathBuf::from("bar.rs"),
+                    display_path: "bar.rs".to_owned(),
+                    highlight_ranges: Vec::new(),
                 },
             ];
             state.view.selected = 1;
@@ -1518,17 +1922,14 @@ mod tests {
                 .iter()
                 .any(|path| path.as_os_str().as_bytes() == control.as_bytes())
         );
-        let escaped = escape_display_path(Path::new(&control));
+        let escaped = escape_display_text(&Path::new(&control).to_string_lossy());
         assert_eq!(escaped, "line\\nname.jpg");
-        assert_eq!(
-            escape_display_path(Path::new("たみっち.jpg")),
-            "たみっち.jpg"
-        );
+        assert_eq!(escape_display_text("たみっち.jpg"), "たみっち.jpg");
 
         let engine = Engine::new(EngineConfig::default(), LiteralOnly).expect("engine");
         let source = engine.create_source(SOURCE_ID).expect("source");
         let mut native = paths;
-        apply_discovery_batch(&source, &mut native).expect("register native names");
+        apply_discovery_batch(&source, &mut native, None).expect("register native names");
         let revision = engine.set_query("name").expect("query");
         wait_until(|| {
             engine.latest_snapshot().is_ok_and(|snapshot| {

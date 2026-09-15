@@ -3,7 +3,6 @@ name = "kasane-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
 
 [[bin]]
 name = "kasane"
@@ -12,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 kasane-engine = { path = "../engine" }
 rustyline = { version = "17.0.2", default-features = false, features = ["custom-bindings"] }
+lindera = { version = "=6.0.0", default-features = false, features = ["embed-ipadic"] }
 
 [lints]
 workspace = true
