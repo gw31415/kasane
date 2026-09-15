@@ -37,7 +37,6 @@ fn counterfactual_matrix_separates_candidate_and_query_surface_hypotheses() {
     let revision = engine.set_query("sakuramachi").expect("observed query");
     let complete = wait_for(&engine, revision, ready, 1);
     assert!(complete.results().is_empty());
-    let sequence = complete.sequence();
     let id = ItemId::new(source.id().clone(), "name");
 
     let candidate_side = engine
@@ -129,9 +128,11 @@ fn counterfactual_matrix_separates_candidate_and_query_surface_hypotheses() {
         .expect("actual candidate remains unchanged");
     assert_eq!(actual.evaluation, CandidateEvaluation::Unmatched);
     assert!(actual.representation_kinds.is_empty());
-    assert_eq!(
-        engine.latest_snapshot().expect("snapshot").sequence(),
-        sequence,
+    let after_probes = engine.latest_snapshot().expect("snapshot");
+    assert_eq!(after_probes.query_revision(), revision);
+    assert_eq!(after_probes.store_revision(), complete.store_revision());
+    assert!(
+        after_probes.results().is_empty(),
         "probes must not publish a synthetic result"
     );
     assert!(matches!(

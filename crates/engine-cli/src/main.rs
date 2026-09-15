@@ -9,6 +9,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -16,11 +17,11 @@ use std::time::{Duration, Instant};
 
 use kasane_engine::{
     Batch, CandidateText, Coverage, DictionarySegmentation, Engine, EngineConfig,
-    EnrichmentOutcome, EnrichmentQueue, Expansion, ExpansionError, Item, ItemId, ItemRevision,
-    JapaneseExpander, PendingQuery, ProducerEpoch, ProviderIdentity, QueryRevision,
-    RepresentationError, RepresentationInput, RepresentationProvider, RepresentationState,
-    RomanKanaExpander, RustMigemo, SearchProfile, SearchResult, Snapshot, Source, SourceId,
-    SourceState, TypoConfig, TypoExpanding,
+    EnrichmentCancellation, EnrichmentOutcome, EnrichmentQueue, Expansion, ExpansionError, Item,
+    ItemId, ItemRevision, JapaneseExpander, PendingQuery, ProducerEpoch, ProviderIdentity,
+    QueryRevision, RepresentationError, RepresentationInput, RepresentationProvider,
+    RepresentationState, RomanKanaExpander, RustMigemo, SearchProfile, SearchResult, Snapshot,
+    Source, SourceId, SourceState, TypoConfig, TypoExpanding,
 };
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
@@ -41,7 +42,9 @@ const SOURCE_ID: &str = "files";
 const STEM_FIELD: &str = "stem";
 const NAME_FIELD: &str = "name";
 const PATH_FIELD: &str = "path";
-const REPAINT_INTERVAL: Duration = Duration::from_millis(8);
+const PENDING_QUERY_POLL_INTERVAL: Duration = Duration::from_millis(8);
+const READING_TICKET_BATCH_INTERVAL: Duration = Duration::from_millis(8);
+const REPAINT_COALESCE_INTERVAL: Duration = Duration::from_millis(2);
 const REPAINT_MESSAGE: &str = "\x1b[A\n";
 const MATCH_STYLE: &str = "\x1b[1;33m";
 const RESET_STYLE: &str = "\x1b[0m";
@@ -340,6 +343,37 @@ fn bind_keys(editor: &mut Editor<FinderHelper, DefaultHistory>, shared: &Arc<Sha
 
 fn search_loop(engine: Engine, shared: Arc<Shared>, repaint_tx: SyncSender<()>) {
     let mut active: Option<ActiveSearch> = None;
+    #[cfg(test)]
+    let force_poll = env::var_os("KASANE_CLI_BENCH_LEGACY_POLL").is_some();
+    #[cfg(not(test))]
+    let force_poll = false;
+    let notifier_alive = Arc::new(AtomicBool::new(false));
+    let subscription = if force_poll {
+        None
+    } else {
+        engine.subscribe().ok()
+    };
+    let notifier = subscription.and_then(|subscription| {
+        let shared = Arc::clone(&shared);
+        let alive = Arc::clone(&notifier_alive);
+        let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
+        thread::Builder::new()
+            .name("kasane-cli-snapshot-notifier".to_owned())
+            .spawn(move || {
+                alive.store(true, Ordering::Release);
+                while !shared.is_stopped() {
+                    match subscription.recv_or_cancel(&stop_rx) {
+                        Ok(Some(_)) => shared.notify_snapshot(),
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
+                alive.store(false, Ordering::Release);
+                shared.notify_snapshot();
+            })
+            .ok()
+            .map(|worker| (worker, stop_tx))
+    });
     let target_id = shared.trace.as_ref().and_then(|trace| {
         trace
             .target_key()
@@ -347,6 +381,11 @@ fn search_loop(engine: Engine, shared: Arc<Shared>, repaint_tx: SyncSender<()>) 
     });
 
     loop {
+        #[cfg(test)]
+        shared
+            .search_loop_iterations
+            .fetch_add(1, Ordering::Relaxed);
+        let wake_epoch = shared.wake.epoch.load(Ordering::Acquire);
         if shared.is_stopped() {
             break;
         }
@@ -524,7 +563,16 @@ fn search_loop(engine: Engine, shared: Arc<Shared>, repaint_tx: SyncSender<()>) 
             shared.record_current(Phase::RepaintQueue, Duration::ZERO, usize::from(queued));
         }
 
-        shared.wait_for_work(active.is_some().then_some(REPAINT_INTERVAL));
+        let poll = active.is_some()
+            && (!notifier_alive.load(Ordering::Acquire)
+                || active
+                    .as_ref()
+                    .is_some_and(|search| search.pending.is_some()));
+        shared.wait_for_work(wake_epoch, poll.then_some(PENDING_QUERY_POLL_INTERVAL));
+    }
+    if let Some((notifier, stop_tx)) = notifier {
+        let _ = stop_tx.try_send(());
+        let _ = notifier.join();
     }
 }
 
@@ -532,9 +580,26 @@ fn repaint_loop<P>(mut printer: P, repaint: Receiver<()>, shared: Arc<Shared>)
 where
     P: ExternalPrinter,
 {
+    let mut last_print = None::<Instant>;
+    let mut last_generation = None::<u64>;
     while repaint.recv().is_ok() {
+        let generation = shared.lock().generation;
+        if last_generation == Some(generation)
+            && let Some(previous) = last_print
+        {
+            let remaining =
+                (previous + REPAINT_COALESCE_INTERVAL).saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                thread::sleep(remaining);
+            }
+        }
+        // The printer reads the current Shared view. A single repaint after
+        // the interval therefore covers every Snapshot received meanwhile.
+        while repaint.try_recv().is_ok() {}
         let started = Instant::now();
         let printed = printer.print(REPAINT_MESSAGE.to_owned()).is_ok();
+        last_print = Some(Instant::now());
+        last_generation = Some(generation);
         shared.record_current(Phase::RepaintPrint, started.elapsed(), usize::from(printed));
         if !printed {
             break;
@@ -696,11 +761,12 @@ fn run_reading_tickets<P: RepresentationProvider>(
             return;
         }
     };
+    shared.register_reading_cancellation(queue.cancellation_handle());
     shared.publish_reading_active();
     let _ = repaint.try_send(());
     let mut admission_error = None;
     while !shared.is_stopped() {
-        let tickets = match receiver.recv_timeout(REPAINT_INTERVAL) {
+        let tickets = match receiver.recv_timeout(READING_TICKET_BATCH_INTERVAL) {
             Ok(tickets) => tickets,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1561,14 +1627,37 @@ struct SharedState {
     selected_key: Option<OsString>,
     discovery: DiscoveryView,
     reading: ReadingView,
+    reading_cancellation: Option<EnrichmentCancellation>,
     stopped: bool,
 }
 
 #[derive(Debug)]
 struct Shared {
     state: Mutex<SharedState>,
-    wake: Condvar,
+    wake: SearchWake,
     trace: Option<Arc<CliTrace>>,
+    #[cfg(test)]
+    search_loop_iterations: AtomicU64,
+}
+
+#[derive(Debug)]
+struct SearchWake {
+    condvar: Condvar,
+    epoch: AtomicU64,
+}
+
+impl SearchWake {
+    fn new() -> Self {
+        Self {
+            condvar: Condvar::new(),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    fn notify_all(&self) {
+        self.epoch.fetch_add(1, Ordering::Release);
+        self.condvar.notify_all();
+    }
 }
 
 impl Shared {
@@ -1604,10 +1693,13 @@ impl Shared {
                     outcomes: ReadingOutcomeCounts::default(),
                     status: ReadingStatus::Initializing,
                 },
+                reading_cancellation: None,
                 stopped: false,
             }),
-            wake: Condvar::new(),
+            wake: SearchWake::new(),
             trace,
+            #[cfg(test)]
+            search_loop_iterations: AtomicU64::new(0),
         }
     }
 
@@ -1697,24 +1789,48 @@ impl Shared {
         self.lock().stopped
     }
 
+    fn register_reading_cancellation(&self, cancellation: EnrichmentCancellation) {
+        let mut state = self.lock();
+        if state.stopped {
+            cancellation.cancel();
+        } else {
+            state.reading_cancellation = Some(cancellation);
+        }
+    }
+
     fn stop(&self) {
-        self.lock().stopped = true;
+        let mut state = self.lock();
+        state.stopped = true;
+        if let Some(cancellation) = state.reading_cancellation.take() {
+            cancellation.cancel();
+        }
         self.wake.notify_all();
     }
 
-    fn wait_for_work(&self, timeout: Option<Duration>) {
+    fn notify_snapshot(&self) {
+        let _state = self.lock();
+        self.wake.notify_all();
+    }
+
+    fn wait_for_work(&self, wake_epoch: u64, timeout: Option<Duration>) {
         let state = self.lock();
-        if state.stopped || state.request.is_some() || state.limit_request.is_some() {
+        if state.stopped
+            || state.request.is_some()
+            || state.limit_request.is_some()
+            || self.wake.epoch.load(Ordering::Acquire) != wake_epoch
+        {
             return;
         }
         if let Some(timeout) = timeout {
             let _ = self
                 .wake
+                .condvar
                 .wait_timeout(state, timeout)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         } else {
             drop(
                 self.wake
+                    .condvar
                     .wait(state)
                     .unwrap_or_else(|poisoned| poisoned.into_inner()),
             );
@@ -3021,6 +3137,119 @@ mod tests {
         }
 
         assert!(shared.render("").contains(" · limited"));
+    }
+
+    #[test]
+    fn coalesced_repaint_prints_the_last_queued_view() {
+        struct CountingPrinter(Arc<std::sync::atomic::AtomicUsize>);
+        impl ExternalPrinter for CountingPrinter {
+            fn print(&mut self, _message: String) -> rustyline::Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let printed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared = Arc::new(Shared::new());
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker = thread::spawn({
+            let shared = Arc::clone(&shared);
+            let printed = Arc::clone(&printed);
+            move || repaint_loop(CountingPrinter(printed), rx, shared)
+        });
+        tx.send(()).expect("first repaint");
+        wait_until(|| printed.load(Ordering::Relaxed) == 1);
+        tx.send(()).expect("last repaint");
+        for _ in 0..100 {
+            let _ = tx.try_send(());
+        }
+        drop(tx);
+        worker.join().expect("repaint worker");
+        assert!(
+            (2..=3).contains(&printed.load(Ordering::Relaxed)),
+            "the final update must print without redrawing every queued update"
+        );
+    }
+
+    #[test]
+    #[ignore = "manual active-search idle CPU comparison"]
+    fn idle_active_search_cpu_fixture() {
+        let engine = Engine::new(cli_engine_config(), LiteralOnly).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        source
+            .upsert(file_item(PathBuf::from("alpha.txt")))
+            .expect("original file");
+        source
+            .set_representation_state(RepresentationState::Building {
+                generation: 1,
+                completed: 0,
+                pending: 1,
+            })
+            .expect("reading pending");
+        source
+            .set_state(SourceState::Ready)
+            .expect("discovery ready");
+        let shared = Arc::new(Shared::new());
+        shared.publish_discovery_ready(1, DiscoveryStats::default());
+        shared.publish_reading_active();
+        shared.observe_input("zzznone");
+        let (repaint_tx, _repaint_rx) = mpsc::sync_channel(1);
+        let worker = thread::spawn({
+            let engine = engine.clone();
+            let shared = Arc::clone(&shared);
+            move || search_loop(engine, shared, repaint_tx)
+        });
+        wait_until(|| matches!(shared.lock().view.status, SearchStatus::Complete));
+        thread::sleep(Duration::from_secs(5));
+        shared.stop();
+        worker.join().expect("search worker");
+        eprintln!(
+            "idle search iterations: {}",
+            shared.search_loop_iterations.load(Ordering::Relaxed)
+        );
+        engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
+    #[ignore = "manual quiet-search notifier shutdown comparison"]
+    fn notifier_stop_latency_fixture() {
+        for sample in 0..32 {
+            let engine = Engine::new(cli_engine_config(), LiteralOnly).expect("engine");
+            let source = engine.create_source(SOURCE_ID).expect("source");
+            source
+                .upsert(file_item(PathBuf::from("alpha.txt")))
+                .expect("original file");
+            source
+                .set_representation_state(RepresentationState::Building {
+                    generation: 1,
+                    completed: 0,
+                    pending: 1,
+                })
+                .expect("reading pending");
+            source
+                .set_state(SourceState::Ready)
+                .expect("discovery ready");
+            let shared = Arc::new(Shared::new());
+            shared.publish_discovery_ready(1, DiscoveryStats::default());
+            shared.publish_reading_active();
+            shared.observe_input("zzznone");
+            let (repaint_tx, _repaint_rx) = mpsc::sync_channel(1);
+            let worker = thread::spawn({
+                let engine = engine.clone();
+                let shared = Arc::clone(&shared);
+                move || search_loop(engine, shared, repaint_tx)
+            });
+            wait_until(|| matches!(shared.lock().view.status, SearchStatus::Complete));
+            thread::sleep(Duration::from_millis(3));
+            let started = Instant::now();
+            shared.stop();
+            worker.join().expect("search worker");
+            eprintln!(
+                "stop_search_join_us {sample} {}",
+                started.elapsed().as_micros()
+            );
+            engine.shutdown().expect("engine shutdown");
+        }
     }
 
     #[test]

@@ -202,6 +202,60 @@ python3 scripts/bench_cli_pty.py --noise-files 60 --query project \
   --target needlemark.txt --expect-absent --navigation-steps 55 --cli-trace
 ```
 
+For P19, add `--start-mode immediate --input-mode paste --cli-trace
+--target-trace --samples 40` to the Japanese target replay. The reference
+P13 build at commit `3950f01` used two 20-sample groups, while the 2 ms
+coalescing build (SHA-256 `0d07e75ec2b361c83901d4d0f96dd3f43c6fbd5bd3419dd13bad6bb5d31f9a29`)
+used one 40-sample group. Compare with the same dictionary,
+host, and release settings. On the local Apple M3/macOS fixture, both found
+the target in 40/40 samples. The baseline and P19 target-byte p95
+values were 23.494 and 25.545 ms; the input-to-first-repaint-API medians were
+1.943 and 0.111 ms. Median repaint calls per query fell from 128 to 10. P19
+uses an Engine Subscription to wake the search task after query compilation,
+then coalesces prints within 2 ms for the same input generation. A new generation
+skips the interval when dequeued; if it arrives during an older generation's
+sleep, it can wait the remaining interval. The quiet-active-search ignored
+test can compare legacy polling with `KASANE_CLI_BENCH_LEGACY_POLL=1`
+against notification waiting;
+this switch exists only in tests. It reported 520 versus 7 search-loop
+iterations during a five-second idle interval. Whole-test child CPU time also
+includes setup and teardown. These short PTY samples measure bytes and the
+printer API, not completed terminal frames or interval-only idle CPU.
+Raw, unbracketed byte bursts timed out with only the first character in the
+prompt on both builds; typed and bracketed-paste replays are the supported
+comparison conditions here.
+
+The first notification implementation waited up to 32 ms for the notifier
+thread to check shutdown. The ignored
+`cargo test -p kasane-cli notifier_stop_latency_fixture -- --ignored --nocapture`
+fixture holds an active search quiet and times only search-thread join. In
+32 local samples, its median/p95 went from 26.952/32.882 ms with the timeout
+to 0.086/0.180 ms after `Subscription::recv_or_cancel` woke the notifier.
+The cancellable-wait release build (SHA-256
+`f413c478312ad41ea2b3d8b1349bf326123610db0e74c98e698b0ec08c8a0359`)
+also found the Japanese target 10/10 and reached position 56 via 55 Down
+keys in 3/3 PTY samples, with no phase-trace drops. These join measurements
+exclude discovery, reading, and terminal teardown.
+
+The PTY harness now also records `cancel_to_exit_observed_us`, from sending
+Ctrl-C until `wait4` confirms child exit. Its read/wait loop has timing
+granularity and the value is not the time of the actual process-exit syscall.
+With 1,000 Han-noise files, the Migemo dictionary, and immediate paste
+`konkai` → `今回.txt`, the P13 reference had 40/40 target displays and
+cancel-to-exit p50/p95/p99 of 8.670/16.786/18.227 ms. The P19 cancellable
+notifier build above had 40/40, 8.185/9.647/145.473 ms: one sample kept
+draining all reading jobs after Ctrl-C. The queue owner now retains an
+`EnrichmentCancellation` handle, so `Shared::stop()` can skip unstarted jobs
+even after normal `shutdown_report()` begins joining the worker. The fixed
+release build (SHA-256
+`47b70bb913cb1efd355859583a3bc84aa86414b6824345b8562f079c4cd7db5b`)
+had 80/80 target displays, zero trace drops, zero unresolved/invalid reading
+outcomes, and cancel-to-exit p50/p95/p99 of 4.954/5.579/5.902 ms; maximum
+was 5.902 ms. The target-byte p95 was 24.290 ms, versus 23.969 ms for P13;
+one fixed-build sample took 46.159 ms, so this does not establish a target
+display tail improvement. An active provider call still has to return before
+shutdown can join it. The gated queue test covers cancellation during join.
+
 The navigation fixture sends Down one key at a time after search and reading
 convergence, and waits for each selected project file in the actual PTY output.
 `navigation_pty_us` spans those keys; `last_down_to_selected_pty_us` measures

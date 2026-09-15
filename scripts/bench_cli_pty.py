@@ -471,6 +471,7 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
                                     selected_visible, f"selection {step}")
                 last_down_to_selected_us = (time.monotonic_ns() - down_started) // 1000
             navigation_us = (time.monotonic_ns() - navigation_started) // 1000
+        cancel_sent_at = time.monotonic_ns()
         os.write(master, b"\x03")
         exit_deadline = time.monotonic() + timeout
         while time.monotonic() < exit_deadline:
@@ -478,6 +479,7 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
             ended, status, child_usage = os.wait4(pid, os.WNOHANG)
             if ended:
                 reaped = True
+                cancel_to_exit_observed_us = (time.monotonic_ns() - cancel_sent_at) // 1000
                 exit_code = os.waitstatus_to_exitcode(status)
                 break
         else:
@@ -498,6 +500,7 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
             "navigation_steps": navigation_steps,
             "navigation_pty_us": navigation_us,
             "last_down_to_selected_pty_us": last_down_to_selected_us,
+            "cancel_to_exit_observed_us": cancel_to_exit_observed_us,
             "exit_code": exit_code,
             "cli_child_peak_rss_kib": (
                 child_usage.ru_maxrss // 1024
@@ -635,13 +638,16 @@ def main():
         print(json.dumps(config, ensure_ascii=False), flush=True)
         values = []
         child_peak_rss = []
+        cancel_to_exit = []
         for sample in range(args.samples):
             result = one_sample(binary, root, file_count, args.query, args.target, dictionary, args.timeout, sample, args.key_delay_ms / 1000, args.input_mode, args.start_mode, cli_trace, args.target_trace, args.expect_absent, args.require_overlap, args.navigation_steps)
             values.append(result["input_to_complete_pty_us"] if args.expect_absent else result["last_key_to_target_pty_us"])
             child_peak_rss.append(result["cli_child_peak_rss_kib"])
+            cancel_to_exit.append(result["cancel_to_exit_observed_us"])
             print(json.dumps(result, ensure_ascii=False), flush=True)
         values.sort()
         child_peak_rss.sort()
+        cancel_to_exit.sort()
         print(json.dumps({
             "schema": SCHEMA,
             "type": "summary",
@@ -657,6 +663,11 @@ def main():
             "cli_child_peak_rss_kib_p50": percentile(child_peak_rss, 50),
             "cli_child_peak_rss_kib_p95": percentile(child_peak_rss, 95),
             "cli_child_peak_rss_kib_max": child_peak_rss[-1],
+            "cancel_to_exit_observed_us_min": cancel_to_exit[0],
+            "cancel_to_exit_observed_us_p50": percentile(cancel_to_exit, 50),
+            "cancel_to_exit_observed_us_p95": percentile(cancel_to_exit, 95),
+            "cancel_to_exit_observed_us_p99": percentile(cancel_to_exit, 99),
+            "cancel_to_exit_observed_us_max": cancel_to_exit[-1],
         }, ensure_ascii=False))
 
 

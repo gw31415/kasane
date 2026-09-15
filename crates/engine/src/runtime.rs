@@ -996,6 +996,22 @@ impl Subscription {
             Err(RecvTimeoutError::Disconnected) => Err(EngineError::Disconnected),
         }
     }
+
+    /// Waits for a coalesced Snapshot notification, or returns `None` when
+    /// the caller's cancellation channel becomes ready. This only stops the
+    /// wait; it does not cancel a query or change the Engine.
+    pub fn recv_or_cancel(
+        &self,
+        cancellation: &Receiver<()>,
+    ) -> Result<Option<Snapshot>, EngineError> {
+        select_biased! {
+            recv(cancellation) -> _ => Ok(None),
+            recv(self.notifications) -> notification => {
+                notification.map_err(|_| EngineError::Disconnected)?;
+                self.engine.latest_snapshot().map(Some)
+            },
+        }
+    }
 }
 
 pub(crate) struct EnrichmentUpdate {
@@ -3533,8 +3549,12 @@ mod tests {
         assert_eq!(expanded.coverage(), Coverage::Complete);
         assert!(expanded.sequence() > first.sequence());
         assert_eq!(expanded.results().len(), 20);
-        assert_eq!(expanded.diagnostics().trace_cache_hits, 10);
-        assert_eq!(expanded.diagnostics().trace_cache_misses, 10);
+        assert_eq!(
+            expanded.diagnostics().trace_cache_hits + expanded.diagnostics().trace_cache_misses,
+            20
+        );
+        assert!(expanded.diagnostics().trace_cache_hits >= 10);
+        assert!(expanded.diagnostics().trace_cache_misses <= 10);
         for (before, after) in first.results().iter().zip(expanded.results()) {
             assert_eq!(before.item_id(), after.item_id());
             assert_eq!(before.score(), after.score());

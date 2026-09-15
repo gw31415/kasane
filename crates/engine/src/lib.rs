@@ -17,8 +17,8 @@ mod store;
 mod typo;
 
 pub use enrich::{
-    ENRICHMENT_QUEUE_CAPACITY, EnqueueStatus, EnrichmentError, EnrichmentOutcome, EnrichmentQueue,
-    EnrichmentReceipt,
+    ENRICHMENT_QUEUE_CAPACITY, EnqueueStatus, EnrichmentCancellation, EnrichmentError,
+    EnrichmentOutcome, EnrichmentQueue, EnrichmentReceipt,
 };
 pub use input_typo::{InputTypoCosts, InputTypoLimits, TypoExpanding};
 #[cfg(feature = "migemo")]

@@ -370,3 +370,29 @@ P13では [store.rs](crates/engine/src/store.rs) のquery開始ごとの全件 `
 Store変更ごとに全件共有配列を作り直す対案は、探索・読みbatchが多数到着するこのCLIでは各batchにO(N)のpointer複製を移すため採用しなかった。ただしこの対案の実装・実測比較、更新中の実RSS peak、10万/100万件の十分な反復、Snapshotを長く保持する利用者のメモリ費用は残る。P13の現在の測定は固定Darwin arm64・合成英字corpusであり、日本語混在の初回正解とCLI描画p95には外挿しない。M3のP19、P10の追加oracleと残る比較へ進む。
 
 最終release CLI SHA-256 `2c2642c4357b1c80a29907feba0abc799234c36bc578f3ff03ebe637b99f3db0` を実PTYで回帰した。ローカルMigemo辞書、1,030雑音、即時paste `konkai`→`今回.txt` は3/3で対象が表示され、入力→対象byteは41.019/23.258/23.063 ms、trace破棄0だった。60候補の `project` で55回Downする課題も3/3で56位へ到達し、全操作4.508/2.945/3.471 ms、trace破棄0だった。いずれも合成課題のPTY byteであり、画面frame完了やp95の根拠ではない。現在の差分は `cargo test --workspace`、`cargo test --workspace --no-default-features`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`、Python構文検査、`git diff --check` を通した。P13の対案・peak比較と計画全体は未完了として保持する。
+
+## 17. P19検索通知と描画coalescing（2026-09-16）
+
+P19では [main.rs](crates/engine-cli/src/main.rs) のquery確定後8 msごとの `latest_snapshot()` 再試行を、既存の `Engine::subscribe()` の通知で起こす方式に替えた。専用notifierはcoalesced通知を待ち、Sharedのmutexを保持して起床epochを進めてcondvarを通知する。検索側は処理前のepochを記録し、待機直前にrequest・result limit・停止とepochの変化を確認する。これによりSnapshot到着や新入力が処理と待機の間に入っても起床を失わない。queryコンパイル結果はSnapshot通知だけでは失敗時を起こせないため、PendingQueryがある間だけ8 ms再試行する。subscribeまたはnotifierの障害時も同じ再試行へ戻す。初期版notifierは停止確認のため32 msのblocking timeoutを使ったが、最終版は [runtime.rs](crates/engine/src/runtime.rs) の `Subscription::recv_or_cancel` とCLIからの停止channelを使い、Snapshot待機だけを直ちに解除する。キャンセルchannelを優先し、Engine本体のqueryや候補は変更しない。
+
+通知だけを有効にした初回5標本では、同じ1,000漢字雑音＋`今回.txt`、ローカルMigemo辞書、即時paste `konkai` のrepaintが基準の91–131回から137–149回へ増え、子CPUも増えた。そこでrepaint workerが同じ入力世代の更新を2 ms以内でまとめ、最新Shared viewを一度描画する。queueを受けた時点で新しい入力世代なら間隔待ちを適用せず、閉じる直前の最後のqueue通知も捨てない。ただし旧世代のsleep中に新入力が入った場合は残り最大2 msを待つ。容量1のqueueだけでなく、printの間隔でも連続Snapshotをまとめる。8 ms間隔は5標本で対象表示p95を悪化させ、4 ms間隔の最終build20標本も基準より対象表示p95が約3 ms長かったため、2 msを残した。
+
+コミット `3950f01` のP13基準とP19の最終release CLI SHA-256 `0d07e75ec2b361c83901d4d0f96dd3f43c6fbd5bd3419dd13bad6bb5d31f9a29` を、同一Apple M3/macOSの実PTY・各40標本で比べた。基準は20標本ずつ二組、最終版は40標本一組で、どちらも対象表示40/40、通常trace破棄0。最後の入力byte→対象PTY byteのp95は基準23.494 ms、P19 25.545 ms、中央値22.702→24.047 msだった。入力trace→最初のrepaint APIの中央値は1.943→0.111 ms、p95は2.086→0.246 ms。1queryのrepaint回数中央値は128→10回、Snapshot取得回数中央値は127→150回。子全体のuser CPU中央値は41.337→40.050 ms、system CPU中央値は19.816→19.308 msだった。同じ意味の2 ms版の先行40標本では対象PTY byteのp95が24.493 msであり、短い標本・実行順の揺れを含む。最終版では対象PTY byteの中央値・p95が基準より約1–2 ms遅く、入力直後のrepaint API・描画回数・CPU中央値には改善が見えた。候補到着を早く処理する分Snapshot取得は増える。PTY byteもterminal frame完了ではない。分位点の小差を一般的な表示速度改善と断定しない。
+
+静かな活動中検索の比較には、原表記1件を登録し、読み状態をBuildingに保ち、見つからない入力で検索完了Snapshotを出してから5秒間更新を止めるignoredテストfixtureを使った。同じテストバイナリのlegacy 8 ms再試行と通知待ちを切り替えた試行では、検索loop反復が520→7回、whole-child user/system CPUは10.155/15.120→10.088/6.690 msだった。別の各3標本ではwhole-child CPU合計の中央値が約19.848→18.158 ms。CPU値はsetup・teardownとOSスケジューリングも含むため、5秒の静止区間だけのCPUとは呼ばない。検索loopが静止中に再試行しなくなることは反復数で確認した。
+
+既存の遅い読み到着、新query、発見追加、選択維持のCLIテストが通り、repaint queueを100回連続通知して最後のprintを確認するテストも加えた。2 ms最終版の60候補・55 Downの実PTY3標本は3/3で56位へ到達し、通常trace破棄0だった。raw byte burstの`konkai`はP13基準・P19の両方でPTY timeoutとなり、最後のpromptは`k`だけだった。これは今回の通知変更の回帰とは判定しないが、typed/paste以外の入力受信問題として追跡する。全体テストでは既存の非同期Engineテスト二つがSnapshot公開順で診断hit/missやsequenceだけ動いて失敗することがあり、表示数・順位・evidence共有・counterfactualの非公開結果を保ったまま公開順に依存しない期待値へ直した。P19の追加測定として、frame完了までのp95、静止区間だけのCPU、CLI全体の発見・読みworkerを含む終了時間、10万/100万候補での描画ちらつき・CPUを残す。P10・P13の未実施比較と計画全体は継続する。
+
+32標本の静かな活動中検索で停止からsearch worker joinまで測った。32 ms timeout版は中央値26.952 ms、p95 32.882 ms、最大36.858 ms。キャンセルchannel版は中央値0.086 ms、p95 0.180 ms、最大0.221 msだった。この区間はsearch workerとnotifierのjoinだけで、CLI全体の発見・読みworker・端末終了は含まない。後者の同じテストバイナリで静止5秒のlegacy 8 ms再試行と通知待ちを各3標本実行すると、loop反復は431–453回対7回、whole-child CPU合計中央値は10.290対5.345 msだった。setup・teardownとOSの揺れを含むため静止区間だけのCPUではない。最終release CLI SHA-256 `f413c478312ad41ea2b3d8b1349bf326123610db0e74c98e698b0ec08c8a0359` の実PTYでは即時paste `konkai`→`今回.txt` 10/10、60候補・55 Down 3/3、通常trace破棄0だった。
+
+現在のP19差分は `cargo test --workspace`、`cargo test --workspace --no-default-features`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`、PTY計測器のPython構文検査、`git diff --check` を通した。P19は通知・coalescing・停止待機を実装したが、上記残課題と計画全体の完了とは扱わない。
+
+## 18. P07通常drain中の終了キャンセル（2026-09-16）
+
+P19の終了測定をCLI全体へ広げるため、[bench_cli_pty.py](scripts/bench_cli_pty.py) にCtrl-C送信から `wait4` による子終了確認までの観測時間を加えた。1,000漢字雑音＋`今回.txt`、実Migemo辞書、即時paste `konkai` のP13基準40標本は対象40/40、終了観測p50/p95/p99が8.670/16.786/18.227 msだった。P19のキャンセル可能なSnapshot待機版（SHA-256 `f413c478312ad41ea2b3d8b1349bf326123610db0e74c98e698b0ec08c8a0359`）40標本も対象40/40で、終了観測は8.185/9.647/145.473 ms。最後のp99は1件の外れ値で、そのtraceは `reading_drain` が約140.8 ms、終了時の1,001 ticketすべてAdded・Cancelled 0を示した。発見ticket channelが先に閉じて読みworkerが通常の `shutdown_report()` へ入ると、そのjoin中にCLI停止が届いても既存の `cancel_shutdown()` 分岐を選び直せなかった。
+
+[enrich.rs](crates/engine/src/enrich.rs) にworkerのキャンセルflagを共有する `EnrichmentCancellation` handleを設け、queue生成時にCLIのSharedへ登録した。`Shared::stop()` は状態lockの下で停止を確定すると同時にそのhandleをcancelする。生成と停止が競合して登録が後になった場合も、その場でcancelする。これで通常drainが始まった後でも、workerが次の未開始jobへ進む前に停止を見られる。provider呼出しが進行中なら戻るまでjoinは待つ。元表記は保持し、キャンセルしたticketは明示的なCancelled outcomeとFailed読み状態になる。gate付きqueueの `shutdown_report()` 中にhandleをcancelし、後続jobが実行されず原表記検索が残るテストを加えた。
+
+修正後release CLI SHA-256 `47b70bb913cb1efd355859583a3bc84aa86414b6824345b8562f079c4cd7db5b` を同条件で40標本ずつ二組測った。対象80/80、通常trace破棄0、未完了・invalid読みoutcome 0。終了観測p50/p95/p99は4.954/5.579/5.902 ms、最大5.902 msで、各標本のCancelledは169–297件だった。対象PTY byteのp95は基準23.969 ms、修正版24.290 ms、修正版p99は46.159 msで、初回表示tailの改善までは確認できない。観測器はPTY readと `wait4` のloopで時刻を取るので、値は実際の終了syscall時刻ではない。この80標本で145 ms級が出なかったことは無制限の終了上界の証明ではなく、provider内部の協調キャンセルや10万・100万ticket時のjoin分布、frame完了と入力受信の課題は残る。
+
+この差分は `cargo test --workspace`、`cargo test --workspace --no-default-features`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo build --release -p kasane-cli`、`cargo fmt --all` を通し、実PTY80標本を完走した。計画全体の未実施比較は保持する。

@@ -131,6 +131,19 @@ pub struct EnrichmentQueue {
     worker: Mutex<Option<JoinHandle<RepresentationState>>>,
 }
 
+/// Lets the owner stop unstarted provider jobs even after queue shutdown has
+/// begun waiting for its worker. An active provider call must still return.
+#[derive(Debug, Clone)]
+pub struct EnrichmentCancellation {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl EnrichmentCancellation {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
 impl std::fmt::Debug for EnrichmentQueue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EnrichmentQueue")
@@ -141,6 +154,14 @@ impl std::fmt::Debug for EnrichmentQueue {
 }
 
 impl EnrichmentQueue {
+    /// Keep this handle in the session that may be stopped while
+    /// [`Self::shutdown_report`] is joining the worker.
+    pub fn cancellation_handle(&self) -> EnrichmentCancellation {
+        EnrichmentCancellation {
+            cancelled: Arc::clone(&self.cancelled),
+        }
+    }
+
     /// Starts one worker for this provider identity and source.
     ///
     /// Start a new queue when provider rules or dictionary generation changes.
@@ -539,7 +560,7 @@ impl EnrichmentQueue {
     /// join the queue. A provider call already in progress must return before
     /// this join can finish.
     pub fn cancel_shutdown(self) -> Result<(), EnrichmentError> {
-        self.cancelled.store(true, Ordering::Release);
+        self.cancellation_handle().cancel();
         self.shutdown()
     }
 
@@ -1360,6 +1381,58 @@ mod tests {
                 .recv_timeout(Duration::from_millis(50))
                 .expect("subscription");
         }
+    }
+
+    #[test]
+    fn cancellation_handle_stops_queued_jobs_during_shutdown_join() {
+        let (engine, source) = setup();
+        engine.set_query("内科").expect("literal query");
+        let gate = Gate::default();
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&outcomes);
+        let queue = EnrichmentQueue::new_with_outcome_observer(
+            source,
+            ReadingProvider::new(7, Some(gate.clone()), vec!["shoukakinaika"]),
+            move |id, _, _, outcome| {
+                observed
+                    .lock()
+                    .expect("outcomes lock")
+                    .push((id.clone(), outcome));
+            },
+        )
+        .expect("queue");
+        queue
+            .publish_original(&candidate())
+            .expect("first original");
+        let second = queue
+            .publish_original(&Item::new("second").field("stem", "内科"))
+            .expect("second original");
+        gate.wait_started();
+        let cancellation = queue.cancellation_handle();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let shutdown = thread::spawn(move || {
+            started_tx.send(()).expect("shutdown start signal");
+            queue.shutdown_report().expect("shutdown report")
+        });
+        started_rx.recv().expect("shutdown started");
+        assert!(!shutdown.is_finished(), "active provider should hold join");
+        cancellation.cancel();
+        gate.release();
+        assert!(matches!(
+            shutdown.join().expect("shutdown thread"),
+            RepresentationState::Failed { detail, .. } if detail.contains("cancelled")
+        ));
+        let outcomes = outcomes.lock().expect("outcomes lock");
+        assert!(outcomes.iter().any(|(id, outcome)| {
+            id == &second.item_id && *outcome == EnrichmentOutcome::Cancelled
+        }));
+        wait_until(&engine, |snapshot| {
+            snapshot
+                .results()
+                .iter()
+                .any(|result| result.item_id() == &second.item_id)
+        });
+        engine.shutdown().expect("engine shutdown");
     }
 
     #[test]
