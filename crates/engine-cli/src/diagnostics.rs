@@ -123,6 +123,12 @@ struct TargetObservation {
     term_interpretations: Vec<u8>,
     term_typing_corrections: Vec<bool>,
     priority_at_query_start: Option<bool>,
+    timing_item_revision: Option<u64>,
+    initial_scheduled_us: Option<u128>,
+    priority_scheduled_us: Option<u128>,
+    update_scheduled_us: Option<u128>,
+    evaluation_received_us: Option<u128>,
+    first_snapshot_us: Option<u128>,
     coverage: &'static str,
     limitations: usize,
 }
@@ -236,6 +242,30 @@ impl TargetObservation {
             term_interpretations,
             term_typing_corrections,
             priority_at_query_start: diagnostic.priority_at_query_start,
+            timing_item_revision: diagnostic
+                .timing
+                .and_then(|timing| timing.item_revision)
+                .map(|revision| revision.get()),
+            initial_scheduled_us: diagnostic
+                .timing
+                .and_then(|timing| timing.initial_scheduled)
+                .map(|duration| duration.as_micros()),
+            priority_scheduled_us: diagnostic
+                .timing
+                .and_then(|timing| timing.priority_scheduled)
+                .map(|duration| duration.as_micros()),
+            update_scheduled_us: diagnostic
+                .timing
+                .and_then(|timing| timing.update_scheduled)
+                .map(|duration| duration.as_micros()),
+            evaluation_received_us: diagnostic
+                .timing
+                .and_then(|timing| timing.evaluation_received)
+                .map(|duration| duration.as_micros()),
+            first_snapshot_us: diagnostic
+                .timing
+                .and_then(|timing| timing.first_snapshot)
+                .map(|duration| duration.as_micros()),
             coverage: match diagnostic.snapshot_coverage {
                 Coverage::Complete => "complete",
                 Coverage::Partial { .. } => "partial",
@@ -445,7 +475,7 @@ impl CliTrace {
             if let Some(observation) = &event.observation {
                 write!(
                     output,
-                    ",\"query_revision\":{},\"item_revision\":{},\"evaluation\":\"{}\",\"displayed_rank\":{},\"source_state\":\"{}\",\"representation_state\":\"{}\",\"source_reading_pending\":{},\"representation_mask\":{},\"query_term_masks\":{:?},\"term_modes\":{:?},\"term_outcomes\":{:?},\"term_interpretations\":{:?},\"term_typing_corrections\":{:?},\"priority_at_query_start\":{},\"coverage\":\"{}\",\"limitations\":{}",
+                    ",\"query_revision\":{},\"item_revision\":{},\"evaluation\":\"{}\",\"displayed_rank\":{},\"source_state\":\"{}\",\"representation_state\":\"{}\",\"source_reading_pending\":{},\"representation_mask\":{},\"query_term_masks\":{:?},\"term_modes\":{:?},\"term_outcomes\":{:?},\"term_interpretations\":{:?},\"term_typing_corrections\":{:?},\"priority_at_query_start\":{},\"timing_item_revision\":{},\"initial_scheduled_us\":{},\"priority_scheduled_us\":{},\"update_scheduled_us\":{},\"evaluation_received_us\":{},\"first_snapshot_us\":{},\"coverage\":\"{}\",\"limitations\":{}",
                     observation.query_revision,
                     json_optional(observation.item_revision),
                     observation.evaluation,
@@ -460,6 +490,12 @@ impl CliTrace {
                     observation.term_interpretations,
                     observation.term_typing_corrections,
                     json_optional(observation.priority_at_query_start),
+                    json_optional(observation.timing_item_revision),
+                    json_optional(observation.initial_scheduled_us),
+                    json_optional(observation.priority_scheduled_us),
+                    json_optional(observation.update_scheduled_us),
+                    json_optional(observation.evaluation_received_us),
+                    json_optional(observation.first_snapshot_us),
                     observation.coverage,
                     observation.limitations,
                 )?;

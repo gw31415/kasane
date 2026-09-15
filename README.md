@@ -76,6 +76,12 @@ literal/kana/辞書完全一致/辞書前方一致です。
 5 打鍵列、7 制限）、`term_interpretations`（0 なし、1 literal、2 かな、
 3 辞書完全、4 辞書前方）と `term_typing_corrections` に記録します。
 PTYのsampleではこれらを `term_evaluations_by_term` の名前へ展開します。
+追跡対象にはquery開始からの `initial_scheduled_us`、優先batchに入った場合の
+`priority_scheduled_us`、検索中に追加・更新された場合の `update_scheduled_us`、
+Coordinatorが評価を受け取った `evaluation_received_us`、最初に結果Snapshotへ載った
+`first_snapshot_us` も記録します。各値は同じItem版についてのみ返し、PTY sampleの
+`engine_queue_kind` と二つの区間時間へ展開します。CLIの `hint_rendered` は描画用文字列への
+包含であり、画面装置の描画完了時刻ではありません。
 
 各ファイルは stem、ファイル名、相対パスを別の検索フィールドとして登録します。短い
 stem 上の密な一致を優先し、親ディレクトリをまたぐ広い部分列一致には追加コストを付けます。

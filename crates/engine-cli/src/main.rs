@@ -155,6 +155,12 @@ fn run_editor(engine: &Engine, root: PathBuf, with_readings: bool) -> Result<Run
     let source = engine
         .create_source(SOURCE_ID)
         .map_err(|error| format!("cannot create file source: {error}"))?;
+    if let Some(target_key) = trace.as_ref().and_then(|trace| trace.target_key()) {
+        let target_id = ItemId::new(SourceId::new(SOURCE_ID), target_key.to_os_string());
+        engine
+            .watch_candidate_timing(Some(&target_id))
+            .map_err(|error| format!("cannot watch trace target: {error}"))?;
+    }
     let shared = Arc::new(Shared::new_with_trace(trace.clone()));
     let config = Config::builder().edit_mode(EditMode::Emacs).build();
     let mut editor = Editor::<FinderHelper, DefaultHistory>::with_config(config)

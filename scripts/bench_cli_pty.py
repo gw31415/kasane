@@ -152,6 +152,28 @@ def summarize_phase_trace(path):
             }
             for mode, outcome, interpretation, correction in zip(*term_vectors)
         ]
+        queue_kind = None
+        queue_at = None
+        for kind, key in (
+            ("priority", "priority_scheduled_us"),
+            ("update", "update_scheduled_us"),
+            ("initial", "initial_scheduled_us"),
+        ):
+            if final_target_diagnostic.get(key) is not None:
+                queue_kind = kind
+                queue_at = final_target_diagnostic[key]
+                break
+        evaluation_at = final_target_diagnostic.get("evaluation_received_us")
+        first_snapshot_at = final_target_diagnostic.get("first_snapshot_us")
+        final_target_diagnostic["engine_queue_kind"] = queue_kind
+        final_target_diagnostic["engine_queue_to_evaluation_us"] = (
+            evaluation_at - queue_at
+            if queue_at is not None and evaluation_at is not None else None
+        )
+        final_target_diagnostic["engine_evaluation_to_first_snapshot_us"] = (
+            first_snapshot_at - evaluation_at
+            if evaluation_at is not None and first_snapshot_at is not None else None
+        )
     return {
         "cli_trace_events": header["events"],
         "cli_trace_dropped": header["dropped"],

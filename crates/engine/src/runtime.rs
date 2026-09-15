@@ -21,12 +21,16 @@ use crate::model::{
     Score, SearchDiagnostics, SearchProfile, SearchResult, SessionId, Snapshot, SnapshotData,
     SnapshotSequence, SourceId, SourceState, StoreRevision,
 };
+use crate::normalize::prepare;
 use crate::query::{CompileError, QueryCompiler, QueryProgram, TermMatch};
 use crate::rank::{
     ProbeSurface, RankError, probe_item_terms, score_item_cancellable, trace_result_cancellable,
 };
-use crate::representation::RepresentationKind;
-use crate::store::{PreparedItem, Store, StoreChange, StoreError};
+use crate::representation::{
+    CandidateText, RepresentationError, RepresentationInput, RepresentationKind,
+    RepresentationLimits,
+};
+use crate::store::{PreparedItem, PreparedRepresentation, Store, StoreChange, StoreError};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum EngineError {
@@ -42,6 +46,8 @@ pub enum EngineError {
     Compile(#[from] CompileError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Representation(#[from] RepresentationError),
     #[error("search worker failed: {0}")]
     Worker(String),
     #[error(
@@ -51,6 +57,18 @@ pub enum EngineError {
         requested: QueryRevision,
         current: Option<QueryRevision>,
     },
+    #[error("counterfactual candidate is not registered")]
+    CounterfactualCandidateMissing,
+    #[error("counterfactual candidate has not been evaluated for its current version")]
+    CounterfactualEvaluationPending,
+    #[error("counterfactual needs a proposed query or representation")]
+    CounterfactualHypothesisMissing,
+    #[error("counterfactual query has no searchable term")]
+    CounterfactualQueryEmpty,
+    #[error("counterfactual representation has no current original field value")]
+    CounterfactualOriginMissing,
+    #[error("candidate already has the maximum number of representations")]
+    CounterfactualRepresentationLimit,
 }
 
 /// The cached result of scoring one visible candidate under the active query plan.
@@ -98,6 +116,81 @@ pub struct CandidateTermDiagnostic {
     pub outcome: CandidateTermOutcome,
 }
 
+/// Caller-supplied alternatives for a non-mutating, one-candidate 2x2 probe.
+/// The original query and candidate are always retained as the baseline.
+/// Neither alternative is inferred from the file name or user intent.
+#[derive(Debug, Clone, Default)]
+pub struct CandidateCounterfactual {
+    proposed_query: Option<String>,
+    proposed_representation: Option<RepresentationInput>,
+}
+
+impl CandidateCounterfactual {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn query(mut self, query: impl Into<String>) -> Self {
+        self.proposed_query = Some(query.into());
+        self
+    }
+
+    #[must_use]
+    pub fn representation(mut self, representation: RepresentationInput) -> Self {
+        self.proposed_representation = Some(representation);
+        self
+    }
+}
+
+/// Result of scoring one counterfactual cell with the current matcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CandidateProbeOutcome {
+    Unmatched,
+    Matched(Score),
+    Error(Limitation),
+}
+
+/// Matcher reachability with original/proposed query and candidate surface.
+/// `candidate_only`, `query_only`, and `joint` are `None` when the caller did
+/// not provide the corresponding alternative. A successful cell shows that
+/// the supplied change suffices inside this matcher; it does not certify a
+/// correct reading or that a provider can register that representation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CandidateCounterfactualDiagnostic {
+    pub query_revision: QueryRevision,
+    pub store_revision: StoreRevision,
+    pub item_revision: ItemRevision,
+    pub dictionary_generation: u64,
+    pub baseline: CandidateProbeOutcome,
+    pub candidate_only: Option<CandidateProbeOutcome>,
+    pub query_only: Option<CandidateProbeOutcome>,
+    pub joint: Option<CandidateProbeOutcome>,
+}
+
+/// Coordinator-observed times for one explicitly watched candidate, measured
+/// from the active query start. Scheduling means placement in the coordinator
+/// job backlog; it is not the worker's exact scoring time or a terminal frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CandidateTiming {
+    /// Item version to which all nonempty times below refer.
+    pub item_revision: Option<ItemRevision>,
+    /// End of the initial scheduling pass, if this item existed at query start.
+    pub initial_scheduled: Option<Duration>,
+    /// After its priority jobs were placed in the coordinator backlog.
+    pub priority_scheduled: Option<Duration>,
+    /// After a same-query addition or update was placed in the backlog.
+    pub update_scheduled: Option<Duration>,
+    /// After the worker event was accepted into the current evaluation cache.
+    pub evaluation_received: Option<Duration>,
+    /// After the first result Snapshot containing this item was swapped in.
+    pub first_snapshot: Option<Duration>,
+}
+
 /// On-demand evidence for locating a labelled candidate's search loss stage.
 /// `rank` is exact only after every current item has been scored without error.
 /// `displayed_rank` refers to the latest published Snapshot only when
@@ -127,6 +220,10 @@ pub struct CandidateDiagnostic {
     /// still scans all items.
     pub priority_at_query_start: Option<bool>,
     pub priority_snapshot_revision: Option<StoreRevision>,
+    /// Present only for the single candidate selected with
+    /// `Engine::watch_candidate_timing` before this query. Measurements for an
+    /// older item revision are not returned as current candidate evidence.
+    pub timing: Option<CandidateTiming>,
     pub evaluation: CandidateEvaluation,
     pub snapshot_current: bool,
     pub snapshot_coverage: Coverage,
@@ -364,6 +461,34 @@ impl Engine {
         self.request(|reply| Command::DiagnoseCandidate {
             id,
             query_revision,
+            reply,
+        })
+    }
+
+    /// Records queue, cache-arrival, and first-Snapshot times for one item.
+    /// Call before submitting a query to observe its initial priority batch.
+    /// `None` disables the watch. Unwatched searches retain no candidate timing.
+    pub fn watch_candidate_timing(&self, id: Option<&ItemId>) -> Result<(), EngineError> {
+        self.request(|reply| Command::WatchCandidateTiming {
+            id: id.cloned(),
+            reply,
+        })
+    }
+
+    /// Re-scores one evaluated candidate under caller-supplied alternatives
+    /// without changing the Store, query generation, worker cache, or Snapshot.
+    /// This may compile a query and clone one item; use it only for diagnosis.
+    pub fn diagnose_candidate_counterfactual(
+        &self,
+        id: &ItemId,
+        query_revision: QueryRevision,
+        hypothesis: CandidateCounterfactual,
+    ) -> Result<CandidateCounterfactualDiagnostic, EngineError> {
+        let id = id.clone();
+        self.request(|reply| Command::DiagnoseCandidateCounterfactual {
+            id,
+            query_revision,
+            hypothesis,
             reply,
         })
     }
@@ -806,6 +931,16 @@ enum Command {
         query_revision: QueryRevision,
         reply: Reply<CandidateDiagnostic>,
     },
+    WatchCandidateTiming {
+        id: Option<ItemId>,
+        reply: Reply<()>,
+    },
+    DiagnoseCandidateCounterfactual {
+        id: ItemId,
+        query_revision: QueryRevision,
+        hypothesis: CandidateCounterfactual,
+        reply: Reply<CandidateCounterfactualDiagnostic>,
+    },
     CreateSource {
         id: SourceId,
         reply: Reply<ProducerEpoch>,
@@ -998,6 +1133,7 @@ struct ActiveSearch {
     next_progress_items: usize,
     started_at: Instant,
     diagnostics: SearchDiagnostics,
+    target_timing: Option<CandidateTiming>,
 }
 
 enum CacheOutcome {
@@ -1023,6 +1159,22 @@ fn compare_candidates(
         .then_with(|| left.id.cmp(&right.id))
 }
 
+fn counterfactual_probe<C: Cancellation>(
+    scratch: &mut ScoreScratch,
+    program: &QueryProgram,
+    item: &PreparedItem,
+    profile: &SearchProfile,
+    cancellation: &C,
+) -> CandidateProbeOutcome {
+    match score_item_cancellable(scratch, program, item, profile, cancellation) {
+        Ok(None) => CandidateProbeOutcome::Unmatched,
+        Ok(Some(score)) => CandidateProbeOutcome::Matched(score),
+        Err(error) => CandidateProbeOutcome::Error(Limitation::ResourceLimit {
+            detail: error.to_string(),
+        }),
+    }
+}
+
 struct Coordinator {
     commands: Receiver<Command>,
     controls: Receiver<Control>,
@@ -1038,6 +1190,7 @@ struct Coordinator {
     current_query: Option<(String, bool)>,
     snapshot_sequence: u64,
     active: Option<ActiveSearch>,
+    watched_candidate: Option<ItemId>,
     cache: BTreeMap<ItemId, CachedEvaluation>,
     subscribers: Vec<Sender<()>>,
     jobs: Sender<WorkerJob>,
@@ -1091,6 +1244,7 @@ impl Coordinator {
             current_query: None,
             snapshot_sequence: 0,
             active: None,
+            watched_candidate: None,
             cache: BTreeMap::new(),
             subscribers: Vec::new(),
             jobs: jobs_tx,
@@ -1162,6 +1316,29 @@ impl Coordinator {
                 reply,
             } => {
                 let _ = reply.send(self.candidate_diagnostic(&id, query_revision));
+            }
+            Command::WatchCandidateTiming { id, reply } => {
+                self.watched_candidate = id;
+                if let Some(active) = &mut self.active {
+                    // A late watch cannot claim queue or cache events that
+                    // happened before this command was processed.
+                    active.target_timing =
+                        self.watched_candidate
+                            .as_ref()
+                            .map(|target| CandidateTiming {
+                                item_revision: self.store.get(target).map(|item| item.revision),
+                                ..CandidateTiming::default()
+                            });
+                }
+                let _ = reply.send(Ok(()));
+            }
+            Command::DiagnoseCandidateCounterfactual {
+                id,
+                query_revision,
+                hypothesis,
+                reply,
+            } => {
+                let _ = reply.send(self.candidate_counterfactual(&id, query_revision, hypothesis));
             }
             Command::CreateSource { id, reply } => {
                 let result = self.store.create_source(id).map_err(EngineError::from);
@@ -1615,8 +1792,7 @@ impl Coordinator {
                 requests: self.query_requests.as_ref(),
                 request: active.request,
             };
-            let probes =
-                probe_item_terms(&active.program, item, &self.config.profile, &cancellation);
+            let probes = probe_item_terms(&active.program, item, &self.profile, &cancellation);
             if cancellation.is_cancelled() {
                 return Err(EngineError::StaleQueryRevision { requested, current });
             }
@@ -1675,6 +1851,10 @@ impl Coordinator {
                 });
                 (selected, Some(active.priority_snapshot_revision))
             });
+        let timing = (self.watched_candidate.as_ref() == Some(id))
+            .then_some(active.target_timing)
+            .flatten()
+            .filter(|timing| timing.item_revision == item_revision);
         Ok(CandidateDiagnostic {
             query_revision: requested,
             store_revision,
@@ -1686,11 +1866,157 @@ impl Coordinator {
             term_evaluations,
             priority_at_query_start,
             priority_snapshot_revision,
+            timing,
             evaluation,
             snapshot_current,
             snapshot_coverage: snapshot.coverage,
             displayed_rank,
             limitations,
+        })
+    }
+
+    fn candidate_counterfactual(
+        &self,
+        id: &ItemId,
+        requested: QueryRevision,
+        hypothesis: CandidateCounterfactual,
+    ) -> Result<CandidateCounterfactualDiagnostic, EngineError> {
+        let current = self.active.as_ref().map(|active| active.revision);
+        let Some(active) = self.active.as_ref() else {
+            return Err(EngineError::StaleQueryRevision { requested, current });
+        };
+        if active.revision != requested
+            || active.request != self.query_requests.load(Ordering::Acquire)
+        {
+            return Err(EngineError::StaleQueryRevision { requested, current });
+        }
+        if hypothesis.proposed_query.is_none() && hypothesis.proposed_representation.is_none() {
+            return Err(EngineError::CounterfactualHypothesisMissing);
+        }
+        let item = self
+            .store
+            .get(id)
+            .ok_or(EngineError::CounterfactualCandidateMissing)?;
+        if self
+            .cache
+            .get(id)
+            .is_none_or(|cached| cached.item_revision != item.revision)
+        {
+            return Err(EngineError::CounterfactualEvaluationPending);
+        }
+        let cancellation = PublicationCancellation {
+            token: active.token.as_ref(),
+            requests: self.query_requests.as_ref(),
+            request: active.request,
+        };
+        let proposed_item = if let Some(representation) = hypothesis.proposed_representation {
+            if item.representations.len() >= 8 {
+                return Err(EngineError::CounterfactualRepresentationLimit);
+            }
+            let origin = representation
+                .origins()
+                .first()
+                .ok_or(RepresentationError::MissingOrigins)?;
+            let original = item
+                .fields
+                .iter()
+                .find(|field| field.id == *origin.field_id())
+                .and_then(|field| field.values.get(origin.value_index()))
+                .ok_or(EngineError::CounterfactualOriginMissing)?;
+            representation.validate(
+                CandidateText::for_item(
+                    id,
+                    origin.field_id(),
+                    origin.value_index(),
+                    &original.original,
+                ),
+                RepresentationLimits {
+                    max_text_bytes: self.config.store_limits.max_value_bytes,
+                    ..RepresentationLimits::default()
+                },
+            )?;
+            let (kind, text, origins, provider, confidence, cost) = representation.into_parts();
+            let mut proposed = item.as_ref().clone();
+            proposed.representations.push(PreparedRepresentation {
+                kind,
+                text: prepare(text, self.config.normalization),
+                origins,
+                provider,
+                confidence,
+                cost,
+            });
+            Some(proposed)
+        } else {
+            None
+        };
+        let proposed_program = if let Some(query) = hypothesis.proposed_query {
+            if query.trim().is_empty() {
+                return Err(EngineError::CounterfactualQueryEmpty);
+            }
+            let single_term = self
+                .current_query
+                .as_ref()
+                .is_some_and(|(_, single)| *single);
+            let program = match self
+                .compiler
+                .compile_cancellable(&query, single_term, &|| cancellation.is_cancelled())
+            {
+                Ok(program) => program,
+                Err(CompileError::Cancelled) => {
+                    return Err(EngineError::StaleQueryRevision { requested, current });
+                }
+                Err(other) => return Err(other.into()),
+            };
+            if program.terms().is_empty() {
+                return Err(EngineError::CounterfactualQueryEmpty);
+            }
+            Some(program)
+        } else {
+            None
+        };
+        let mut scratch = ScoreScratch::default();
+        let baseline = counterfactual_probe(
+            &mut scratch,
+            &active.program,
+            item,
+            &self.profile,
+            &cancellation,
+        );
+        let candidate_only = proposed_item.as_ref().map(|proposed| {
+            counterfactual_probe(
+                &mut scratch,
+                &active.program,
+                proposed,
+                &self.profile,
+                &cancellation,
+            )
+        });
+        let query_only = proposed_program.as_ref().map(|program| {
+            counterfactual_probe(&mut scratch, program, item, &self.profile, &cancellation)
+        });
+        let joint = proposed_program.as_ref().and_then(|program| {
+            proposed_item.as_ref().map(|proposed| {
+                counterfactual_probe(
+                    &mut scratch,
+                    program,
+                    proposed,
+                    &self.profile,
+                    &cancellation,
+                )
+            })
+        });
+        if cancellation.is_cancelled() {
+            return Err(EngineError::StaleQueryRevision { requested, current });
+        }
+        Ok(CandidateCounterfactualDiagnostic {
+            query_revision: requested,
+            store_revision: self.store.revision(),
+            item_revision: item.revision,
+            dictionary_generation: active.program.dictionary_generation(),
+            baseline,
+            candidate_only,
+            query_only,
+            joint,
         })
     }
 
@@ -1712,6 +2038,13 @@ impl Coordinator {
             cancelled: AtomicBool::new(false),
         });
         let query_limitations = program.limitations().to_vec();
+        let target_timing = self
+            .watched_candidate
+            .as_ref()
+            .map(|target| CandidateTiming {
+                item_revision: self.store.get(target).map(|item| item.revision),
+                ..CandidateTiming::default()
+            });
         self.active = Some(ActiveSearch {
             revision,
             request,
@@ -1724,6 +2057,7 @@ impl Coordinator {
             next_progress_items: self.config.snapshot_batch.get(),
             started_at,
             diagnostics: SearchDiagnostics::default(),
+            target_timing,
         });
         self.cache.clear();
         let snapshot_started = Instant::now();
@@ -1732,6 +2066,12 @@ impl Coordinator {
             active.diagnostics.item_snapshot = snapshot_started.elapsed();
         }
         self.schedule_indexed_query(items);
+        if let Some(active) = &mut self.active
+            && let Some(timing) = &mut active.target_timing
+            && timing.item_revision.is_some()
+        {
+            timing.initial_scheduled = Some(active.started_at.elapsed());
+        }
         self.publish();
         revision
     }
@@ -1740,6 +2080,17 @@ impl Coordinator {
         if change.changed.is_empty() && change.removed.is_empty() {
             return;
         }
+        let changed_target = self.watched_candidate.as_ref().and_then(|target| {
+            change
+                .changed
+                .iter()
+                .find(|item| item.id == *target)
+                .map(|item| item.revision)
+        });
+        let removed_target = self
+            .watched_candidate
+            .as_ref()
+            .is_some_and(|target| change.removed.iter().any(|removed| removed == target));
         if let Some(index) = &mut self.index {
             index.apply_change(&change);
         }
@@ -1752,6 +2103,19 @@ impl Coordinator {
         if !change.changed.is_empty() {
             let len = change.changed.len();
             self.schedule(Arc::from(change.changed), 0..len);
+        }
+        if let Some(active) = &mut self.active
+            && let Some(timing) = &mut active.target_timing
+        {
+            if let Some(revision) = changed_target {
+                *timing = CandidateTiming {
+                    item_revision: Some(revision),
+                    update_scheduled: Some(active.started_at.elapsed()),
+                    ..CandidateTiming::default()
+                };
+            } else if removed_target {
+                *timing = CandidateTiming::default();
+            }
         }
         self.publish();
     }
@@ -1795,6 +2159,19 @@ impl Coordinator {
             active.diagnostics.priority_items = priority_len;
         }
         self.schedule(priority, 0..priority_len);
+        let watched_priority_revision = self.watched_candidate.as_ref().and_then(|target| {
+            selected
+                .contains(target)
+                .then(|| self.store.get(target).map(|item| item.revision))
+                .flatten()
+        });
+        if let Some(active) = &mut self.active
+            && let Some(timing) = &mut active.target_timing
+            && timing.item_revision == watched_priority_revision
+            && watched_priority_revision.is_some()
+        {
+            timing.priority_scheduled = Some(active.started_at.elapsed());
+        }
         if selected.len() == full_len {
             return;
         }
@@ -1897,6 +2274,14 @@ impl Coordinator {
                             outcome,
                         },
                     );
+                    if self.watched_candidate.as_ref() == Some(&item.id)
+                        && let Some(active) = &mut self.active
+                        && let Some(timing) = &mut active.target_timing
+                        && timing.item_revision == Some(item.revision)
+                        && timing.evaluation_received.is_none()
+                    {
+                        timing.evaluation_received = Some(active.started_at.elapsed());
+                    }
                 }
                 let evaluated = self.cache.len();
                 let batch_size = self.config.snapshot_batch.get();
@@ -2060,6 +2445,12 @@ impl Coordinator {
             }
         }
         let top_k_trace = trace_started.elapsed();
+        let watched_result_revision = self.watched_candidate.as_ref().and_then(|target| {
+            results
+                .iter()
+                .find(|result| result.item.id == *target)
+                .map(|result| result.item.revision)
+        });
 
         let known_items = self.store.len();
         let remaining = known_items.saturating_sub(evaluated_items);
@@ -2127,6 +2518,13 @@ impl Coordinator {
         drop(latest);
         if let Some(active) = &mut self.active {
             active.diagnostics = diagnostics;
+            if let Some(timing) = &mut active.target_timing
+                && timing.item_revision == watched_result_revision
+                && watched_result_revision.is_some()
+                && timing.first_snapshot.is_none()
+            {
+                timing.first_snapshot = Some(active.started_at.elapsed());
+            }
         }
         self.subscribers
             .retain(|subscriber| match subscriber.try_send(()) {

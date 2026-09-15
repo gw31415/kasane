@@ -10,11 +10,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kasane_engine::{
-    Batch, CandidateDiagnostic, CandidateEvaluation, CandidateSurface, CandidateTermOutcome,
-    Confidence, Coverage, DictionarySegmentation, Engine, EngineConfig, EngineError, FieldId,
-    InterpretationKind, Item, ItemId, JapaneseExpander, LiteralOnly, OriginSpan, ProviderIdentity,
-    RepresentationInput, RepresentationKind, RepresentationState, RustMigemo, SearchProfile,
-    Snapshot, SourceId, SourceState, TypoConfig, TypoExpanding,
+    Batch, CandidateCounterfactual, CandidateDiagnostic, CandidateEvaluation,
+    CandidateProbeOutcome, CandidateSurface, CandidateTermOutcome, Confidence, Coverage,
+    DictionarySegmentation, Engine, EngineConfig, EngineError, FieldId, InterpretationKind, Item,
+    ItemId, JapaneseExpander, LiteralOnly, OriginSpan, ProviderIdentity, RepresentationInput,
+    RepresentationKind, RepresentationState, RustMigemo, SearchProfile, Snapshot, SourceId,
+    SourceState, TypoConfig, TypoExpanding,
 };
 use rustmigemo::migemo::compact_dictionary_builder;
 
@@ -364,6 +365,54 @@ fn fixed_corpus_records_input_candidate_and_hybrid_reachability() {
             }
         }
     }
+}
+
+#[test]
+fn migemo_input_route_can_be_probed_with_a_missing_candidate_reading() {
+    let expander = TypoExpanding::new(
+        RustMigemo::from_bytes(fixture_dictionary())
+            .expect("small controlled dictionary")
+            .with_dictionary_segmentation(DictionarySegmentation::TWO_PART),
+    );
+    let engine = Engine::new(test_config(), expander).expect("input-side route");
+    let source = engine.create_source("counterfactual").expect("source");
+    source
+        .upsert(file_item("unknown-name", "桜町.txt"))
+        .expect("candidate without a reading");
+    source.set_state(SourceState::Ready).expect("ready");
+    let query_revision = engine.set_query("sakuramachi").expect("query");
+    let snapshot = wait_for(&engine, |snapshot| {
+        snapshot.query_revision() == query_revision && snapshot.coverage() == Coverage::Complete
+    });
+    assert!(snapshot.results().is_empty());
+    let id = ItemId::new(source.id().clone(), "unknown-name");
+    let provider = fixture_provider();
+    let probe = engine
+        .diagnose_candidate_counterfactual(
+            &id,
+            query_revision,
+            CandidateCounterfactual::new().representation(reading(
+                "桜町",
+                "sakuramachi",
+                &provider,
+            )),
+        )
+        .expect("hypothetical reading");
+    assert_eq!(probe.baseline, CandidateProbeOutcome::Unmatched);
+    assert!(matches!(
+        probe.candidate_only,
+        Some(CandidateProbeOutcome::Matched(_))
+    ));
+    assert!(probe.query_only.is_none());
+    assert!(probe.joint.is_none());
+    assert_eq!(
+        engine
+            .diagnose_candidate(&id, query_revision)
+            .expect("actual candidate")
+            .evaluation,
+        CandidateEvaluation::Unmatched
+    );
+    engine.shutdown().expect("shutdown");
 }
 
 #[test]
