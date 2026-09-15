@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 #[cfg(test)]
 use std::fs;
 use std::io::{self, IsTerminal, Write};
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -33,6 +34,7 @@ use rustyline::{
 };
 
 const DISPLAY_LIMIT: usize = 10;
+const INITIAL_RESULT_LIMIT: usize = DISPLAY_LIMIT * 2;
 const DISCOVERY_BATCH_SIZE: usize = 256;
 const MIN_MIGEMO_TERM_SCALARS: usize = 3;
 const SOURCE_ID: &str = "files";
@@ -64,7 +66,7 @@ Without a dictionary, standard romaji input can still match Japanese
 filenames through their kana readings.
 
 Keys:
-  Up/Down, Ctrl-P/Ctrl-N  Move the selection.
+  Up/Down, Ctrl-P/Ctrl-N  Move the selection; moving down loads more files.
   Enter                    Print the selected path.
   Esc, Ctrl-C              Cancel.
 
@@ -135,6 +137,7 @@ where
 
 fn cli_engine_config() -> EngineConfig {
     EngineConfig {
+        result_limit: NonZeroUsize::new(INITIAL_RESULT_LIMIT).expect("non-zero result limit"),
         profile: SearchProfile::default()
             .field_cost(STEM_FIELD, 0)
             .field_cost(NAME_FIELD, 2)
@@ -346,6 +349,37 @@ fn search_loop(engine: Engine, shared: Arc<Shared>, repaint_tx: SyncSender<()>) 
     loop {
         if shared.is_stopped() {
             break;
+        }
+
+        if let Some(limit_request) = shared.take_limit_request() {
+            let started = Instant::now();
+            match engine.set_result_limit(limit_request.limit) {
+                Ok(()) => {
+                    shared.record(
+                        Phase::ResultLimitGrow,
+                        limit_request.search.generation,
+                        started.elapsed(),
+                        limit_request.limit.get(),
+                    );
+                    match engine.latest_snapshot() {
+                        Ok(snapshot) => {
+                            if shared.publish_snapshot(&limit_request.search, &snapshot) {
+                                let _ = repaint_tx.try_send(());
+                            }
+                        }
+                        Err(error) => {
+                            if shared.publish_error(&limit_request.search, error.to_string()) {
+                                let _ = repaint_tx.try_send(());
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    if shared.publish_error(&limit_request.search, error.to_string()) {
+                        let _ = repaint_tx.try_send(());
+                    }
+                }
+            }
         }
 
         if let Some(request) = shared.take_request() {
@@ -1453,6 +1487,12 @@ struct SearchRequest {
     query: String,
 }
 
+#[derive(Debug, Clone)]
+struct LimitRequest {
+    search: SearchRequest,
+    limit: NonZeroUsize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DiscoveryStatus {
     Scanning,
@@ -1515,6 +1555,8 @@ struct SharedState {
     generation: u64,
     last_input: Option<String>,
     request: Option<SearchRequest>,
+    limit_request: Option<LimitRequest>,
+    result_limit: usize,
     view: SearchView,
     selected_key: Option<OsString>,
     discovery: DiscoveryView,
@@ -1541,6 +1583,8 @@ impl Shared {
                 generation: 0,
                 last_input: None,
                 request: None,
+                limit_request: None,
+                result_limit: INITIAL_RESULT_LIMIT,
                 view: SearchView::searching(String::new(), 0),
                 selected_key: None,
                 discovery: DiscoveryView {
@@ -1607,6 +1651,7 @@ impl Shared {
         };
         state.view = SearchView::searching(request.query.clone(), state.view.known_items);
         state.request = Some(request);
+        state.limit_request = None;
         self.wake.notify_all();
         let generation = state.generation;
         drop(state);
@@ -1622,6 +1667,32 @@ impl Shared {
         self.lock().request.take()
     }
 
+    fn take_limit_request(&self) -> Option<LimitRequest> {
+        self.lock().limit_request.take()
+    }
+
+    fn request_more(state: &mut SharedState) {
+        let shown = state.view.candidates.len();
+        if shown == 0 || state.view.matched_items <= shown {
+            return;
+        }
+        let next = state
+            .result_limit
+            .saturating_add(DISPLAY_LIMIT)
+            .min(state.view.matched_items);
+        if next <= state.result_limit {
+            return;
+        }
+        state.result_limit = next;
+        state.limit_request = Some(LimitRequest {
+            search: SearchRequest {
+                generation: state.generation,
+                query: state.view.query.clone(),
+            },
+            limit: NonZeroUsize::new(next).expect("shown candidates make next non-zero"),
+        });
+    }
+
     fn is_stopped(&self) -> bool {
         self.lock().stopped
     }
@@ -1633,7 +1704,7 @@ impl Shared {
 
     fn wait_for_work(&self, timeout: Option<Duration>) {
         let state = self.lock();
-        if state.stopped || state.request.is_some() {
+        if state.stopped || state.request.is_some() || state.limit_request.is_some() {
             return;
         }
         if let Some(timeout) = timeout {
@@ -1701,6 +1772,11 @@ impl Shared {
                 },
             },
         };
+        if state.selected_key.is_some()
+            && state.view.selected + DISPLAY_LIMIT / 2 >= state.view.candidates.len()
+        {
+            Self::request_more(&mut state);
+        }
         self.wake.notify_all();
         drop(state);
         if let (Some(trace), Some(rank)) = (&self.trace, target_rank) {
@@ -2038,6 +2114,12 @@ impl Shared {
             .candidates
             .get(state.view.selected)
             .map(|candidate| candidate.key.clone());
+        if matches!(direction, Direction::Next)
+            && state.view.selected + DISPLAY_LIMIT / 2 >= state.view.candidates.len()
+        {
+            Self::request_more(&mut state);
+            self.wake.notify_all();
+        }
     }
 
     fn selected_path(&self, input: &str) -> Option<PathBuf> {
@@ -2045,11 +2127,15 @@ impl Shared {
         if state.view.query != input || matches!(state.view.status, SearchStatus::Searching) {
             return None;
         }
-        state
-            .view
-            .candidates
-            .get(state.view.selected)
-            .map(|candidate| candidate.path.clone())
+        let candidate = state.view.candidates.get(state.view.selected)?;
+        if state
+            .selected_key
+            .as_ref()
+            .is_some_and(|key| &candidate.key != key)
+        {
+            return None;
+        }
+        Some(candidate.path.clone())
     }
 
     fn render(&self, input: &str) -> String {
@@ -2085,6 +2171,9 @@ impl Shared {
         if state.view.limited {
             output.push_str(" · limited");
         }
+        if state.view.matched_items > state.view.candidates.len() {
+            output.push_str(&format!(" · {} shown", state.view.candidates.len()));
+        }
         let reading_pending = state
             .view
             .reading_pending
@@ -2118,6 +2207,13 @@ impl Shared {
             .view
             .selected
             .saturating_sub(DISPLAY_LIMIT.saturating_sub(1));
+        let selected_current = state.selected_key.as_ref().is_none_or(|key| {
+            state
+                .view
+                .candidates
+                .get(state.view.selected)
+                .is_some_and(|candidate| &candidate.key == key)
+        });
         let mut target_rendered = false;
         for (index, candidate) in state
             .view
@@ -2128,7 +2224,7 @@ impl Shared {
             .take(DISPLAY_LIMIT)
         {
             output.push('\n');
-            output.push_str(if index == state.view.selected {
+            output.push_str(if index == state.view.selected && selected_current {
                 "> "
             } else {
                 "  "
@@ -3653,6 +3749,123 @@ mod tests {
             shared.selected_path("query").as_deref(),
             Some(Path::new("beta"))
         );
+    }
+
+    #[test]
+    fn scrolling_publishes_more_results_and_keeps_a_selection_below_the_first_page() {
+        let engine = Engine::new_indexed(cli_engine_config(), LiteralOnly).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let batch = (0..55).fold(Batch::new(), |batch, index| {
+            let stem = format!("project-{index:03}");
+            let path = format!("{stem}.txt");
+            batch.upsert(
+                Item::new(path.clone())
+                    .field(STEM_FIELD, stem)
+                    .field(PATH_FIELD, path),
+            )
+        });
+        source.apply_batch(batch).expect("files");
+        source.set_state(SourceState::Ready).expect("source ready");
+        let shared = Arc::new(Shared::new());
+        {
+            let mut state = shared.lock();
+            state.discovery.status = DiscoveryStatus::Ready;
+            state.reading.status = ReadingStatus::Ready;
+        }
+        let (repaint_tx, _repaint_rx) = mpsc::sync_channel(1);
+        let worker_engine = engine.clone();
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::spawn(move || {
+            search_loop(worker_engine, worker_shared, repaint_tx);
+        });
+        shared.observe_input("project");
+        wait_until(|| {
+            let state = shared.lock();
+            state.view.status == SearchStatus::Complete
+                && state.view.matched_items == 55
+                && state.view.candidates.len() == INITIAL_RESULT_LIMIT
+        });
+
+        for _ in 0..10 {
+            shared.move_selection("project", Direction::Next);
+        }
+        let eleventh = shared.selected_path("project").expect("rank 11 path");
+        assert_eq!(shared.lock().view.selected, 10);
+        let rendered = shared
+            .render("project")
+            .replace(MATCH_STYLE, "")
+            .replace(RESET_STYLE, "");
+        assert!(rendered.contains(&format!("> {}", eleventh.display())));
+        assert_eq!(rendered.matches(".txt").count(), DISPLAY_LIMIT);
+
+        for _ in 0..5 {
+            shared.move_selection("project", Direction::Next);
+        }
+        wait_until(|| shared.lock().view.candidates.len() >= 30);
+        for _ in 0..5 {
+            shared.move_selection("project", Direction::Next);
+        }
+        let selected = shared.selected_path("project").expect("selected path");
+        assert_eq!(shared.lock().view.selected, 20);
+
+        let update = source
+            .upsert(
+                Item::new("project.txt")
+                    .field(STEM_FIELD, "project")
+                    .field(PATH_FIELD, "project.txt"),
+            )
+            .expect("new exact item");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.store_revision() >= update.store_revision
+                    && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("updated snapshot");
+        let request = SearchRequest {
+            generation: shared.lock().generation,
+            query: "project".to_owned(),
+        };
+        assert!(shared.publish_snapshot(&request, &snapshot));
+        assert_eq!(shared.selected_path("project"), Some(selected.clone()));
+        assert_eq!(shared.lock().view.selected, 21);
+
+        shared.observe_input("project-");
+        wait_until(|| {
+            let state = shared.lock();
+            state.view.query == "project-"
+                && state.view.status == SearchStatus::Complete
+                && state
+                    .view
+                    .candidates
+                    .get(state.view.selected)
+                    .is_some_and(|candidate| candidate.path == selected)
+        });
+        assert_eq!(shared.selected_path("project-"), Some(selected.clone()));
+        let removal = source
+            .remove(selected.clone().into_os_string())
+            .expect("remove selected file");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.store_revision() >= removal.store_revision
+                    && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let request = SearchRequest {
+            generation: shared.lock().generation,
+            query: "project-".to_owned(),
+        };
+        let snapshot = engine.latest_snapshot().expect("removed snapshot");
+        assert!(shared.publish_snapshot(&request, &snapshot));
+        assert_eq!(shared.selected_path("project-"), None);
+        shared.move_selection("project-", Direction::Next);
+        let next = shared
+            .selected_path("project-")
+            .expect("explicitly selected next file");
+        assert_ne!(next, selected);
+        shared.stop();
+        worker.join().expect("search worker");
+        engine.shutdown().expect("shutdown");
     }
 
     #[test]

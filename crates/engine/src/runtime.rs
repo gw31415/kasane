@@ -444,6 +444,13 @@ impl Engine {
         Ok(Snapshot(Arc::clone(&snapshot)))
     }
 
+    /// Changes how many ranked results the next Snapshot retains. The query
+    /// and evaluated cache stay in place; expanding the limit only traces
+    /// newly displayed candidates.
+    pub fn set_result_limit(&self, limit: NonZeroUsize) -> Result<(), EngineError> {
+        self.request(|reply| Command::SetResultLimit { limit, reply })
+    }
+
     /// Walks current coordinator structures on demand. This is a retained
     /// payload subtotal, rather than an RSS or allocator-heap measurement.
     pub fn memory_diagnostics(&self) -> Result<MemoryDiagnostics, EngineError> {
@@ -997,6 +1004,10 @@ pub(crate) struct EnrichmentUpdate {
 }
 
 enum Command {
+    SetResultLimit {
+        limit: NonZeroUsize,
+        reply: Reply<()>,
+    },
     MemoryDiagnostics {
         reply: Reply<MemoryDiagnostics>,
     },
@@ -1234,6 +1245,14 @@ struct CachedEvaluation {
     outcome: CacheOutcome,
 }
 
+struct CachedTrace {
+    query_revision: QueryRevision,
+    dictionary_generation: u64,
+    item_revision: ItemRevision,
+    score: Score,
+    result: SearchResult,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct RankedCandidateKey {
     score: Score,
@@ -1303,6 +1322,7 @@ struct Coordinator {
     cache: BTreeMap<ItemId, CachedEvaluation>,
     ranked_cache: BTreeSet<RankedCandidateKey>,
     cache_errors: BTreeMap<ItemId, Limitation>,
+    trace_cache: BTreeMap<ItemId, CachedTrace>,
     subscribers: Vec<Sender<()>>,
     jobs: Sender<WorkerJob>,
     job_backlog: VecDeque<WorkerJob>,
@@ -1371,6 +1391,7 @@ impl Coordinator {
             cache: BTreeMap::new(),
             ranked_cache: BTreeSet::new(),
             cache_errors: BTreeMap::new(),
+            trace_cache: BTreeMap::new(),
             subscribers: Vec::new(),
             jobs: jobs_tx,
             job_backlog: VecDeque::with_capacity(queue_capacity),
@@ -1433,6 +1454,13 @@ impl Coordinator {
 
     fn handle_command(&mut self, command: Command) {
         match command {
+            Command::SetResultLimit { limit, reply } => {
+                if self.config.result_limit != limit {
+                    self.config.result_limit = limit;
+                    self.publish();
+                }
+                let _ = reply.send(Ok(()));
+            }
             Command::MemoryDiagnostics { reply } => {
                 let _ = reply.send(self.memory_diagnostics());
             }
@@ -1832,7 +1860,9 @@ impl Coordinator {
                 + std::mem::size_of::<BTreeSet<RankedCandidateKey>>()
                 + self.ranked_cache.len() * std::mem::size_of::<RankedCandidateKey>()
                 + std::mem::size_of::<BTreeMap<ItemId, Limitation>>()
-                + self.cache_errors.len() * std::mem::size_of::<(ItemId, Limitation)>();
+                + self.cache_errors.len() * std::mem::size_of::<(ItemId, Limitation)>()
+                + std::mem::size_of::<BTreeMap<ItemId, CachedTrace>>()
+                + self.trace_cache.len() * std::mem::size_of::<(ItemId, CachedTrace)>();
         memory.queued_job_header_capacity_bytes = std::mem::size_of::<VecDeque<WorkerJob>>()
             + self.job_backlog.capacity() * std::mem::size_of::<WorkerJob>();
         memory.worker_channel_slot_payload_bytes = self.job_capacity
@@ -2217,6 +2247,7 @@ impl Coordinator {
         self.cache.clear();
         self.ranked_cache.clear();
         self.cache_errors.clear();
+        self.trace_cache.clear();
         let snapshot_started = Instant::now();
         let items = self.store.items_snapshot();
         if let Some(active) = &mut self.active {
@@ -2378,6 +2409,13 @@ impl Coordinator {
     }
 
     fn insert_cached_evaluation(&mut self, item: &PreparedItem, outcome: CacheOutcome) {
+        let trace_is_current = self.trace_cache.get(&item.id).is_some_and(|trace| {
+            trace.item_revision == item.revision
+                && matches!(&outcome, CacheOutcome::Matched(score) if *score == trace.score)
+        });
+        if !trace_is_current {
+            self.trace_cache.remove(&item.id);
+        }
         self.remove_cached_evaluation(&item.id);
         match &outcome {
             CacheOutcome::Matched(score) => {
@@ -2423,9 +2461,11 @@ impl Coordinator {
         }
         for id in change.removed {
             self.remove_cached_evaluation(&id);
+            self.trace_cache.remove(&id);
         }
         for item in &change.changed {
             self.remove_cached_evaluation(&item.id);
+            self.trace_cache.remove(&item.id);
         }
         if !change.changed.is_empty() {
             let len = change.changed.len();
@@ -2719,7 +2759,10 @@ impl Coordinator {
 
         let trace_started = Instant::now();
         let mut results = Vec::new();
+        let mut trace_cache_hits = 0;
+        let mut trace_cache_misses = 0;
         if let Some(active) = &self.active {
+            let dictionary_generation = active.program.dictionary_generation();
             for (item, score) in ranked {
                 let guard = cancellation
                     .as_ref()
@@ -2727,13 +2770,37 @@ impl Coordinator {
                 if guard.is_cancelled() {
                     return;
                 }
+                if let Some(cached) = self.trace_cache.get(&item.id)
+                    && cached.query_revision == active.revision
+                    && cached.dictionary_generation == dictionary_generation
+                    && cached.item_revision == item.revision
+                    && cached.score == score
+                {
+                    results.push(cached.result.clone());
+                    trace_cache_hits += 1;
+                    continue;
+                }
+                trace_cache_misses += 1;
                 match trace_result_cancellable(&active.program, item, score, &self.profile, guard) {
-                    Ok(traced) => results.push(SearchResult {
-                        item: Arc::clone(item),
-                        score,
-                        highlights: traced.highlights,
-                        evidence: traced.evidence,
-                    }),
+                    Ok(traced) => {
+                        let result = SearchResult {
+                            item: Arc::clone(item),
+                            score,
+                            highlights: Arc::from(traced.highlights),
+                            evidence: Arc::from(traced.evidence),
+                        };
+                        self.trace_cache.insert(
+                            item.id.clone(),
+                            CachedTrace {
+                                query_revision: active.revision,
+                                dictionary_generation,
+                                item_revision: item.revision,
+                                score,
+                                result: result.clone(),
+                            },
+                        );
+                        results.push(result);
+                    }
                     Err(error) => {
                         if guard.is_cancelled() {
                             return;
@@ -2748,6 +2815,12 @@ impl Coordinator {
                 }
             }
         }
+        // Only the displayed set is useful on the next progress publication.
+        let displayed = results
+            .iter()
+            .map(|result| &result.item.id)
+            .collect::<BTreeSet<_>>();
+        self.trace_cache.retain(|id, _| displayed.contains(id));
         let top_k_trace = trace_started.elapsed();
         let watched_result_revision = self.watched_candidate.as_ref().and_then(|target| {
             results
@@ -2776,6 +2849,8 @@ impl Coordinator {
         diagnostics.top_k_trace = top_k_trace;
         diagnostics.cache_entries = self.cache.len();
         diagnostics.traced_results = results.len();
+        diagnostics.trace_cache_hits = trace_cache_hits;
+        diagnostics.trace_cache_misses = trace_cache_misses;
         diagnostics.publish_count += 1;
         diagnostics.query_elapsed = self
             .active
@@ -3140,6 +3215,223 @@ mod tests {
             assert!(Instant::now() < deadline, "search timed out");
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn progress_publication_reuses_evidence_until_item_query_or_dictionary_changes() {
+        let engine = Engine::new(EngineConfig::default(), StaticExpander::new()).expect("engine");
+        let source = engine.create_source("files").expect("source");
+        source
+            .upsert(Item::new("one").field("title", "alpha"))
+            .expect("initial item");
+        let revision = engine.set_query("alpha").expect("query");
+        let first = wait_complete(&engine, revision);
+        assert_eq!(first.results().len(), 1);
+        assert_eq!(first.results()[0].highlights()[0].byte_range(), &(0..5));
+
+        let state_revision = source.set_state(SourceState::Ready).expect("ready");
+        let progress = engine.latest_snapshot().expect("progress snapshot");
+        assert!(progress.sequence() > first.sequence());
+        assert!(progress.store_revision() >= state_revision);
+        assert_eq!(progress.diagnostics().trace_cache_hits, 1);
+        assert_eq!(progress.diagnostics().trace_cache_misses, 0);
+        assert!(Arc::ptr_eq(
+            &first.0.results[0].highlights,
+            &progress.0.results[0].highlights
+        ));
+        assert!(Arc::ptr_eq(
+            &first.0.results[0].evidence,
+            &progress.0.results[0].evidence
+        ));
+
+        let update = source
+            .upsert(Item::new("one").field("title", "xxalpha"))
+            .expect("updated item");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let updated = loop {
+            let snapshot = engine.latest_snapshot().expect("updated snapshot");
+            if snapshot.store_revision() >= update.store_revision
+                && snapshot.coverage() == Coverage::Complete
+                && snapshot.results().len() == 1
+                && snapshot.results()[0].item_revision() != first.results()[0].item_revision()
+            {
+                break snapshot;
+            }
+            assert!(Instant::now() < deadline, "item update timed out");
+            thread::yield_now();
+        };
+        assert_eq!(updated.results()[0].highlights()[0].byte_range(), &(2..7));
+        assert!(!Arc::ptr_eq(
+            &progress.0.results[0].highlights,
+            &updated.0.results[0].highlights
+        ));
+
+        let repeated_query = engine.set_query("alp").expect("new query generation");
+        assert_ne!(repeated_query, revision);
+        let queried = wait_complete(&engine, repeated_query);
+        assert!(!Arc::ptr_eq(
+            &updated.0.results[0].evidence,
+            &queried.0.results[0].evidence
+        ));
+
+        let replaced = engine
+            .replace_japanese_expander(StaticExpander::new())
+            .expect("replace dictionary")
+            .expect("active query recompiled");
+        let new_dictionary = wait_complete(&engine, replaced);
+        assert!(!Arc::ptr_eq(
+            &queried.0.results[0].evidence,
+            &new_dictionary.0.results[0].evidence
+        ));
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn failed_trace_is_retried_and_its_limitation_disappears_after_success() {
+        let (_commands_tx, commands_rx) = bounded(1);
+        let (_controls_tx, controls_rx) = bounded(1);
+        let latest = Arc::new(RwLock::new(Arc::new(SnapshotData {
+            session_id: SessionId::new(1),
+            query_revision: QueryRevision::new(0),
+            store_revision: StoreRevision::new(0),
+            sequence: SnapshotSequence::new(0),
+            results: Vec::new(),
+            known_items: 0,
+            evaluated_items: 0,
+            matched_items: 0,
+            coverage: Coverage::Complete,
+            source_states: Vec::new(),
+            representation_states: Vec::new(),
+            limitations: Vec::new(),
+            versions: crate::model::VersionStamp::new(StoreRevision::new(0), 0),
+            diagnostics: SearchDiagnostics::default(),
+        })));
+        let config = EngineConfig {
+            worker_count: NonZeroUsize::new(1).expect("non-zero"),
+            ..EngineConfig::default()
+        };
+        let compiler = QueryCompiler::new(StaticExpander::new())
+            .normalization(config.normalization)
+            .costs(config.profile.costs())
+            .limits(config.query_limits);
+        let mut coordinator = Coordinator::new(
+            commands_rx,
+            controls_rx,
+            Arc::clone(&latest),
+            Arc::new(AtomicU64::new(0)),
+            compiler,
+            config,
+            false,
+        );
+        let source = SourceId::new("files");
+        let epoch = coordinator
+            .store
+            .create_source(source.clone())
+            .expect("source");
+        let change = coordinator
+            .store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(Item::new("one").field("title", "alpha")),
+                coordinator.config.normalization,
+            )
+            .expect("item");
+        coordinator.apply_change(change);
+        let item = coordinator
+            .store
+            .get(&ItemId::new(source, "one"))
+            .expect("prepared item")
+            .clone();
+        coordinator.start_query(coordinator.compiler.compile("alpha").expect("query"));
+
+        coordinator.insert_cached_evaluation(&item, CacheOutcome::Matched(Score::new(u32::MAX)));
+        coordinator.publish();
+        let failed = latest.read().expect("failed snapshot").clone();
+        assert!(failed.results.is_empty());
+        assert_eq!(failed.diagnostics.trace_cache_misses, 1);
+        assert!(
+            failed
+                .limitations
+                .iter()
+                .any(|limitation| matches!(limitation, Limitation::ResourceLimit { .. }))
+        );
+        assert!(coordinator.trace_cache.is_empty());
+
+        let score = score_item_cancellable(
+            &mut ScoreScratch::default(),
+            &coordinator.active.as_ref().expect("active").program,
+            &item,
+            &coordinator.profile,
+            &*coordinator.active.as_ref().expect("active").token,
+        )
+        .expect("score")
+        .expect("match");
+        coordinator.insert_cached_evaluation(&item, CacheOutcome::Matched(score));
+        coordinator.publish();
+        let recovered = latest.read().expect("recovered snapshot").clone();
+        assert_eq!(recovered.results.len(), 1);
+        assert_eq!(recovered.diagnostics.trace_cache_misses, 1);
+        assert!(recovered.limitations.is_empty());
+        assert_eq!(coordinator.trace_cache.len(), 1);
+
+        coordinator.publish();
+        let reused = latest.read().expect("reused snapshot").clone();
+        assert_eq!(reused.diagnostics.trace_cache_hits, 1);
+        assert_eq!(reused.diagnostics.trace_cache_misses, 0);
+        assert!(reused.limitations.is_empty());
+    }
+
+    #[test]
+    fn changing_result_limit_reveals_the_next_ranked_items_without_restarting_query() {
+        let engine = Engine::new(
+            EngineConfig {
+                result_limit: NonZeroUsize::new(10).expect("non-zero"),
+                ..EngineConfig::default()
+            },
+            StaticExpander::new(),
+        )
+        .expect("engine");
+        let source = engine.create_source("files").expect("source");
+        let batch = (0..30).fold(Batch::new(), |batch, index| {
+            batch.upsert(
+                Item::new(format!("item-{index:03}")).field("title", format!("project-{index:03}")),
+            )
+        });
+        source.apply_batch(batch).expect("ranked candidates");
+        let revision = engine.set_query("project").expect("query");
+        let first = wait_complete(&engine, revision);
+        assert_eq!(first.matched_items(), 30);
+        assert_eq!(first.results().len(), 10);
+
+        engine
+            .set_result_limit(NonZeroUsize::new(20).expect("non-zero"))
+            .expect("expand display");
+        let expanded = engine.latest_snapshot().expect("expanded snapshot");
+        assert_eq!(expanded.query_revision(), revision);
+        assert_eq!(expanded.coverage(), Coverage::Complete);
+        assert!(expanded.sequence() > first.sequence());
+        assert_eq!(expanded.results().len(), 20);
+        assert_eq!(expanded.diagnostics().trace_cache_hits, 10);
+        assert_eq!(expanded.diagnostics().trace_cache_misses, 10);
+        for (before, after) in first.results().iter().zip(expanded.results()) {
+            assert_eq!(before.item_id(), after.item_id());
+            assert_eq!(before.score(), after.score());
+        }
+        assert!(Arc::ptr_eq(
+            &first.0.results[0].evidence,
+            &expanded.0.results[0].evidence
+        ));
+
+        engine
+            .set_result_limit(NonZeroUsize::new(10).expect("non-zero"))
+            .expect("shrink display");
+        let shrunk = engine.latest_snapshot().expect("shrunk snapshot");
+        assert_eq!(shrunk.query_revision(), revision);
+        assert_eq!(shrunk.results().len(), 10);
+        assert_eq!(expanded.results().len(), 20, "old Snapshot is immutable");
+        engine.shutdown().expect("shutdown");
     }
 
     #[test]

@@ -49,7 +49,8 @@ mise exec -- cargo run -p kasane-cli -- \
 
 入力編集には rustyline の Emacs モードを使います。上下キーまたは `Ctrl-P` / `Ctrl-N`
 で候補を移動し、Enter で選択した相対パスを出力します。候補の一致位置は表示する
-相対パス上で強調します。Esc、`Ctrl-C`、空入力での
+相対パス上で強調します。最初は上位20件を取得して10件を表示し、下へ進むと次の候補を
+自動で取得します。11位以降でも、選択中のファイルが新しい候補に残る間は選択を維持します。Esc、`Ctrl-C`、空入力での
 `Ctrl-D` は選択せず終了します。`Ctrl-A` / `Ctrl-E`、`Alt-B` / `Alt-F`、kill、yank、
 undo など、その他の Emacs 風編集も利用できます。
 
@@ -189,8 +190,10 @@ let migemo = RustMigemo::load_with_romaji_table("/path/to/dict", table)?
 
 `Engine`, `Source`, `Snapshot`, `QueryProgram`, Item 本体は内部共有に `Arc` を使います。
 Coordinator が Store の唯一の writer で、worker には不変 Item を共有します。
-全 Item のキャッシュは `Score` だけを保持し、フィールド選択とトレースは Top-K
-確定後に限って再計算します。DP 行バッファは worker ごとに再利用され、公開済み
+全 Item の評価キャッシュは `Score` と制限情報を保持し、表示対象のMatchEvidenceと
+Highlightは候補版・クエリ版ごとに共有して進捗公開で再利用します。`Engine::set_result_limit`
+は評価済み候補を再検索せずに表示上限を変え、追加された候補だけをトレースします。
+DP 行バッファは worker ごとに再利用され、公開済み
 Snapshot と Item revision は後続更新で変更されません。Compiler は展開文字列の一覧を
 保持せず callback から prefix arena へ直接挿入し、Aligner は到達中の状態だけを処理します。
 上限は `EngineConfig::{query_limits,store_limits}` で設定できます。入力は検索用

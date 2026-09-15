@@ -353,7 +353,7 @@ def wait_for(master, deadline, accepts, label, initial=b""):
     raise TimeoutError(f"timed out waiting for {label}; last PTY output: {visible_text(captured)[-500:]!r}")
 
 
-def one_sample(binary, root, file_count, query, target, dictionary, timeout, sample, key_delay, input_mode, start_mode, cli_trace, target_trace, expect_absent, require_overlap):
+def one_sample(binary, root, file_count, query, target, dictionary, timeout, sample, key_delay, input_mode, start_mode, cli_trace, target_trace, expect_absent, require_overlap, navigation_steps):
     command = [str(binary)]
     if dictionary is not None:
         command.extend(["--dictionary", str(dictionary)])
@@ -451,6 +451,26 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
             wait_for(master, time.monotonic() + timeout, search_complete,
                      "discovery and reading queue convergence", observed)
             complete_us = (time.monotonic_ns() - input_started) // 1000
+        navigation_us = None
+        last_down_to_selected_us = None
+        if navigation_steps:
+            navigation_started = time.monotonic_ns()
+            for step in range(1, navigation_steps + 1):
+                expected = f"project-{step:07}-検索.txt"
+                down_started = time.monotonic_ns()
+                os.write(master, b"\x1b[B")
+
+                def selected_visible(text):
+                    segment = latest_prompt_segment(text, query)
+                    if segment is None:
+                        return False
+                    pattern = rf"(?:^|[\r\n])> {re.escape(expected)}(?=[\r\n]|$)"
+                    return re.search(pattern, segment) is not None
+
+                observed = wait_for(master, time.monotonic() + timeout,
+                                    selected_visible, f"selection {step}")
+                last_down_to_selected_us = (time.monotonic_ns() - down_started) // 1000
+            navigation_us = (time.monotonic_ns() - navigation_started) // 1000
         os.write(master, b"\x03")
         exit_deadline = time.monotonic() + timeout
         while time.monotonic() < exit_deadline:
@@ -475,6 +495,9 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
             "input_to_target_pty_us": None if expect_absent else observed_us,
             "last_key_to_target_pty_us": None if expect_absent else last_key_observed_us,
             "input_to_complete_pty_us": complete_us,
+            "navigation_steps": navigation_steps,
+            "navigation_pty_us": navigation_us,
+            "last_down_to_selected_pty_us": last_down_to_selected_us,
             "exit_code": exit_code,
             "cli_child_peak_rss_kib": (
                 child_usage.ru_maxrss // 1024
@@ -535,6 +558,8 @@ def main():
     parser.add_argument("--target-trace", action="store_true", help="also follow the synthetic target by ID; no name is written to the CLI phase trace")
     parser.add_argument("--expect-absent", action="store_true", help="wait for the final no-reading-pending search instead of requiring the target to appear")
     parser.add_argument("--require-overlap", action="store_true", help="assert target discovery, registration, queue, and reading follow the final input; wait for convergence")
+    parser.add_argument("--navigation-steps", type=int, default=0,
+                        help="after convergence, press Down to select the numbered project fixture")
     args = parser.parse_args()
     if args.samples < 1 or args.noise_files < 0 or args.timeout <= 0 or args.key_delay_ms < 0:
         parser.error("samples must be positive, noise-files/key-delay nonnegative, and timeout positive")
@@ -551,6 +576,12 @@ def main():
         parser.error(f"dictionary {dictionary} is missing")
     if args.require_overlap and (dictionary is None or not args.target_trace or args.expect_absent):
         parser.error("--require-overlap needs --dictionary, --target-trace, and a visible target")
+    if (args.navigation_steps < 0
+            or (args.navigation_steps > 0
+                and (not args.expect_absent or args.query != "project"
+                     or args.noise_stems is not None
+                     or args.navigation_steps >= args.noise_files))):
+        parser.error("navigation steps need a project no-target fixture with enough distinct files")
     if platform.system() not in ("Darwin", "Linux") or not hasattr(os, "wait4"):
         parser.error("child peak RSS requires wait4 on Darwin or Linux")
 
@@ -588,6 +619,7 @@ def main():
             "target_trace": args.target_trace,
             "expect_absent": args.expect_absent,
             "require_overlap": args.require_overlap,
+            "navigation_steps": args.navigation_steps,
             "system": platform.system(),
             "machine": platform.machine(),
             "cpu": platform.processor(),
@@ -604,7 +636,7 @@ def main():
         values = []
         child_peak_rss = []
         for sample in range(args.samples):
-            result = one_sample(binary, root, file_count, args.query, args.target, dictionary, args.timeout, sample, args.key_delay_ms / 1000, args.input_mode, args.start_mode, cli_trace, args.target_trace, args.expect_absent, args.require_overlap)
+            result = one_sample(binary, root, file_count, args.query, args.target, dictionary, args.timeout, sample, args.key_delay_ms / 1000, args.input_mode, args.start_mode, cli_trace, args.target_trace, args.expect_absent, args.require_overlap, args.navigation_steps)
             values.append(result["input_to_complete_pty_us"] if args.expect_absent else result["last_key_to_target_pty_us"])
             child_peak_rss.append(result["cli_child_peak_rss_kib"])
             print(json.dumps(result, ensure_ascii=False), flush=True)

@@ -785,6 +785,8 @@ pub struct SearchDiagnostics {
     pub publish_count: usize,
     pub cache_entries: usize,
     pub traced_results: usize,
+    pub trace_cache_hits: usize,
+    pub trace_cache_misses: usize,
     pub query_elapsed: std::time::Duration,
 }
 
@@ -976,9 +978,9 @@ impl SnapshotData {
                 * std::mem::size_of::<(SourceId, RepresentationState)>()
             + self.limitations.capacity() * std::mem::size_of::<Limitation>();
         for result in &self.results {
-            bytes += result.highlights.capacity() * std::mem::size_of::<Highlight>();
-            bytes += result.evidence.capacity() * std::mem::size_of::<MatchEvidence>();
-            for evidence in &result.evidence {
+            bytes += result.highlights.len() * std::mem::size_of::<Highlight>();
+            bytes += result.evidence.len() * std::mem::size_of::<MatchEvidence>();
+            for evidence in result.evidence.iter() {
                 bytes += evidence.reasons.capacity() * std::mem::size_of::<TransformationReason>();
                 bytes += evidence.original_ranges.capacity() * std::mem::size_of::<Range<usize>>();
                 bytes +=
@@ -1009,8 +1011,8 @@ impl SnapshotData {
 pub struct SearchResult {
     pub(crate) item: Arc<crate::store::PreparedItem>,
     pub(crate) score: Score,
-    pub(crate) highlights: Vec<Highlight>,
-    pub(crate) evidence: Vec<MatchEvidence>,
+    pub(crate) highlights: Arc<[Highlight]>,
+    pub(crate) evidence: Arc<[MatchEvidence]>,
 }
 
 impl SearchResult {

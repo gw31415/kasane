@@ -1985,7 +1985,7 @@ fn emit_search_sample(
     let diagnostics = measurement.diagnostics;
     writeln!(
         output,
-        "{{\"schema\":\"{SCHEMA}\",\"type\":\"sample\",\"scenario\":\"search\",\"mode\":\"{mode}\",\"items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"standalone_compile_us\":{},\"submit_call_us\":{},\"initial_snapshot_us\":{},\"first_result_us\":{},\"complete_us\":{},\"final_results\":{},\"item_snapshot_us\":{},\"priority_selection_us\":{},\"priority_items\":{},\"worker_score_sum_us\":{},\"cache_scan_last_us\":{},\"top_k_selection_last_us\":{},\"top_k_trace_last_us\":{},\"publish_build_last_us\":{},\"publish_count\":{},\"cache_entries\":{},\"traced_results\":{},\"query_elapsed_us\":{},\"process_rss_kib\":{rss_kib}}}",
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"sample\",\"scenario\":\"search\",\"mode\":\"{mode}\",\"items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"standalone_compile_us\":{},\"submit_call_us\":{},\"initial_snapshot_us\":{},\"first_result_us\":{},\"complete_us\":{},\"final_results\":{},\"item_snapshot_us\":{},\"priority_selection_us\":{},\"priority_items\":{},\"worker_score_sum_us\":{},\"cache_scan_last_us\":{},\"top_k_selection_last_us\":{},\"top_k_trace_last_us\":{},\"trace_cache_hits_last\":{},\"trace_cache_misses_last\":{},\"publish_build_last_us\":{},\"publish_count\":{},\"cache_entries\":{},\"traced_results\":{},\"query_elapsed_us\":{},\"process_rss_kib\":{rss_kib}}}",
         measurement.standalone_compile_us,
         measurement.submit_call_us,
         measurement.initial_snapshot_us,
@@ -1999,6 +1999,8 @@ fn emit_search_sample(
         diagnostics.cache_scan.as_micros(),
         diagnostics.top_k_selection.as_micros(),
         diagnostics.top_k_trace.as_micros(),
+        diagnostics.trace_cache_hits,
+        diagnostics.trace_cache_misses,
         diagnostics.publish_build.as_micros(),
         diagnostics.publish_count,
         diagnostics.cache_entries,

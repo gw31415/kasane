@@ -32,6 +32,10 @@ evaluation and match counts are maintained incrementally, and Top-K selection
 reads the ordered match set. It no longer represents a scan of every evaluated
 candidate. The match set's structural payload is included in the reported
 cache memory lower bound.
+Since P11, search samples also report `trace_cache_hits_last` and
+`trace_cache_misses_last`. `top_k_trace_last_us` includes both reuse checks and
+new trace work. The trace cache retains only displayed candidates and shares
+their evidence and highlight arrays with the latest Snapshot.
 Publication values describe only the final snapshot, while the publication
 build timing ends before allocating and swapping the Snapshot. The publication
 count spans the query generation. A 1,000-item, one-sample release smoke run
@@ -167,7 +171,16 @@ python3 scripts/bench_cli_pty.py --samples 5 --noise-files 1000
 python3 scripts/bench_cli_pty.py --samples 5 --noise-files 1000 \
   --input-mode paste --query konkai --target 今回.txt \
   --dictionary /path/to/migemo-compact-dict
+python3 scripts/bench_cli_pty.py --noise-files 60 --query project \
+  --target needlemark.txt --expect-absent --navigation-steps 55 --cli-trace
 ```
+
+The navigation fixture sends Down one key at a time after search and reading
+convergence, and waits for each selected project file in the actual PTY output.
+`navigation_pty_us` spans those keys; `last_down_to_selected_pty_us` measures
+the final key. `result_limit_grow` trace events identify additional Engine
+result publications. Use `KASANE_BENCH_TOP_K=10`, `20`, or `50` in independent
+Engine benchmark processes to compare trace and retained Snapshot costs.
 
 `--start-mode immediate` sends input as soon as the prompt appears, while the
 default `ready` waits for source discovery to finish. The harness forces
