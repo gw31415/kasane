@@ -61,6 +61,14 @@ struct IndexedEntry {
     trigrams: BTreeSet<[char; 3]>,
 }
 
+pub(crate) struct PrioritySelection {
+    pub ids: Vec<ItemId>,
+    /// Leading exact, reading, prefix, boundary, and consonant candidates.
+    /// Runtime publishes when this selective group finishes instead of waiting
+    /// for the broader character and n-gram hints that follow it.
+    pub publish_len: usize,
+}
+
 impl CandidateIndex {
     pub(crate) fn new() -> Self {
         Self {
@@ -125,6 +133,10 @@ impl CandidateIndex {
     /// Return a bounded deterministic priority set. The caller must still
     /// schedule every candidate outside this set for complete coverage.
     pub(crate) fn priority_ids(&self, program: &QueryProgram) -> Vec<ItemId> {
+        self.priority_selection(program).ids
+    }
+
+    pub(crate) fn priority_selection(&self, program: &QueryProgram) -> PrioritySelection {
         let mut selected = Vec::new();
         let mut seen = BTreeSet::new();
         let kana_queries = if self.reading_kana.is_empty() {
@@ -203,16 +215,20 @@ impl CandidateIndex {
         }
 
         // Prefixes are useful while the user is still typing. A BTreeMap
-        // range visits only stems near the query prefix.
+        // range visits only stems near the query prefix. One-character input
+        // keeps exact postings but skips broad prefix hints: it is too
+        // ambiguous to justify a second candidate pass before the full scan.
         for term in program.terms() {
-            append_prefix(
-                &self.normalized_stems,
-                term.normalized.as_ref(),
-                &self.slots,
-                &mut selected,
-                &mut seen,
-                PREFIX_STAGE_LIMIT,
-            );
+            if term.normalized.chars().count() >= 2 {
+                append_prefix(
+                    &self.normalized_stems,
+                    term.normalized.as_ref(),
+                    &self.slots,
+                    &mut selected,
+                    &mut seen,
+                    PREFIX_STAGE_LIMIT,
+                );
+            }
         }
         for term in program.terms() {
             if term.normalized.chars().count() >= 2
@@ -233,14 +249,16 @@ impl CandidateIndex {
         }
         for paths in &kana_queries {
             for path in paths {
-                append_prefix(
-                    &self.reading_kana,
-                    path,
-                    &self.slots,
-                    &mut selected,
-                    &mut seen,
-                    READING_PREFIX_STAGE_LIMIT,
-                );
+                if path.chars().count() >= 2 {
+                    append_prefix(
+                        &self.reading_kana,
+                        path,
+                        &self.slots,
+                        &mut selected,
+                        &mut seen,
+                        READING_PREFIX_STAGE_LIMIT,
+                    );
+                }
             }
         }
 
@@ -279,30 +297,38 @@ impl CandidateIndex {
             }
         }
 
+        let publish_len = selected.len();
+
         // Every nonempty graph path needs its first character somewhere in
         // the matching value. Prefer less common root characters, which also
         // lets dictionary-expanded Japanese paths reach the first batch.
         // This is a priority hint only: the full complement handles edits,
         // derived representations, and paths not represented by this hint.
-        let mut root_characters = BTreeSet::new();
-        for term in program.terms() {
-            root_characters.extend(term.graph.outgoing(0).iter().map(|edge| edge.ch));
-        }
-        let mut postings: Vec<_> = root_characters
-            .into_iter()
-            .filter_map(|ch| self.characters.get(&ch).map(|ids| (ids.len(), ch, ids)))
-            .collect();
-        postings.sort_unstable_by_key(|(count, ch, _)| (*count, *ch));
-        for (_, _, ids) in postings {
-            append(
-                ids,
-                &self.slots,
-                &mut selected,
-                &mut seen,
-                CHARACTER_STAGE_LIMIT,
-            );
-            if selected.len() == CHARACTER_STAGE_LIMIT {
-                break;
+        if program
+            .terms()
+            .iter()
+            .any(|term| term.normalized.chars().count() >= 2)
+        {
+            let mut root_characters = BTreeSet::new();
+            for term in program.terms() {
+                root_characters.extend(term.graph.outgoing(0).iter().map(|edge| edge.ch));
+            }
+            let mut postings: Vec<_> = root_characters
+                .into_iter()
+                .filter_map(|ch| self.characters.get(&ch).map(|ids| (ids.len(), ch, ids)))
+                .collect();
+            postings.sort_unstable_by_key(|(count, ch, _)| (*count, *ch));
+            for (_, _, ids) in postings {
+                append(
+                    ids,
+                    &self.slots,
+                    &mut selected,
+                    &mut seen,
+                    CHARACTER_STAGE_LIMIT,
+                );
+                if selected.len() == CHARACTER_STAGE_LIMIT {
+                    break;
+                }
             }
         }
 
@@ -345,7 +371,10 @@ impl CandidateIndex {
                 append(ids, &self.slots, &mut selected, &mut seen, PRIORITY_LIMIT);
             }
         }
-        selected
+        PrioritySelection {
+            ids: selected,
+            publish_len,
+        }
     }
 
     fn insert(&mut self, item: &Arc<PreparedItem>) {
@@ -763,11 +792,21 @@ mod tests {
     #[test]
     fn short_prefix_and_boundary_acronym_have_first_stage_recall() {
         let (_, _, _, index) = fixture([
+            Item::new("one-exact").field("stem", "a"),
             Item::new("short").field("stem", "alpha"),
             Item::new("decoy").field("title", "another ordinary phrase"),
             Item::new("acronym").field("title", "A Big Component"),
         ]);
         let compiler = QueryCompiler::new(StaticExpander::new());
+        let one = compiler.compile("a").expect("one-character query");
+        assert_eq!(
+            index
+                .priority_ids(&one)
+                .iter()
+                .filter_map(ItemId::key_utf8)
+                .collect::<Vec<_>>(),
+            vec!["one-exact"]
+        );
         let short = compiler.compile("al").expect("short query");
         assert_eq!(candidate_recall_at(&index, &short, &["short"], 20), (1, 1));
         let acronym = compiler.compile("abc").expect("acronym query");
@@ -815,7 +854,9 @@ mod tests {
         ));
         let full = compiler.compile("konkai").expect("romaji query");
         let short = compiler.compile("ko").expect("short romaji prefix");
+        let one_romaji = compiler.compile("k").expect("one romaji character");
         let kana = compiler.compile("こん").expect("kana prefix");
+        let one_kana = compiler.compile("こ").expect("one kana character");
         assert_eq!(
             index.reading_kana.get("こんかい").map(BTreeSet::len),
             Some(1)
@@ -827,6 +868,14 @@ mod tests {
         for query in [&full, &short, &kana] {
             assert_eq!(index.priority_ids(query)[0].key_utf8(), Some("reading"));
             assert_eq!(candidate_recall_at(&index, query, &["reading"], 20), (1, 1));
+        }
+        for query in [&one_romaji, &one_kana] {
+            assert!(
+                index
+                    .priority_ids(query)
+                    .iter()
+                    .all(|id| id.key_utf8() != Some("reading"))
+            );
         }
 
         let changed = store

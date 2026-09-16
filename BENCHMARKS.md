@@ -780,3 +780,48 @@ general slowdown, but it does not justify product activation. `RomajiTable`
 therefore leaves this cache disabled by default. The benchmark does not measure
 real compact-dictionary traversal, large-corpus candidate scoring, terminal
 frame completion, or population false-positive rates.
+
+## Short reading-prefix priority
+
+`crates/engine-cli/benches/reading_priority.rs` compares the full-scan engine
+with the indexed engine on short literal, kana, romaji-reading, homophone,
+one-character, no-answer, and mixed-script tasks. It uses the CLI's real
+Lindera/IPADIC provider and asserts that every complete result list is identical
+across samples and modes. Run each mode in a separate process:
+
+```sh
+KASANE_READING_PRIORITY_SAMPLES=100 \
+KASANE_READING_PRIORITY_NOISE_PER_PREFIX=1200 \
+KASANE_READING_PRIORITY_MODES=full \
+  cargo bench -p kasane-cli --bench reading_priority
+KASANE_READING_PRIORITY_SAMPLES=100 \
+KASANE_READING_PRIORITY_NOISE_PER_PREFIX=1200 \
+KASANE_READING_PRIORITY_MODES=indexed \
+  cargo bench -p kasane-cli --bench reading_priority
+```
+
+The 2026-09-16 local release run used 2,410 candidates and provider
+`lindera-6.0.0-ipadic-6.0.0-kana-romaji-fields-v7`. Times below are p50/p95
+microseconds from query submission to the coordinator-recorded first Snapshot
+containing the labelled target, followed by the complete Snapshot:
+
+| task | full first | indexed first | full complete | indexed complete |
+| --- | ---: | ---: | ---: | ---: |
+| `ko` reading prefix | 854/872 | 126/246 | 881/891 | 1,053/1,291 |
+| `こん` reading prefix | 878/915 | 27/39 | 955/964 | 948/1,056 |
+| `kouen` homophones | 1,007/1,034 | 120/250 | 1,079/1,102 | 1,174/1,388 |
+| exact English `go` | 878/896 | 28/49 | 955/964 | 950/1,054 |
+| mixed `toukyouCT` | 1,044/1,070 | 128/267 | 1,099/1,165 | 1,257/1,495 |
+
+Every required target retained Recall@10 of 1.0, and exact literal `go` stayed
+at rank zero in every sample. `qx` remained empty. A one-letter `k` deliberately
+does not promote reading prefixes; its target did not enter the final top 50 in
+either mode. The `go` task labels only the exact English item as relevant, so
+three Japanese reading results below it produce a 75% task-specific false-result
+rate in both modes. This is an ambiguity measurement for that strict intent,
+not a population false-positive estimate. The indexed path improves first-target
+latency by publishing its selective priority group as soon as that group
+finishes. It can increase complete time because the early Snapshot and index
+work are additional; broad character and n-gram hints remain ahead of the full
+scan but do not hold this publication barrier. The benchmark excludes terminal
+rendering, filesystem discovery, and representation-enrichment delay.

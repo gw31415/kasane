@@ -1203,6 +1203,7 @@ enum WorkerJob {
         profile: Arc<SearchProfile>,
         result_batch: NonZeroUsize,
         skip_ids: Option<Arc<std::collections::BTreeSet<ItemId>>>,
+        priority: bool,
     },
     SearchChunks {
         query_revision: QueryRevision,
@@ -1213,6 +1214,7 @@ enum WorkerJob {
         profile: Arc<SearchProfile>,
         result_batch: NonZeroUsize,
         skip_ids: Option<Arc<std::collections::BTreeSet<ItemId>>>,
+        priority: bool,
     },
 }
 
@@ -1232,10 +1234,12 @@ enum WorkerEvent {
     Done {
         query_revision: QueryRevision,
         dictionary_generation: u64,
+        priority: bool,
     },
     Failed {
         query_revision: QueryRevision,
         dictionary_generation: u64,
+        priority: bool,
         detail: String,
     },
 }
@@ -1252,6 +1256,7 @@ struct ActiveSearch {
     program: QueryProgram,
     token: Arc<SearchToken>,
     pending_jobs: usize,
+    pending_priority_jobs: usize,
     query_limitations: Vec<Limitation>,
     priority_snapshot_revision: StoreRevision,
     published_progress: bool,
@@ -2279,6 +2284,7 @@ impl Coordinator {
             program,
             token,
             pending_jobs: 0,
+            pending_priority_jobs: 0,
             query_limitations,
             priority_snapshot_revision: self.store.revision(),
             published_progress: false,
@@ -2539,8 +2545,8 @@ impl Coordinator {
             return;
         };
         let priority_started = Instant::now();
-        let priority_ids = index.priority_ids(&active.program);
-        if priority_ids.is_empty() {
+        let priority_selection = index.priority_selection(&active.program);
+        if priority_selection.ids.is_empty() {
             if let Some(active) = &mut self.active {
                 active.diagnostics.priority_selection = priority_started.elapsed();
             }
@@ -2548,25 +2554,40 @@ impl Coordinator {
             return;
         }
 
-        // Schedule exact/prefix/rare-character hints first. Even if an index
-        // posting were stale, only live prepared items enter the job. Every
-        // remaining item is then searched under the same query generation.
+        // Exact, reading, prefix, boundary, and consonant hints form a small
+        // publication barrier. Broader character and n-gram hints stay ahead
+        // of the complete scan but do not delay that selective Snapshot.
+        // Even if a posting were stale, only live prepared items enter a job.
         let mut selected = std::collections::BTreeSet::new();
-        let mut priority = Vec::with_capacity(priority_ids.len());
-        for id in priority_ids {
+        let mut publish_priority = Vec::with_capacity(priority_selection.publish_len);
+        let mut remaining_priority = Vec::with_capacity(
+            priority_selection
+                .ids
+                .len()
+                .saturating_sub(priority_selection.publish_len),
+        );
+        for (position, id) in priority_selection.ids.into_iter().enumerate() {
             if let Some(item) = self.store.get(&id) {
                 selected.insert(id);
-                priority.push(Arc::clone(item));
+                if position < priority_selection.publish_len {
+                    publish_priority.push(Arc::clone(item));
+                } else {
+                    remaining_priority.push(Arc::clone(item));
+                }
             }
         }
-        let priority: Arc<[Arc<PreparedItem>]> = Arc::from(priority);
-        let priority_len = priority.len();
+        let publish_priority: Arc<[Arc<PreparedItem>]> = Arc::from(publish_priority);
+        let remaining_priority: Arc<[Arc<PreparedItem>]> = Arc::from(remaining_priority);
+        let publish_priority_len = publish_priority.len();
+        let remaining_priority_len = remaining_priority.len();
+        let priority_len = publish_priority_len + remaining_priority_len;
         let full_len = items.len;
         if let Some(active) = &mut self.active {
             active.diagnostics.priority_selection = priority_started.elapsed();
             active.diagnostics.priority_items = priority_len;
         }
-        self.schedule(priority, 0..priority_len);
+        self.schedule_priority(publish_priority, 0..publish_priority_len);
+        self.schedule(remaining_priority, 0..remaining_priority_len);
         let watched_priority_revision = self.watched_candidate.as_ref().and_then(|target| {
             selected
                 .contains(target)
@@ -2612,6 +2633,7 @@ impl Coordinator {
                 profile: Arc::clone(&self.profile),
                 result_batch: self.config.snapshot_batch,
                 skip_ids: skip_ids.clone(),
+                priority: false,
             };
             self.job_backlog.push_back(job);
             active.pending_jobs += 1;
@@ -2619,7 +2641,15 @@ impl Coordinator {
     }
 
     fn schedule(&mut self, items: Arc<[Arc<PreparedItem>]>, full_range: std::ops::Range<usize>) {
-        self.schedule_skipping(items, full_range, None);
+        self.schedule_skipping(items, full_range, None, false);
+    }
+
+    fn schedule_priority(
+        &mut self,
+        items: Arc<[Arc<PreparedItem>]>,
+        full_range: std::ops::Range<usize>,
+    ) {
+        self.schedule_skipping(items, full_range, None, true);
     }
 
     fn schedule_skipping(
@@ -2627,6 +2657,7 @@ impl Coordinator {
         items: Arc<[Arc<PreparedItem>]>,
         full_range: std::ops::Range<usize>,
         skip_ids: Option<Arc<std::collections::BTreeSet<ItemId>>>,
+        priority: bool,
     ) {
         if full_range.is_empty() {
             return;
@@ -2648,9 +2679,11 @@ impl Coordinator {
                 profile: Arc::clone(&self.profile),
                 result_batch: self.config.snapshot_batch,
                 skip_ids: skip_ids.clone(),
+                priority,
             };
             self.job_backlog.push_back(job);
             active.pending_jobs += 1;
+            active.pending_priority_jobs += usize::from(priority);
         }
     }
 
@@ -2737,6 +2770,7 @@ impl Coordinator {
             WorkerEvent::Done {
                 query_revision,
                 dictionary_generation,
+                priority,
             } => {
                 let Some(active) = &mut self.active else {
                     return;
@@ -2747,13 +2781,20 @@ impl Coordinator {
                     return;
                 }
                 active.pending_jobs = active.pending_jobs.saturating_sub(1);
-                if active.pending_jobs == 0 {
+                let priority_complete = if priority {
+                    active.pending_priority_jobs = active.pending_priority_jobs.saturating_sub(1);
+                    active.pending_priority_jobs == 0
+                } else {
+                    false
+                };
+                if priority_complete || active.pending_jobs == 0 {
                     self.publish();
                 }
             }
             WorkerEvent::Failed {
                 query_revision,
                 dictionary_generation,
+                priority,
                 detail,
             } => {
                 let Some(active) = &mut self.active else {
@@ -2765,6 +2806,9 @@ impl Coordinator {
                     return;
                 }
                 active.pending_jobs = active.pending_jobs.saturating_sub(1);
+                if priority {
+                    active.pending_priority_jobs = active.pending_priority_jobs.saturating_sub(1);
+                }
                 let limitation = Limitation::ResourceLimit { detail };
                 if !active.query_limitations.contains(&limitation) {
                     active.query_limitations.push(limitation);
@@ -2990,6 +3034,7 @@ struct WorkerSearch<'a> {
     profile: &'a SearchProfile,
     result_batch: NonZeroUsize,
     skip_ids: Option<&'a BTreeSet<ItemId>>,
+    priority: bool,
 }
 
 /// Returns `Ok(true)` after a scoring panic and `Err(())` if the event
@@ -3033,6 +3078,7 @@ fn evaluate_item_group(
                 let _ = events.send(WorkerEvent::Failed {
                     query_revision: search.query_revision,
                     dictionary_generation,
+                    priority: search.priority,
                     detail: "search worker panicked while evaluating an item".to_owned(),
                 });
                 return Ok(true);
@@ -3086,45 +3132,49 @@ fn worker_loop(
 
     let mut scratch = ScoreScratch::default();
     while let Ok(job) = jobs.recv() {
-        let (query_revision, program, job_items, token, profile, result_batch, skip_ids) = match job
-        {
-            WorkerJob::Search {
-                query_revision,
-                program,
-                items,
-                range,
-                token,
-                profile,
-                result_batch,
-                skip_ids,
-            } => (
-                query_revision,
-                program,
-                JobItems::Flat(items, range),
-                token,
-                profile,
-                result_batch,
-                skip_ids,
-            ),
-            WorkerJob::SearchChunks {
-                query_revision,
-                program,
-                chunks,
-                range,
-                token,
-                profile,
-                result_batch,
-                skip_ids,
-            } => (
-                query_revision,
-                program,
-                JobItems::Chunks(chunks, range),
-                token,
-                profile,
-                result_batch,
-                skip_ids,
-            ),
-        };
+        let (query_revision, program, job_items, token, profile, result_batch, skip_ids, priority) =
+            match job {
+                WorkerJob::Search {
+                    query_revision,
+                    program,
+                    items,
+                    range,
+                    token,
+                    profile,
+                    result_batch,
+                    skip_ids,
+                    priority,
+                } => (
+                    query_revision,
+                    program,
+                    JobItems::Flat(items, range),
+                    token,
+                    profile,
+                    result_batch,
+                    skip_ids,
+                    priority,
+                ),
+                WorkerJob::SearchChunks {
+                    query_revision,
+                    program,
+                    chunks,
+                    range,
+                    token,
+                    profile,
+                    result_batch,
+                    skip_ids,
+                    priority,
+                } => (
+                    query_revision,
+                    program,
+                    JobItems::Chunks(chunks, range),
+                    token,
+                    profile,
+                    result_batch,
+                    skip_ids,
+                    priority,
+                ),
+            };
         let search = WorkerSearch {
             query_revision,
             program: &program,
@@ -3132,6 +3182,7 @@ fn worker_loop(
             profile: &profile,
             result_batch,
             skip_ids: skip_ids.as_deref(),
+            priority,
         };
         let failed = match job_items {
             JobItems::Flat(items, range) => {
@@ -3168,6 +3219,7 @@ fn worker_loop(
             .send(WorkerEvent::Done {
                 query_revision,
                 dictionary_generation: program.dictionary_generation(),
+                priority,
             })
             .is_err()
         {
@@ -4171,7 +4223,7 @@ mod tests {
     }
 
     #[test]
-    fn indexed_priority_batch_arrives_before_the_complete_scan() {
+    fn indexed_priority_completion_publishes_before_the_complete_scan() {
         let (_commands_tx, commands_rx) = bounded(1);
         let (_controls_tx, controls_rx) = bounded(1);
         let latest = Arc::new(RwLock::new(Arc::new(SnapshotData {
@@ -4273,6 +4325,7 @@ mod tests {
         let WorkerJob::Search {
             items: priority_items,
             range: priority_range,
+            priority: is_priority,
             ..
         } = coordinator.job_backlog.front().expect("priority job")
         else {
@@ -4282,10 +4335,25 @@ mod tests {
             priority_items[priority_range.start].id.key_utf8(),
             Some("z")
         );
+        assert!(*is_priority);
+        assert_eq!(
+            coordinator
+                .active
+                .as_ref()
+                .expect("active")
+                .pending_priority_jobs,
+            1
+        );
 
-        // The first priority item can be published while the complement is
-        // still unevaluated. Use its actual ranking score so the normal
-        // Top-K trace path is exercised.
+        // Simulate an earlier progress publication from a different fragment.
+        // The priority result is accepted inside the 16 ms interval, then its
+        // job completion must force the complete priority set to a Snapshot.
+        {
+            let active = coordinator.active.as_mut().expect("active");
+            active.published_progress = true;
+            active.next_progress_items = usize::MAX;
+        }
+        coordinator.last_publish = Instant::now();
         let priority_item = Arc::clone(&priority_items[priority_range.start]);
         let mut scratch = ScoreScratch::default();
         let score = score_item_cancellable(
@@ -4312,6 +4380,12 @@ mod tests {
                 result: Ok(Some(score)),
             }],
             score_elapsed: Duration::ZERO,
+        });
+        assert!(latest.read().expect("snapshot lock").results.is_empty());
+        coordinator.handle_event(WorkerEvent::Done {
+            query_revision: revision,
+            dictionary_generation: generation,
+            priority: true,
         });
         let first = latest.read().expect("snapshot lock");
         assert_eq!(first.results[0].item_id().key_utf8(), Some("z"));
