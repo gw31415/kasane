@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::model::{InterpretationKind, TransformationReason};
-use crate::romaji::{RomajiScratch, RomajiTable};
+use crate::romaji::{RomajiScratch, RomajiTable, ime_romaji_byte_at};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expansion<'a> {
@@ -146,6 +146,7 @@ impl JapaneseExpander for LiteralOnly {
 #[derive(Debug, Clone)]
 pub struct RomanKanaExpander {
     table: RomajiTable,
+    reading_variants: ReadingVariants,
 }
 
 impl Default for RomanKanaExpander {
@@ -159,12 +160,22 @@ impl RomanKanaExpander {
     pub fn standard() -> Self {
         Self {
             table: RomajiTable::standard(),
+            reading_variants: ReadingVariants::COMMON.max_omitted_long_vowels(2),
         }
     }
 
     #[must_use]
     pub fn with_table(table: RomajiTable) -> Self {
-        Self { table }
+        Self {
+            table,
+            reading_variants: ReadingVariants::COMMON.max_omitted_long_vowels(2),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_reading_variants(mut self, variants: ReadingVariants) -> Self {
+        self.reading_variants = variants;
+        self
     }
 }
 
@@ -177,29 +188,43 @@ impl JapaneseExpander for RomanKanaExpander {
         if term.len() < 3 {
             return Ok(());
         }
-        if !term.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        if !term.char_indices().all(|(position, ch)| {
+            ch.is_ascii_alphabetic()
+                || (ch == '\'' && crate::romaji::ime_n_apostrophe_at(term.as_bytes(), position))
+                || is_marked_long_vowel(ch)
+        }) {
             visit_mixed_roman_kana(&self.table, term, emit)?;
             return Ok(());
         }
-        let lower = if term.bytes().all(|byte| byte.is_ascii_lowercase()) {
+        let lower = if !term.chars().any(char::is_uppercase) {
             Cow::Borrowed(term)
         } else {
-            Cow::Owned(term.to_ascii_lowercase())
+            Cow::Owned(term.to_lowercase())
         };
-        self.table
-            .visit_exact(&lower, &mut RomajiScratch::default(), &mut |reading| {
-                if reading
-                    .chars()
-                    .all(|ch| matches!(ch as u32, 0x3041..=0x3096 | 0x30FC))
-                {
-                    Ok::<_, ExpansionError>(emit(Expansion::borrowed(
-                        reading,
-                        InterpretationKind::Kana,
-                    )))
-                } else {
-                    Ok(true)
-                }
+        let variants = standalone_bounded_variants(&lower, self.reading_variants);
+        let mut spelling = String::with_capacity(lower.len());
+        let mut scratch = RomajiScratch::default();
+        let flow =
+            variants.visit_spellings(&lower, &mut spelling, &mut |spelling, cost, variant| {
+                self.table
+                    .visit_exact(spelling, &mut scratch, &mut |reading| {
+                        if reading
+                            .chars()
+                            .all(|ch| matches!(ch as u32, 0x3041..=0x3096 | 0x30FC))
+                        {
+                            Ok::<_, ExpansionError>(emit(apply_reading_variant(
+                                Expansion::borrowed(reading, InterpretationKind::Kana),
+                                cost,
+                                variant,
+                            )))
+                        } else {
+                            Ok(true)
+                        }
+                    })
             })?;
+        if flow == SpellingFlow::LimitReached {
+            return Err(spelling_limit_error(variants));
+        }
         Ok(())
     }
 
@@ -208,12 +233,112 @@ impl JapaneseExpander for RomanKanaExpander {
     }
 
     fn generation(&self) -> u64 {
-        1
+        2
     }
 
     fn retained_payload_bytes(&self) -> Option<usize> {
-        Some(self.table.retained_payload_bytes())
+        Some(self.table.retained_payload_bytes() + std::mem::size_of::<ReadingVariants>())
     }
+}
+
+fn is_marked_long_vowel(ch: char) -> bool {
+    matches!(
+        ch,
+        'ā' | 'â'
+            | 'ī'
+            | 'î'
+            | 'ū'
+            | 'û'
+            | 'ē'
+            | 'ê'
+            | 'ō'
+            | 'ô'
+            | 'Ā'
+            | 'Â'
+            | 'Ī'
+            | 'Î'
+            | 'Ū'
+            | 'Û'
+            | 'Ē'
+            | 'Ê'
+            | 'Ō'
+            | 'Ô'
+    )
+}
+
+/// Keep the exact IME path available even for vowel-rich Latin names. Optional
+/// paths are limited to two omissions and a finite spelling count before any
+/// expansion is emitted, so one search cannot fail after publishing a partial
+/// set of alternatives.
+fn standalone_bounded_variants(term: &str, configured: ReadingVariants) -> ReadingVariants {
+    let chars = term.chars().count();
+    if chars > 64 {
+        return ReadingVariants::NONE;
+    }
+    let allow_short_omission = chars >= 5 && has_palatalized_ime_syllable(term);
+    let configured = if chars < 7 && !allow_short_omission {
+        configured.omitted_long_vowels(false)
+    } else {
+        configured
+    };
+    for omissions in (0..=configured.max_omitted_long_vowels.min(2)).rev() {
+        let candidate = configured.max_omitted_long_vowels(omissions);
+        if spelling_variant_bound(term, candidate) <= candidate.max_generated_spellings {
+            return candidate;
+        }
+    }
+    ReadingVariants::NONE
+}
+
+fn has_palatalized_ime_syllable(term: &str) -> bool {
+    term.as_bytes().windows(3).any(|window| {
+        matches!(
+            window[0],
+            b'k' | b'g'
+                | b's'
+                | b'z'
+                | b't'
+                | b'd'
+                | b'n'
+                | b'h'
+                | b'b'
+                | b'p'
+                | b'm'
+                | b'r'
+                | b'f'
+        ) && window[1] == b'y'
+            && matches!(window[2], b'a' | b'u' | b'o')
+    })
+}
+
+fn spelling_variant_bound(term: &str, variants: ReadingVariants) -> usize {
+    if !variants.omitted_long_vowels && !variants.marked_long_vowels {
+        return 0;
+    }
+    let limit = variants.max_generated_spellings.saturating_add(1);
+    let mut counts = [1usize, 0, 0];
+    for (position, ch) in term.char_indices() {
+        if variants.marked_long_vowels
+            && let Some(spellings) = marked_long_vowel_spellings(ch)
+        {
+            for count in &mut counts {
+                *count = count.saturating_mul(spellings.len()).min(limit);
+            }
+            continue;
+        }
+        let mut next = counts;
+        if variants.omitted_long_vowels {
+            let end = position + ch.len_utf8();
+            let choices = omitted_long_vowel_extensions(term, position, end, ch).len();
+            for omitted in 0..variants.max_omitted_long_vowels.min(2) {
+                next[omitted + 1] = next[omitted + 1]
+                    .saturating_add(counts[omitted].saturating_mul(choices))
+                    .min(limit);
+            }
+        }
+        counts = next;
+    }
+    counts.into_iter().fold(0usize, usize::saturating_add)
 }
 
 const MAX_MIXED_ROMAN_SEGMENT_VARIANTS: usize = 256;
@@ -224,8 +349,8 @@ const MAX_MIXED_ROMAN_PATHS: usize = 4_096;
 fn mixed_kana_segments<'a>(table: &'a RomajiTable, term: &'a str) -> Option<Vec<Vec<&'a str>>> {
     if !term.chars().any(is_han)
         || term
-            .chars()
-            .any(|ch| ch.is_ascii() && !ch.is_ascii_alphabetic())
+            .char_indices()
+            .any(|(position, ch)| ch.is_ascii() && !ime_romaji_byte_at(term.as_bytes(), position))
     {
         return None;
     }
@@ -233,9 +358,9 @@ fn mixed_kana_segments<'a>(table: &'a RomajiTable, term: &'a str) -> Option<Vec<
     let mut converted = 0usize;
     let mut offset = 0usize;
     while offset < term.len() {
-        let ascii = term.as_bytes()[offset].is_ascii_alphabetic();
+        let ascii = ime_romaji_byte_at(term.as_bytes(), offset);
         let start = offset;
-        while offset < term.len() && term.as_bytes()[offset].is_ascii_alphabetic() == ascii {
+        while offset < term.len() && ime_romaji_byte_at(term.as_bytes(), offset) == ascii {
             let ch = term[offset..]
                 .chars()
                 .next()
@@ -343,12 +468,77 @@ mod mixed_input_tests {
     }
 
     #[test]
+    fn ime_n_apostrophe_keeps_a_distinct_kana_path_in_pure_and_mixed_input() {
+        let expander = RomanKanaExpander::standard();
+        assert_eq!(expansions(&expander, "kan'i"), vec!["かんい"]);
+        assert_eq!(expansions(&expander, "kani"), vec!["かに"]);
+        assert_eq!(expansions(&expander, "今回kan'i"), vec!["今回かんい"]);
+        assert!(expansions(&expander, "kan't").is_empty());
+    }
+
+    #[test]
+    fn standalone_long_vowel_path_is_weighted_and_short_keys_stay_exact() {
+        let expander = RomanKanaExpander::standard();
+        for (query, expected_cost, reading) in [
+            ("syokaki", 5, "しょうかき"),
+            ("syoukaki", 0, "しょうかき"),
+            ("tokyo", 10, "とうきょう"),
+            ("tōkyō", 0, "とうきょう"),
+        ] {
+            let mut readings = Vec::new();
+            expander
+                .expand(query, &mut |value| {
+                    if value.text() == reading {
+                        readings.push((value.cost(), value.transformation_reason()));
+                    }
+                    true
+                })
+                .expect("standalone long vowel");
+            let reason =
+                (expected_cost > 0 || query == "tōkyō").then_some(TransformationReason::LongVowel);
+            assert!(
+                readings.contains(&(expected_cost, reason)),
+                "{query}: {readings:?}"
+            );
+        }
+        assert_eq!(expansions(&expander, "kan'i"), vec!["かんい"]);
+        assert_eq!(expansions(&expander, "kani"), vec!["かに"]);
+        let exact_only = expander.with_reading_variants(ReadingVariants::NONE);
+        assert!(
+            !expansions(&exact_only, "syokaki")
+                .iter()
+                .any(|reading| reading == "しょうかき")
+        );
+    }
+
+    #[test]
+    fn vowel_rich_literal_still_compiles_with_a_bounded_optional_route() {
+        let term = "oto".repeat(20);
+        let expander = RomanKanaExpander::standard();
+        let mut generated = 0usize;
+        let direct_reading = "おと".repeat(20);
+        let mut direct = false;
+        expander
+            .expand(&term, &mut |value| {
+                generated += 1;
+                direct |= value.text() == direct_reading;
+                true
+            })
+            .expect("bounded alternatives must keep direct conversion");
+        assert!(direct);
+        assert!(generated <= ReadingVariants::COMMON.max_generated_spellings);
+        crate::query::QueryCompiler::new(expander)
+            .compile(&term)
+            .expect("long vowel-rich literal query");
+    }
+
+    #[test]
     fn ambiguous_custom_rules_hit_an_explicit_budget_before_path_enumeration() {
         let table = RomajiTableBuilder::empty()
             .add("x", ["あ", "い"])
             .build()
             .expect("two-reading custom rule");
-        let expander = RomanKanaExpander { table };
+        let expander = RomanKanaExpander::with_table(table);
         let error = expander
             .expand("xxxxxxx今xxxxxxx", &mut |_| true)
             .expect_err("the shared-path trial needs an explicit current budget");
@@ -449,6 +639,281 @@ impl JapaneseExpander for StaticExpander {
     }
 }
 
+/// Controls optional spelling variants before romaji conversion.
+///
+/// This is deliberately an in-memory value. Persisting user preferences is
+/// the responsibility of the embedding application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadingVariants {
+    omitted_long_vowels: bool,
+    marked_long_vowels: bool,
+    max_omitted_long_vowels: usize,
+    max_generated_spellings: usize,
+}
+
+impl ReadingVariants {
+    const DEFAULT_MAX_GENERATED_SPELLINGS: usize = 256;
+    const OMITTED_LONG_VOWEL_COST: u32 = 5;
+
+    pub const NONE: Self = Self {
+        omitted_long_vowels: false,
+        marked_long_vowels: false,
+        max_omitted_long_vowels: 0,
+        max_generated_spellings: 0,
+    };
+
+    pub const COMMON: Self = Self {
+        omitted_long_vowels: true,
+        marked_long_vowels: true,
+        max_omitted_long_vowels: usize::MAX,
+        max_generated_spellings: Self::DEFAULT_MAX_GENERATED_SPELLINGS,
+    };
+
+    #[must_use]
+    pub const fn omitted_long_vowels(mut self, enabled: bool) -> Self {
+        self.omitted_long_vowels = enabled;
+        if enabled && self.max_generated_spellings == 0 {
+            self.max_generated_spellings = Self::DEFAULT_MAX_GENERATED_SPELLINGS;
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn marked_long_vowels(mut self, enabled: bool) -> Self {
+        self.marked_long_vowels = enabled;
+        if enabled && self.max_generated_spellings == 0 {
+            self.max_generated_spellings = Self::DEFAULT_MAX_GENERATED_SPELLINGS;
+        }
+        self
+    }
+
+    /// Caps the number of omitted letters in one spelling. Explicitly
+    /// written macrons and circumflexes do not consume this budget.
+    #[must_use]
+    pub const fn max_omitted_long_vowels(mut self, limit: usize) -> Self {
+        self.max_omitted_long_vowels = limit;
+        self
+    }
+
+    /// Bounds optional spelling candidates independently from the query
+    /// expansion budget. The original spelling is not counted. Expansion
+    /// fails explicitly rather than silently truncating when this limit is
+    /// exceeded.
+    #[must_use]
+    pub const fn max_generated_spellings(mut self, limit: usize) -> Self {
+        self.max_generated_spellings = limit;
+        self
+    }
+
+    fn visit_spellings<E>(
+        self,
+        term: &str,
+        buffer: &mut String,
+        visit: &mut impl FnMut(&str, u32, bool) -> Result<bool, E>,
+    ) -> Result<SpellingFlow, E> {
+        if !visit(term, 0, false)? {
+            return Ok(SpellingFlow::VisitorStopped);
+        }
+        if !self.omitted_long_vowels && !self.marked_long_vowels {
+            return Ok(SpellingFlow::Continue);
+        }
+        buffer.clear();
+        buffer.reserve(term.len().saturating_mul(2));
+        let mut generated = 0usize;
+        visit_long_vowel_variants(
+            term,
+            0,
+            SpellingPath::default(),
+            self,
+            buffer,
+            &mut generated,
+            visit,
+        )
+    }
+}
+
+impl Default for ReadingVariants {
+    fn default() -> Self {
+        Self::COMMON
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpellingFlow {
+    Continue,
+    LimitReached,
+    VisitorStopped,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SpellingPath {
+    extended: bool,
+    cost: u32,
+    omitted: usize,
+}
+
+impl SpellingPath {
+    fn extend(self, additional_cost: u32, omitted: bool) -> Self {
+        Self {
+            extended: true,
+            cost: self.cost.saturating_add(additional_cost),
+            omitted: self.omitted + usize::from(omitted),
+        }
+    }
+}
+
+fn apply_reading_variant<'a>(expansion: Expansion<'a>, cost: u32, variant: bool) -> Expansion<'a> {
+    let combined_cost = expansion.cost().saturating_add(cost);
+    let expansion = expansion.additional_cost(combined_cost);
+    if variant {
+        expansion.reason(TransformationReason::LongVowel)
+    } else {
+        expansion
+    }
+}
+
+fn spelling_limit_error(variants: ReadingVariants) -> ExpansionError {
+    ExpansionError::new(format!(
+        "long-vowel spelling generation exceeded its limit of {} candidates",
+        variants.max_generated_spellings
+    ))
+}
+
+fn visit_long_vowel_variants<E>(
+    input: &str,
+    position: usize,
+    path: SpellingPath,
+    variants: ReadingVariants,
+    buffer: &mut String,
+    generated: &mut usize,
+    visit: &mut impl FnMut(&str, u32, bool) -> Result<bool, E>,
+) -> Result<SpellingFlow, E> {
+    if position == input.len() {
+        if !path.extended {
+            return Ok(SpellingFlow::Continue);
+        }
+        if *generated >= variants.max_generated_spellings {
+            return Ok(SpellingFlow::LimitReached);
+        }
+        *generated += 1;
+        return Ok(if visit(buffer, path.cost, true)? {
+            SpellingFlow::Continue
+        } else {
+            SpellingFlow::VisitorStopped
+        });
+    }
+
+    let ch = input[position..]
+        .chars()
+        .next()
+        .expect("position is before input end");
+    let next_position = position + ch.len_utf8();
+    if variants.marked_long_vowels
+        && let Some(spellings) = marked_long_vowel_spellings(ch)
+    {
+        for spelling in spellings {
+            let previous_len = buffer.len();
+            buffer.push_str(spelling);
+            let flow = visit_long_vowel_variants(
+                input,
+                next_position,
+                path.extend(0, false),
+                variants,
+                buffer,
+                generated,
+                visit,
+            )?;
+            if flow != SpellingFlow::Continue {
+                buffer.truncate(previous_len);
+                return Ok(flow);
+            }
+            buffer.truncate(previous_len);
+        }
+        return Ok(SpellingFlow::Continue);
+    }
+
+    let previous_len = buffer.len();
+    buffer.push(ch);
+    if variants.omitted_long_vowels && path.omitted < variants.max_omitted_long_vowels {
+        for &extension in omitted_long_vowel_extensions(input, position, next_position, ch) {
+            buffer.push(extension);
+            let flow = visit_long_vowel_variants(
+                input,
+                next_position,
+                path.extend(ReadingVariants::OMITTED_LONG_VOWEL_COST, true),
+                variants,
+                buffer,
+                generated,
+                visit,
+            )?;
+            if flow != SpellingFlow::Continue {
+                buffer.truncate(previous_len);
+                return Ok(flow);
+            }
+            buffer.truncate(previous_len + ch.len_utf8());
+        }
+    }
+    let flow = visit_long_vowel_variants(
+        input,
+        next_position,
+        path,
+        variants,
+        buffer,
+        generated,
+        visit,
+    )?;
+    buffer.truncate(previous_len);
+    Ok(flow)
+}
+
+fn omitted_long_vowel_extensions(
+    input: &str,
+    position: usize,
+    next_position: usize,
+    vowel: char,
+) -> &'static [char] {
+    // An already-written long vowel is not an omitted one. Extending both
+    // characters of ou/oo/ei/ee made ordinary place-name queries explode
+    // before the candidate readings could be scored.
+    let previous = input[..position].chars().next_back();
+    let next = input[next_position..].chars().next();
+    if previous.is_some_and(|previous| is_written_long_vowel(previous, vowel))
+        || next.is_some_and(|next| is_written_long_vowel(vowel, next))
+    {
+        return &[];
+    }
+    match vowel {
+        'a' => &['a'],
+        'i' => &['i'],
+        'u' => &['u'],
+        'e' => &['i', 'e'],
+        'o' => &['u', 'o'],
+        _ => &[],
+    }
+}
+
+fn is_written_long_vowel(left: char, right: char) -> bool {
+    match left {
+        'a' => right == 'a',
+        'i' => right == 'i',
+        'u' => right == 'u',
+        'e' => matches!(right, 'e' | 'i'),
+        'o' => matches!(right, 'o' | 'u'),
+        _ => false,
+    }
+}
+
+fn marked_long_vowel_spellings(vowel: char) -> Option<&'static [&'static str]> {
+    match vowel {
+        'ā' | 'â' => Some(&["aa"]),
+        'ī' | 'î' => Some(&["ii"]),
+        'ū' | 'û' => Some(&["uu"]),
+        'ē' | 'ê' => Some(&["ei", "ee"]),
+        'ō' | 'ô' => Some(&["ou", "oo"]),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "migemo")]
 mod migemo {
     use std::fs;
@@ -529,85 +994,6 @@ mod migemo {
     #[derive(Debug)]
     pub struct RustMigemo {
         inner: Backend,
-    }
-
-    /// Controls optional spelling variants before romaji conversion.
-    ///
-    /// This is deliberately an in-memory value. Persisting user preferences is
-    /// the responsibility of the embedding application.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct ReadingVariants {
-        omitted_long_vowels: bool,
-        marked_long_vowels: bool,
-        max_generated_spellings: usize,
-    }
-
-    impl ReadingVariants {
-        const DEFAULT_MAX_GENERATED_SPELLINGS: usize = 256;
-
-        pub const NONE: Self = Self {
-            omitted_long_vowels: false,
-            marked_long_vowels: false,
-            max_generated_spellings: 0,
-        };
-
-        pub const COMMON: Self = Self {
-            omitted_long_vowels: true,
-            marked_long_vowels: true,
-            max_generated_spellings: Self::DEFAULT_MAX_GENERATED_SPELLINGS,
-        };
-
-        #[must_use]
-        pub const fn omitted_long_vowels(mut self, enabled: bool) -> Self {
-            self.omitted_long_vowels = enabled;
-            if enabled && self.max_generated_spellings == 0 {
-                self.max_generated_spellings = Self::DEFAULT_MAX_GENERATED_SPELLINGS;
-            }
-            self
-        }
-
-        #[must_use]
-        pub const fn marked_long_vowels(mut self, enabled: bool) -> Self {
-            self.marked_long_vowels = enabled;
-            if enabled && self.max_generated_spellings == 0 {
-                self.max_generated_spellings = Self::DEFAULT_MAX_GENERATED_SPELLINGS;
-            }
-            self
-        }
-
-        /// Bounds optional spelling candidates independently from the query
-        /// expansion budget. The original spelling is not counted. Expansion
-        /// fails explicitly rather than silently truncating when this limit is
-        /// exceeded.
-        #[must_use]
-        pub const fn max_generated_spellings(mut self, limit: usize) -> Self {
-            self.max_generated_spellings = limit;
-            self
-        }
-
-        fn visit_spellings<E>(
-            self,
-            term: &str,
-            buffer: &mut String,
-            visit: &mut impl FnMut(&str) -> Result<bool, E>,
-        ) -> Result<SpellingFlow, E> {
-            if !visit(term)? {
-                return Ok(SpellingFlow::VisitorStopped);
-            }
-            if !self.omitted_long_vowels && !self.marked_long_vowels {
-                return Ok(SpellingFlow::Continue);
-            }
-            buffer.clear();
-            buffer.reserve(term.len().saturating_mul(2));
-            let mut generated = 0usize;
-            visit_long_vowel_variants(term, 0, false, self, buffer, &mut generated, visit)
-        }
-    }
-
-    impl Default for ReadingVariants {
-        fn default() -> Self {
-            Self::COMMON
-        }
     }
 
     /// Controls bounded, ordered dictionary segmentation after romaji conversion.
@@ -776,16 +1162,26 @@ mod migemo {
             let mut katakana = String::with_capacity(lower.len());
             let mut spelling = String::with_capacity(lower.len());
 
-            let exact_flow =
-                reading_variants.visit_spellings(lower, &mut spelling, &mut |spelling| {
+            let exact_flow = reading_variants.visit_spellings(
+                lower,
+                &mut spelling,
+                &mut |spelling, cost, variant| {
                     romaji.visit_exact(spelling, &mut romaji_scratch, &mut |reading| {
                         if reading != spelling
-                            && !emit(Expansion::borrowed(reading, InterpretationKind::Kana))
+                            && !emit(apply_reading_variant(
+                                Expansion::borrowed(reading, InterpretationKind::Kana),
+                                cost,
+                                variant,
+                            ))
                         {
                             return Ok(false);
                         }
                         if hira_to_kata_into(reading, &mut katakana)
-                            && !emit(Expansion::borrowed(&katakana, InterpretationKind::Kana))
+                            && !emit(apply_reading_variant(
+                                Expansion::borrowed(&katakana, InterpretationKind::Kana),
+                                cost,
+                                variant,
+                            ))
                         {
                             return Ok(false);
                         }
@@ -797,9 +1193,13 @@ mod migemo {
                             &dictionary_key,
                             &mut |encoded| {
                                 utf16_to_string_into(&encoded, &mut dictionary_word);
-                                emit(Expansion::borrowed(
-                                    &dictionary_word,
-                                    InterpretationKind::DictionaryExact,
+                                emit(apply_reading_variant(
+                                    Expansion::borrowed(
+                                        &dictionary_word,
+                                        InterpretationKind::DictionaryExact,
+                                    ),
+                                    cost,
+                                    variant,
                                 ))
                             },
                         )? {
@@ -811,10 +1211,11 @@ mod migemo {
                             reading,
                             InterpretationKind::DictionaryExact,
                             *dictionary_segmentation,
-                            emit,
+                            &mut |expansion| emit(apply_reading_variant(expansion, cost, variant)),
                         )
                     })
-                })?;
+                },
+            )?;
             match exact_flow {
                 SpellingFlow::Continue => {}
                 SpellingFlow::VisitorStopped => return Ok(()),
@@ -823,8 +1224,10 @@ mod migemo {
                 }
             }
 
-            let predictive_flow =
-                reading_variants.visit_spellings(lower, &mut spelling, &mut |spelling| {
+            let predictive_flow = reading_variants.visit_spellings(
+                lower,
+                &mut spelling,
+                &mut |spelling, cost, variant| {
                     romaji.visit_predictive(
                         spelling,
                         &mut romaji_scratch,
@@ -833,17 +1236,25 @@ mod migemo {
                                 return Ok(true);
                             }
                             if reading != spelling
-                                && !emit(Expansion::borrowed(
-                                    reading,
-                                    InterpretationKind::DictionaryPrefix,
+                                && !emit(apply_reading_variant(
+                                    Expansion::borrowed(
+                                        reading,
+                                        InterpretationKind::DictionaryPrefix,
+                                    ),
+                                    cost,
+                                    variant,
                                 ))
                             {
                                 return Ok(false);
                             }
                             if hira_to_kata_into(reading, &mut katakana)
-                                && !emit(Expansion::borrowed(
-                                    &katakana,
-                                    InterpretationKind::DictionaryPrefix,
+                                && !emit(apply_reading_variant(
+                                    Expansion::borrowed(
+                                        &katakana,
+                                        InterpretationKind::DictionaryPrefix,
+                                    ),
+                                    cost,
+                                    variant,
                                 ))
                             {
                                 return Ok(false);
@@ -856,9 +1267,13 @@ mod migemo {
                                 &dictionary_key,
                                 &mut |encoded| {
                                     utf16_to_string_into(&encoded, &mut dictionary_word);
-                                    emit(Expansion::borrowed(
-                                        &dictionary_word,
-                                        InterpretationKind::DictionaryPrefix,
+                                    emit(apply_reading_variant(
+                                        Expansion::borrowed(
+                                            &dictionary_word,
+                                            InterpretationKind::DictionaryPrefix,
+                                        ),
+                                        cost,
+                                        variant,
                                     ))
                                 },
                             )? {
@@ -870,11 +1285,14 @@ mod migemo {
                                 reading,
                                 InterpretationKind::DictionaryPrefix,
                                 *dictionary_segmentation,
-                                emit,
+                                &mut |expansion| {
+                                    emit(apply_reading_variant(expansion, cost, variant))
+                                },
                             )
                         },
                     )
-                })?;
+                },
+            )?;
             match predictive_flow {
                 SpellingFlow::Continue => {}
                 SpellingFlow::VisitorStopped => return Ok(()),
@@ -1087,155 +1505,6 @@ mod migemo {
                 .is_some_and(|message| message.contains("get() access out of bounds"))
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum SpellingFlow {
-        Continue,
-        LimitReached,
-        VisitorStopped,
-    }
-
-    fn spelling_limit_error(variants: ReadingVariants) -> ExpansionError {
-        ExpansionError::new(format!(
-            "long-vowel spelling generation exceeded its limit of {} candidates",
-            variants.max_generated_spellings
-        ))
-    }
-
-    fn visit_long_vowel_variants<E>(
-        input: &str,
-        position: usize,
-        extended: bool,
-        variants: ReadingVariants,
-        buffer: &mut String,
-        generated: &mut usize,
-        visit: &mut impl FnMut(&str) -> Result<bool, E>,
-    ) -> Result<SpellingFlow, E> {
-        if position == input.len() {
-            if !extended {
-                return Ok(SpellingFlow::Continue);
-            }
-            if *generated >= variants.max_generated_spellings {
-                return Ok(SpellingFlow::LimitReached);
-            }
-            *generated += 1;
-            return Ok(if visit(buffer)? {
-                SpellingFlow::Continue
-            } else {
-                SpellingFlow::VisitorStopped
-            });
-        }
-
-        let ch = input[position..]
-            .chars()
-            .next()
-            .expect("position is before input end");
-        let next_position = position + ch.len_utf8();
-        if variants.marked_long_vowels
-            && let Some(spellings) = marked_long_vowel_spellings(ch)
-        {
-            for spelling in spellings {
-                let previous_len = buffer.len();
-                buffer.push_str(spelling);
-                let flow = visit_long_vowel_variants(
-                    input,
-                    next_position,
-                    true,
-                    variants,
-                    buffer,
-                    generated,
-                    visit,
-                )?;
-                if flow != SpellingFlow::Continue {
-                    buffer.truncate(previous_len);
-                    return Ok(flow);
-                }
-                buffer.truncate(previous_len);
-            }
-            return Ok(SpellingFlow::Continue);
-        }
-
-        let previous_len = buffer.len();
-        buffer.push(ch);
-        if variants.omitted_long_vowels {
-            for &extension in omitted_long_vowel_extensions(input, position, next_position, ch) {
-                buffer.push(extension);
-                let flow = visit_long_vowel_variants(
-                    input,
-                    next_position,
-                    true,
-                    variants,
-                    buffer,
-                    generated,
-                    visit,
-                )?;
-                if flow != SpellingFlow::Continue {
-                    buffer.truncate(previous_len);
-                    return Ok(flow);
-                }
-                buffer.truncate(previous_len + ch.len_utf8());
-            }
-        }
-        let flow = visit_long_vowel_variants(
-            input,
-            next_position,
-            extended,
-            variants,
-            buffer,
-            generated,
-            visit,
-        )?;
-        buffer.truncate(previous_len);
-        Ok(flow)
-    }
-
-    fn omitted_long_vowel_extensions(
-        input: &str,
-        position: usize,
-        next_position: usize,
-        vowel: char,
-    ) -> &'static [char] {
-        // An already-written long vowel is not an omitted one. Extending both
-        // characters of ou/oo/ei/ee made ordinary place-name queries explode
-        // before the candidate readings could be scored.
-        let previous = input[..position].chars().next_back();
-        let next = input[next_position..].chars().next();
-        if previous.is_some_and(|previous| is_written_long_vowel(previous, vowel))
-            || next.is_some_and(|next| is_written_long_vowel(vowel, next))
-        {
-            return &[];
-        }
-        match vowel {
-            'a' => &['a'],
-            'i' => &['i'],
-            'u' => &['u'],
-            'e' => &['i', 'e'],
-            'o' => &['u', 'o'],
-            _ => &[],
-        }
-    }
-
-    fn is_written_long_vowel(left: char, right: char) -> bool {
-        match left {
-            'a' => right == 'a',
-            'i' => right == 'i',
-            'u' => right == 'u',
-            'e' => matches!(right, 'e' | 'i'),
-            'o' => matches!(right, 'o' | 'u'),
-            _ => false,
-        }
-    }
-
-    fn marked_long_vowel_spellings(vowel: char) -> Option<&'static [&'static str]> {
-        match vowel {
-            'ā' | 'â' => Some(&["aa"]),
-            'ī' | 'î' => Some(&["ii"]),
-            'ū' | 'û' => Some(&["uu"]),
-            'ē' | 'ê' => Some(&["ei", "ee"]),
-            'ō' | 'ô' => Some(&["ou", "oo"]),
-            _ => None,
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use std::collections::HashMap;
@@ -1385,6 +1654,59 @@ mod migemo {
         }
 
         #[test]
+        fn omitted_long_vowel_costs_more_than_a_written_ime_spelling() {
+            let bytes = compact_dictionary_builder::build(HashMap::from([(
+                "しょうかき".to_owned(),
+                vec!["消化器".to_owned()],
+            )]));
+            let adapter = RustMigemo::from_bytes(bytes).expect("fixture dictionary");
+            for (query, expected_cost, expected_reason) in [
+                ("syokaki", 5, Some(TransformationReason::LongVowel)),
+                ("syoukaki", 0, None),
+            ] {
+                let mut outcomes = Vec::new();
+                adapter
+                    .expand(query, &mut |expansion| {
+                        if expansion.text() == "消化器"
+                            && expansion.kind() == InterpretationKind::DictionaryExact
+                        {
+                            outcomes.push((expansion.cost(), expansion.transformation_reason()));
+                        }
+                        true
+                    })
+                    .expect("dictionary expansion");
+                assert!(
+                    outcomes.contains(&(expected_cost, expected_reason)),
+                    "query {query}: {outcomes:?}"
+                );
+                assert!(
+                    outcomes.iter().all(|(cost, _)| *cost >= expected_cost),
+                    "query {query}: {outcomes:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_unwritten_long_vowel_does_not_erase_a_katakana_long_mark() {
+            let bytes = compact_dictionary_builder::build(HashMap::from([
+                ("びる".to_owned(), vec!["ビル".to_owned()]),
+                ("びーる".to_owned(), vec!["ビール".to_owned()]),
+            ]));
+            let adapter = RustMigemo::from_bytes(bytes).expect("fixture dictionary");
+            let mut exact_words = Vec::new();
+            adapter
+                .expand("biru", &mut |expansion| {
+                    if expansion.kind() == InterpretationKind::DictionaryExact {
+                        exact_words.push(expansion.text().to_owned());
+                    }
+                    true
+                })
+                .expect("short-vowel expansion");
+            assert!(exact_words.iter().any(|word| word == "ビル"));
+            assert!(exact_words.iter().all(|word| word != "ビール"));
+        }
+
+        #[test]
         fn custom_romaji_rules_drive_exact_and_partial_dictionary_lookup() {
             let bytes = compact_dictionary_builder::build(HashMap::from([
                 ("すぃ".to_owned(), vec!["推移".to_owned()]),
@@ -1445,7 +1767,7 @@ mod migemo {
             let mut generated = Vec::new();
 
             let flow = variants
-                .visit_spellings("ototototototo", &mut buffer, &mut |spelling| {
+                .visit_spellings("ototototototo", &mut buffer, &mut |spelling, _, _| {
                     generated.push(spelling.to_owned());
                     Ok::<_, ()>(true)
                 })
@@ -1516,7 +1838,7 @@ mod migemo {
             assert!(expansions.contains(&(
                 "消化器内科".to_owned(),
                 InterpretationKind::DictionaryExact,
-                7,
+                12,
             )));
             assert!(!expansions.iter().any(|(text, _, _)| text == "内科消化器"));
         }
@@ -1616,7 +1938,7 @@ mod migemo {
             assert!(expansions.contains(&(
                 "消化器内科".to_owned(),
                 InterpretationKind::DictionaryPrefix,
-                7,
+                12,
             )));
         }
 
@@ -1691,4 +2013,4 @@ mod migemo {
 }
 
 #[cfg(feature = "migemo")]
-pub use migemo::{DictionarySegmentation, MigemoError, ReadingVariants, RustMigemo};
+pub use migemo::{DictionarySegmentation, MigemoError, RustMigemo};

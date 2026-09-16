@@ -127,6 +127,23 @@ impl RomajiTable {
     }
 }
 
+/// The apostrophe is an IME key only after `n`, before a vowel or a
+/// representation boundary. Other punctuation retains the query's protected
+/// literal behavior.
+pub(crate) fn ime_n_apostrophe_at(input: &[u8], position: usize) -> bool {
+    input.get(position) == Some(&b'\'')
+        && position > 0
+        && input[position - 1].eq_ignore_ascii_case(&b'n')
+        && input.get(position + 1).is_none_or(|next| {
+            !next.is_ascii()
+                || matches!(next.to_ascii_lowercase(), b'a' | b'e' | b'i' | b'o' | b'u')
+        })
+}
+
+pub(crate) fn ime_romaji_byte_at(input: &[u8], position: usize) -> bool {
+    input[position].is_ascii_alphabetic() || ime_n_apostrophe_at(input, position)
+}
+
 /// One standard IME spelling of a candidate reading. The spans map each
 /// romanized chunk to the kana bytes that produced it; callers can compose
 /// them with the reading provider's kana-to-original provenance.
@@ -220,6 +237,16 @@ impl RomajiTableBuilder {
                 definition.readings.push(reading.to_owned());
             }
         }
+        // Mozc's preedit table treats `tch` as a carried small-tsu key.
+        // The rustmigemo-derived base table does not contain this Hepburn
+        // spelling, so retain `ch` for the following `chi` rule.
+        rules.insert(
+            "tch".to_owned(),
+            RuleDefinition {
+                readings: vec!["っ".to_owned()],
+                retain_bytes: 2,
+            },
+        );
         Self { rules, error: None }
     }
 
@@ -1200,6 +1227,19 @@ mod tests {
                     variant.text().len()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn mozc_carried_tch_and_small_kana_keys_are_exact_ime_paths() {
+        let table = RomajiTable::standard();
+        for (key, expected) in [
+            ("tamitti", "たみっち"),
+            ("tamitchi", "たみっち"),
+            ("taxtumi", "たっみ"),
+            ("taltumi", "たっみ"),
+        ] {
+            assert_eq!(exact(&table, key), [expected], "key {key}");
         }
     }
 

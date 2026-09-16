@@ -23,9 +23,10 @@ pub use enrich::{
 };
 pub use input_typo::{InputTypoCosts, InputTypoLimits, TypoExpanding};
 #[cfg(feature = "migemo")]
-pub use japanese::{DictionarySegmentation, MigemoError, ReadingVariants, RustMigemo};
+pub use japanese::{DictionarySegmentation, MigemoError, RustMigemo};
 pub use japanese::{
-    Expansion, ExpansionError, JapaneseExpander, LiteralOnly, RomanKanaExpander, StaticExpander,
+    Expansion, ExpansionError, JapaneseExpander, LiteralOnly, ReadingVariants, RomanKanaExpander,
+    StaticExpander,
 };
 pub use model::{
     AlignmentCosts, ApplyAck, Batch, Coverage, EngineConfig, FeatureCosts, FieldId, FieldInput,

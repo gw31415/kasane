@@ -621,3 +621,41 @@ attribute the change to any one condition. The near-identical pure-Han
 medical noise names favor that filter. Five warm synthetic samples are
 insufficient for general search p95/p99, first visible result, update-peak
 memory, or population ranking claims.
+
+Q08's first measured slice lets an in-term IME `n'` pass the CLI query parser
+and the dictionary-free and mixed romaji converters. `kan'i` resolves to
+`かんい`, whereas `kani` resolves to `かに`; a two-candidate engine fixture
+shows distinct search results. Explicit quoted terms keep their contiguous
+literal meaning. Mozc's carried `tch` rule also gives `tamitchi` the exact
+`たみっち` path, alongside the existing `tamitti` and small-kana rules.
+
+In compact-dictionary mode, each inserted long-vowel letter now costs 5
+and carries `LongVowel` provenance; written IME spellings cost 0. A tiny
+controlled dictionary maps `syokaki` and `syoukaki` to `消化器` at costs 5
+and 0 respectively. A separate `びる`/`びーる` fixture confirms that `biru`
+does not receive `ビール` as a dictionary-exact expansion. This preserves
+distinct exact readings but does not forbid a lower-scored fuzzy match.
+
+The same `provider_quality` source and local compact dictionary were run
+before this slice (`/tmp/kasane-q07-keys-provider-quality-final.jsonl`) and
+after the shared standalone route (`/tmp/kasane-q08-commit-quality.jsonl`). Both have 16 candidates,
+16 tasks, four routes, 64 task rows, and 40 group summaries. All task
+reachability, rank, and Recall@20 values, and all summary quality totals,
+are identical. Seven task rows change only their reported match cost; the
+standalone `syokakinaika` cost falls from 189 to 186, while its target rank
+stays unchanged. A controlled engine fixture shows a dense `syokaki` reading
+promoted from General to ReadingExact by the cost-5 route. The dictionary-free
+converter accepts `tokyo` and `tōkyō` as paths to `とうきょう` at costs 10 and 0.
+Optional spelling generation is preflight bounded for this route; the original
+IME path remains available. This synthetic fixture does not measure realistic
+short-input false positives, pending-`n` latency, ranking calibration, or
+search p95/p99.
+
+The first-slice release CLI binary, before the shared standalone route (SHA-256
+`b50127449537b7880fbf36ff76a99cae8ef26ccd027277057f1baf1051ad85d7`)
+was also replayed through a real PTY with 100 noise files and immediate
+bracketed paste. `kan'i` displays `かんい.txt` at rank 0 in 3/3 samples,
+with first target PTY bytes 0.858–3.697 ms after input. `kani` leaves
+that target absent after final convergence in 3/3 samples. Each run reports
+zero dropped trace events. The positive samples stop at first visibility,
+so their times do not represent final search or terminal-frame completion.

@@ -201,11 +201,23 @@ fn parse_query(source: String, incremental: bool) -> Result<QueryPlan, CompileEr
         }
         if let Some((active, _)) = quote {
             if character == active {
-                quote = None;
-                quoted = true;
+                if active == '\''
+                    && source.as_bytes().get(byte + 1).is_some()
+                    && crate::romaji::ime_n_apostrophe_at(source.as_bytes(), byte)
+                {
+                    text.push(character);
+                } else {
+                    quote = None;
+                    quoted = true;
+                }
             } else {
                 text.push(character);
             }
+            continue;
+        }
+        if character == '\'' && crate::romaji::ime_n_apostrophe_at(source.as_bytes(), byte) {
+            term_start.get_or_insert(byte);
+            text.push(character);
             continue;
         }
         if matches!(character, '\'' | '"') {
@@ -274,10 +286,11 @@ fn finish_query_term(
 }
 
 fn protected_term(term: &str) -> TermMatch {
-    if term
-        .chars()
-        .any(|character| character.is_ascii_digit() || character.is_ascii_punctuation())
-    {
+    if term.as_bytes().iter().enumerate().any(|(position, byte)| {
+        byte.is_ascii_digit()
+            || (byte.is_ascii_punctuation()
+                && !crate::romaji::ime_n_apostrophe_at(term.as_bytes(), position))
+    }) {
         TermMatch::Contiguous
     } else {
         TermMatch::Fuzzy
@@ -1391,8 +1404,27 @@ mod tests {
         assert_eq!(plan.terms()[0].match_kind(), TermMatch::Fuzzy);
         assert_eq!(plan.terms()[1].match_kind(), TermMatch::Contiguous);
         assert_eq!(plan.terms()[2].match_kind(), TermMatch::Contiguous);
+        let quoted_n = QueryPlan::parse("'kan'").expect("closing quote after n");
+        assert_eq!(quoted_n.terms()[0].text(), "kan");
+        assert_eq!(quoted_n.terms()[0].match_kind(), TermMatch::Contiguous);
         assert_eq!(&query[plan.terms()[1].source().clone()], "\"bar baz\"");
         assert_eq!(&query[plan.terms()[2].source().clone()], "a\\ b");
+    }
+
+    #[test]
+    fn ime_n_apostrophe_is_an_input_key_without_changing_explicit_quotes() {
+        let plan = QueryPlan::parse("kan'i kani 'kan'i'").expect("IME and quoted terms");
+        assert_eq!(
+            plan.terms().iter().map(QueryTerm::text).collect::<Vec<_>>(),
+            ["kan'i", "kani", "kan'i"]
+        );
+        assert_eq!(plan.terms()[0].match_kind(), TermMatch::Fuzzy);
+        assert_eq!(plan.terms()[1].match_kind(), TermMatch::Fuzzy);
+        assert_eq!(plan.terms()[2].match_kind(), TermMatch::Contiguous);
+        let pending = QueryPlan::parse_incremental("kan'").expect("IME key prefix");
+        assert_eq!(pending.state(), QueryInputState::Complete);
+        assert_eq!(pending.terms()[0].text(), "kan'");
+        assert_eq!(pending.terms()[0].match_kind(), TermMatch::Fuzzy);
     }
 
     #[test]

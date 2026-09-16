@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use kasane_engine::{
     Batch, Confidence, Coverage, Engine, EngineConfig, Expansion, ExpansionError, FieldId,
     InterpretationKind, Item, JapaneseExpander, LiteralOnly, MatchQuality, OriginSpan,
-    ProviderIdentity, RankTier, RepresentationInput, RepresentationKind, SearchProfile, Snapshot,
-    TransformationReason,
+    ProviderIdentity, RankTier, ReadingVariants, RepresentationInput, RepresentationKind,
+    RomanKanaExpander, SearchProfile, Snapshot, TransformationReason,
 };
 
 fn complete(engine: &Engine, query: &str) -> Snapshot {
@@ -18,6 +18,88 @@ fn complete(engine: &Engine, query: &str) -> Snapshot {
         }
         assert!(Instant::now() < deadline, "query {query:?} timed out");
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn ime_n_apostrophe_matches_a_different_reading_than_unseparated_ni() {
+    let engine = Engine::new(EngineConfig::default(), RomanKanaExpander::standard())
+        .expect("dictionary-free IME engine");
+    let source = engine.create_source("fixture").expect("source");
+    let provider = ProviderIdentity::new("curated-kana", "1", 1).expect("identity");
+    for (key, original, kana) in [("kan-i", "簡易", "かんい"), ("kani", "蟹", "かに")] {
+        source
+            .upsert(Item::new(key).field("stem", original).representation(
+                RepresentationInput::new(
+                    RepresentationKind::ReadingKana,
+                    kana,
+                    vec![OriginSpan::new(
+                        FieldId::new("stem"),
+                        0,
+                        0..original.len(),
+                        0..kana.len(),
+                    )],
+                    provider.clone(),
+                    Confidence::CERTAIN,
+                    0,
+                ),
+            ))
+            .expect("reading fixture");
+    }
+    for (query, expected) in [("kan'i", "kan-i"), ("kani", "kani")] {
+        let snapshot = complete(&engine, query);
+        assert_eq!(snapshot.results().len(), 1, "query {query}");
+        assert_eq!(snapshot.results()[0].item_id().key_utf8(), Some(expected));
+        assert_eq!(
+            snapshot.results()[0].evidence()[0].representation_kind(),
+            Some(RepresentationKind::ReadingKana)
+        );
+    }
+    engine.shutdown().expect("shutdown");
+}
+
+#[test]
+fn standalone_long_vowel_path_promotes_a_dense_candidate_reading() {
+    for (variants, expected_tier, long_vowel_reason) in [
+        (ReadingVariants::NONE, RankTier::GENERAL, false),
+        (ReadingVariants::COMMON, RankTier::READING_EXACT, true),
+    ] {
+        let engine = Engine::new(
+            EngineConfig::default(),
+            RomanKanaExpander::standard().with_reading_variants(variants),
+        )
+        .expect("standalone engine");
+        let source = engine.create_source("fixture").expect("source");
+        let original = "消化器";
+        let reading = "しょうかき";
+        source
+            .upsert(Item::new("target").field("stem", original).representation(
+                RepresentationInput::new(
+                    RepresentationKind::ReadingKana,
+                    reading,
+                    vec![OriginSpan::new(
+                        FieldId::new("stem"),
+                        0,
+                        0..original.len(),
+                        0..reading.len(),
+                    )],
+                    ProviderIdentity::new("curated-kana", "1", 1).expect("identity"),
+                    Confidence::CERTAIN,
+                    0,
+                ),
+            ))
+            .expect("target reading");
+        let snapshot = complete(&engine, "syokaki");
+        let result = &snapshot.results()[0];
+        assert_eq!(result.item_id().key_utf8(), Some("target"));
+        assert_eq!(result.score().tier(), expected_tier);
+        assert_eq!(
+            result.evidence()[0]
+                .reasons()
+                .contains(&TransformationReason::LongVowel),
+            long_vowel_reason
+        );
+        engine.shutdown().expect("shutdown");
     }
 }
 
