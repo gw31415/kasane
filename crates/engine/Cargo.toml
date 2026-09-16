@@ -28,3 +28,8 @@ harness = false
 name = "dictionary_memory"
 harness = false
 required-features = ["migemo", "bench-heap-profile"]
+
+[[bench]]
+name = "dictionary_segmentation"
+harness = false
+required-features = ["migemo"]

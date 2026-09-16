@@ -39,6 +39,58 @@ fn input_side_segmentation_reaches_a_two_word_compound_without_a_whole_entry() {
 }
 
 #[test]
+fn lattice_segmentation_reaches_three_parts_without_reversing_them() {
+    let bytes = three_part_dictionary();
+    let candidates = vec![
+        file_item("metropolitan", "fixture/東京都庁.txt"),
+        file_item("reversed", "fixture/庁都東京.txt"),
+    ];
+    let two_part = search(
+        RustMigemo::from_bytes(bytes.clone())
+            .expect("fixture dictionary")
+            .with_dictionary_segmentation(DictionarySegmentation::TWO_PART),
+        candidates.clone(),
+        "toukyoutochou",
+    );
+    let lattice = search(
+        TypoExpanding::new(
+            RustMigemo::from_bytes(bytes)
+                .expect("fixture dictionary")
+                .with_dictionary_segmentation(DictionarySegmentation::LATTICE),
+        ),
+        candidates,
+        "toukyoutochou",
+    );
+
+    assert!(!contains(&two_part, "metropolitan"));
+    assert!(contains(&lattice, "metropolitan"));
+    assert!(!contains(&lattice, "reversed"));
+}
+
+#[test]
+fn lattice_segmentation_keeps_short_compounds_opt_in() {
+    let bytes = three_part_dictionary();
+    let candidates = vec![file_item("short", "fixture/都庁.txt")];
+    let guarded = search(
+        RustMigemo::from_bytes(bytes.clone())
+            .expect("fixture dictionary")
+            .with_dictionary_segmentation(DictionarySegmentation::LATTICE),
+        candidates.clone(),
+        "tochou",
+    );
+    let enabled = search(
+        RustMigemo::from_bytes(bytes)
+            .expect("fixture dictionary")
+            .with_dictionary_segmentation(DictionarySegmentation::LATTICE.min_reading_chars(4)),
+        candidates,
+        "tochou",
+    );
+
+    assert!(!contains(&guarded, "short"));
+    assert!(contains(&enabled, "short"));
+}
+
+#[test]
 fn abc_fixture_records_the_current_reachability_boundary() {
     let bytes = compound_dictionary();
     let input_side = |query| {
@@ -204,6 +256,14 @@ fn compound_dictionary() -> Vec<u8> {
             vec!["消化器".to_owned(), "消火器".to_owned()],
         ),
         ("ないか".to_owned(), vec!["内科".to_owned()]),
+    ]))
+}
+
+fn three_part_dictionary() -> Vec<u8> {
+    compact_dictionary_builder::build(HashMap::from([
+        ("とうきょう".to_owned(), vec!["東京".to_owned()]),
+        ("と".to_owned(), vec!["都".to_owned()]),
+        ("ちょう".to_owned(), vec!["庁".to_owned()]),
     ]))
 }
 

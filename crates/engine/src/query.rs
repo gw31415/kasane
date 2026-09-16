@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::japanese::{ExpansionError, JapaneseExpander, LiteralOnly};
+use crate::japanese::{ExpansionError, JapaneseExpander, LiteralOnly, SharedExpansion};
 use crate::model::{
     AlignmentCosts, InterpretationKind, Limitation, Normalization, TransformationReason,
 };
@@ -534,60 +534,110 @@ impl QueryCompiler {
         let mut cancelled = false;
         let mut build_limit = None;
         let mut expansion_text = String::new();
+        let mut shared_expansions = Vec::<SharedExpansion>::new();
         // A pure Han original and pure ASCII candidate key may use the
         // observed ASCII letters as a necessary filter only if no input-side
         // alternative introduces its own ASCII spelling.
         let mut key_ascii_literal_only = true;
         if match_kind == TermMatch::Fuzzy && shared_kana.is_none() {
-            self.expander.expand(&normalized, &mut |expansion| {
-                if is_cancelled() {
-                    cancelled = true;
-                    return false;
-                }
-                normalize_query_into(expansion.text(), self.normalization, &mut expansion_text);
-                if expansion_text.is_empty() {
-                    return true;
-                }
-                if expansion_text
-                    .bytes()
-                    .any(|byte| byte.is_ascii_alphabetic())
-                {
-                    key_ascii_literal_only = false;
-                }
-                let kind_cost = match expansion.kind() {
-                    InterpretationKind::DictionaryPrefix => self.costs.prefix_interpretation,
-                    _ => 0,
-                };
-                let interpretation = Interpretation {
-                    kind: expansion.kind(),
-                    cost: kind_cost.saturating_add(expansion.cost()),
-                    reason: expansion
-                        .transformation_reason()
-                        .unwrap_or_else(|| default_reason(expansion.kind())),
-                };
-                match graph.insert(
-                    &expansion_text,
-                    interpretation,
-                    self.limits,
-                    emitted < self.limits.max_expansions_per_term,
-                ) {
-                    InsertResult::Inserted => emitted += 1,
-                    InsertResult::Duplicate => {}
-                    InsertResult::PathLimit => {
-                        exceeded = true;
+            let mut shared_cancelled = false;
+            let mut shared_exceeded = false;
+            self.expander.expand_for_query(
+                &normalized,
+                &mut |expansion| {
+                    if is_cancelled() {
+                        cancelled = true;
                         return false;
                     }
-                    InsertResult::StatesExceeded(actual) => {
-                        build_limit = Some(BuildLimit::States(actual));
+                    normalize_query_into(expansion.text(), self.normalization, &mut expansion_text);
+                    if expansion_text.is_empty() {
+                        return true;
+                    }
+                    if expansion_text
+                        .bytes()
+                        .any(|byte| byte.is_ascii_alphabetic())
+                    {
+                        key_ascii_literal_only = false;
+                    }
+                    let kind_cost = match expansion.kind() {
+                        InterpretationKind::DictionaryPrefix => self.costs.prefix_interpretation,
+                        _ => 0,
+                    };
+                    let interpretation = Interpretation {
+                        kind: expansion.kind(),
+                        cost: kind_cost.saturating_add(expansion.cost()),
+                        reason: expansion
+                            .transformation_reason()
+                            .unwrap_or_else(|| default_reason(expansion.kind())),
+                    };
+                    match graph.insert(
+                        &expansion_text,
+                        interpretation,
+                        self.limits,
+                        emitted < self.limits.max_expansions_per_term,
+                    ) {
+                        InsertResult::Inserted => emitted += 1,
+                        InsertResult::Duplicate => {}
+                        InsertResult::PathLimit => {
+                            exceeded = true;
+                            return false;
+                        }
+                        InsertResult::StatesExceeded(actual) => {
+                            build_limit = Some(BuildLimit::States(actual));
+                            return false;
+                        }
+                        InsertResult::EdgesExceeded(actual) => {
+                            build_limit = Some(BuildLimit::Edges(actual));
+                            return false;
+                        }
+                    }
+                    true
+                },
+                &mut |shared| {
+                    if is_cancelled() {
+                        shared_cancelled = true;
                         return false;
                     }
-                    InsertResult::EdgesExceeded(actual) => {
-                        build_limit = Some(BuildLimit::Edges(actual));
+                    if shared_expansions.len() >= self.limits.max_expansions_per_term {
+                        shared_exceeded = true;
                         return false;
                     }
-                }
-                true
-            })?;
+                    shared_expansions.push(shared);
+                    true
+                },
+            )?;
+            cancelled |= shared_cancelled;
+            exceeded |= shared_exceeded;
+            if shared_expansions
+                .iter()
+                .any(SharedExpansion::contains_ascii_letters)
+            {
+                key_ascii_literal_only = false;
+            }
+        } else if match_kind == TermMatch::Fuzzy {
+            let mut shared_cancelled = false;
+            let mut shared_exceeded = false;
+            self.expander
+                .shared_expansions_for_query(&normalized, &mut |shared| {
+                    if is_cancelled() {
+                        shared_cancelled = true;
+                        return false;
+                    }
+                    if shared_expansions.len() >= self.limits.max_expansions_per_term {
+                        shared_exceeded = true;
+                        return false;
+                    }
+                    shared_expansions.push(shared);
+                    true
+                })?;
+            cancelled |= shared_cancelled;
+            exceeded |= shared_exceeded;
+            if shared_expansions
+                .iter()
+                .any(SharedExpansion::contains_ascii_letters)
+            {
+                key_ascii_literal_only = false;
+            }
         }
         if cancelled || is_cancelled() {
             return Err(CompileError::Cancelled);
@@ -637,6 +687,24 @@ impl QueryCompiler {
                     },
                 })?;
         }
+        graph
+            .append_shared_expansions(
+                &shared_expansions,
+                self.costs.prefix_interpretation,
+                self.limits,
+            )
+            .map_err(|limit| match limit {
+                BuildLimit::States(actual) => CompileError::GraphStates {
+                    term: original.clone(),
+                    actual,
+                    limit: self.limits.max_states_per_term,
+                },
+                BuildLimit::Edges(actual) => CompileError::GraphEdges {
+                    term: original.clone(),
+                    actual,
+                    limit: self.limits.max_edges_per_term,
+                },
+            })?;
         if graph.states.len() > self.limits.max_states_per_term {
             return Err(CompileError::GraphStates {
                 term: original,
@@ -699,6 +767,11 @@ impl QueryProgram {
             .iter()
             .map(|term| term.graph.states.len())
             .sum()
+    }
+
+    #[must_use]
+    pub fn edge_count(&self) -> usize {
+        self.0.terms.iter().map(|term| term.graph.edges.len()).sum()
     }
 
     #[must_use]
@@ -1053,6 +1126,167 @@ impl QueryGraph {
                 first_edge,
                 edge_count: edges.len() - first_edge,
                 accepting: node.accepting,
+            });
+        }
+        self.states = states;
+        self.edges = edges;
+        self.single_path = None;
+        self.single_path_ascii_mask = 0;
+        debug_assert!(self.is_acyclic_and_reachable());
+        Ok(())
+    }
+
+    /// Attach one or more labelled expansion DAGs at the query root. Each
+    /// dictionary value becomes a local labelled edge; split combinations stay
+    /// shared at lattice states and are never materialized as complete strings.
+    fn append_shared_expansions(
+        &mut self,
+        expansions: &[SharedExpansion],
+        prefix_cost: u32,
+        limits: QueryLimits,
+    ) -> Result<(), BuildLimit> {
+        if expansions.is_empty() {
+            return Ok(());
+        }
+
+        #[derive(Default)]
+        struct Node {
+            edges: Vec<Edge>,
+            accepting: Option<Interpretation>,
+        }
+
+        let mut nodes = self
+            .states
+            .iter()
+            .enumerate()
+            .map(|(index, state)| Node {
+                edges: self.outgoing(index).to_vec(),
+                accepting: state.accepting,
+            })
+            .collect::<Vec<_>>();
+        let mut known_edges = nodes
+            .iter()
+            .enumerate()
+            .flat_map(|(from, node)| node.edges.iter().map(move |edge| (from, edge.ch, edge.to)))
+            .collect::<BTreeSet<_>>();
+        let mut edge_count = known_edges.len();
+
+        for expansion in expansions {
+            if expansion.states.is_empty() {
+                continue;
+            }
+            let mut state_map = vec![0usize; expansion.states.len()];
+            for (shared_index, shared) in expansion.states.iter().enumerate().skip(1) {
+                if nodes.len() >= limits.max_states_per_term {
+                    return Err(BuildLimit::States(nodes.len() + 1));
+                }
+                let accepting = shared.accepting.map(|accepting| Interpretation {
+                    kind: accepting.kind,
+                    cost: accepting.cost.saturating_add(
+                        if accepting.kind == InterpretationKind::DictionaryPrefix {
+                            prefix_cost
+                        } else {
+                            0
+                        },
+                    ),
+                    reason: accepting
+                        .reason
+                        .unwrap_or_else(|| default_reason(accepting.kind)),
+                });
+                state_map[shared_index] = nodes.len();
+                nodes.push(Node {
+                    edges: Vec::new(),
+                    accepting,
+                });
+            }
+
+            for (shared_from, shared) in expansion.states.iter().enumerate() {
+                let root_from = state_map[shared_from];
+                let mut prefixes = BTreeMap::<(usize, char), usize>::new();
+                for labelled in &shared.edges {
+                    debug_assert!(labelled.to < state_map.len());
+                    let target = state_map[labelled.to];
+                    let mut from = root_from;
+                    let mut characters = labelled.text.chars().peekable();
+                    while let Some(ch) = characters.next() {
+                        if characters.peek().is_none() {
+                            if known_edges.insert((from, ch, target)) {
+                                if edge_count >= limits.max_edges_per_term {
+                                    return Err(BuildLimit::Edges(edge_count + 1));
+                                }
+                                nodes[from].edges.push(Edge { ch, to: target });
+                                edge_count += 1;
+                            }
+                            break;
+                        }
+                        let next = if let Some(&known) = prefixes.get(&(from, ch)) {
+                            known
+                        } else {
+                            if nodes.len() >= limits.max_states_per_term {
+                                return Err(BuildLimit::States(nodes.len() + 1));
+                            }
+                            let next = nodes.len();
+                            nodes.push(Node::default());
+                            if known_edges.insert((from, ch, next)) {
+                                if edge_count >= limits.max_edges_per_term {
+                                    return Err(BuildLimit::Edges(edge_count + 1));
+                                }
+                                nodes[from].edges.push(Edge { ch, to: next });
+                                edge_count += 1;
+                            }
+                            prefixes.insert((from, ch), next);
+                            next
+                        };
+                        from = next;
+                    }
+                }
+            }
+        }
+
+        let mut indegree = vec![0usize; nodes.len()];
+        for node in &nodes {
+            for edge in &node.edges {
+                indegree[edge.to] = indegree[edge.to].saturating_add(1);
+            }
+        }
+        let mut ready = indegree
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &degree)| (degree == 0).then_some(index))
+            .collect::<BTreeSet<_>>();
+        let mut order = Vec::with_capacity(nodes.len());
+        while let Some(index) = ready.pop_first() {
+            order.push(index);
+            for edge in &nodes[index].edges {
+                indegree[edge.to] -= 1;
+                if indegree[edge.to] == 0 {
+                    ready.insert(edge.to);
+                }
+            }
+        }
+        debug_assert_eq!(order.len(), nodes.len());
+        if order.len() != nodes.len() {
+            return Err(BuildLimit::States(nodes.len()));
+        }
+
+        let mut remap = vec![usize::MAX; nodes.len()];
+        for (new, &old) in order.iter().enumerate() {
+            remap[old] = new;
+        }
+        let mut states = Vec::with_capacity(nodes.len());
+        let mut edges = Vec::with_capacity(edge_count);
+        for old in order {
+            let mut outgoing = std::mem::take(&mut nodes[old].edges);
+            for edge in &mut outgoing {
+                edge.to = remap[edge.to];
+            }
+            outgoing.sort_unstable_by_key(|edge| (edge.ch, edge.to));
+            let first_edge = edges.len();
+            edges.extend(outgoing);
+            states.push(State {
+                first_edge,
+                edge_count: edges.len() - first_edge,
+                accepting: nodes[old].accepting,
             });
         }
         self.states = states;

@@ -5,9 +5,10 @@
 //! first. In particular, valid IME spellings such as `tamitti` must keep their
 //! exact interpretation and avoid a cloud of weaker corrections.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
-use crate::japanese::{Expansion, ExpansionError, JapaneseExpander};
+use crate::japanese::{Expansion, ExpansionError, JapaneseExpander, SharedExpansion};
 use crate::model::{InterpretationKind, TransformationReason};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,18 +88,25 @@ impl<E> TypoExpanding<E> {
     }
 }
 
-impl<E: JapaneseExpander> JapaneseExpander for TypoExpanding<E> {
-    fn expand(
+enum SharedSink<'a> {
+    CompleteStrings,
+    Graphs(&'a mut dyn FnMut(SharedExpansion) -> bool),
+}
+
+impl<E: JapaneseExpander> TypoExpanding<E> {
+    fn expand_internal(
         &self,
         term: &str,
         emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+        mut shared_sink: SharedSink<'_>,
     ) -> Result<(), ExpansionError> {
         // The expander's regular IME/dictionary paths retain their own costs
         // and provenance. A false callback must stop both the inner expander
         // and every subsequent fallback spelling.
-        let mut stopped = false;
-        let mut exact_interpretation = false;
-        self.inner.expand(term, &mut |expansion| {
+        let stopped = Cell::new(false);
+        let exact_interpretation = Cell::new(false);
+        let emit = RefCell::new(emit);
+        let mut emit_expansion = |expansion: Expansion<'_>| {
             if expansion.kind() == InterpretationKind::DictionaryExact
                 || (expansion.kind() == InterpretationKind::Kana
                     && !expansion
@@ -106,40 +114,101 @@ impl<E: JapaneseExpander> JapaneseExpander for TypoExpanding<E> {
                         .bytes()
                         .any(|byte| byte.is_ascii_alphabetic()))
             {
-                exact_interpretation = true;
+                exact_interpretation.set(true);
             }
-            let accepted = emit(expansion);
-            stopped |= !accepted;
+            let accepted = (emit.borrow_mut())(expansion);
+            stopped.set(stopped.get() || !accepted);
             accepted
-        })?;
-        if stopped || exact_interpretation || !eligible(term, self.limits) {
+        };
+        match &mut shared_sink {
+            SharedSink::CompleteStrings => self.inner.expand(term, &mut emit_expansion)?,
+            SharedSink::Graphs(emit_shared) => {
+                self.inner
+                    .expand_for_query(term, &mut emit_expansion, &mut |graph| {
+                        if graph.has_exact_interpretation() {
+                            exact_interpretation.set(true);
+                        }
+                        let accepted = (**emit_shared)(graph);
+                        stopped.set(stopped.get() || !accepted);
+                        accepted
+                    })?;
+            }
+        }
+        if stopped.get() || exact_interpretation.get() || !eligible(term, self.limits) {
             return Ok(());
         }
 
         let spellings = corrected_spellings(term, self.costs, self.limits)?;
         for (spelling, correction_cost) in spellings {
-            if !emit(
+            if !(emit.borrow_mut())(
                 Expansion::owned(spelling.clone(), InterpretationKind::Literal)
                     .additional_cost(correction_cost)
                     .reason(TransformationReason::Typo),
             ) {
                 return Ok(());
             }
-            self.inner.expand(&spelling, &mut |expansion| {
+            let mut emit_corrected = |expansion: Expansion<'_>| {
                 let combined_cost = expansion.cost().saturating_add(correction_cost);
-                let accepted = emit(
+                let accepted = (emit.borrow_mut())(
                     expansion
                         .additional_cost(combined_cost)
                         .reason(TransformationReason::Typo),
                 );
-                stopped |= !accepted;
+                stopped.set(stopped.get() || !accepted);
                 accepted
-            })?;
-            if stopped {
+            };
+            match &mut shared_sink {
+                SharedSink::CompleteStrings => {
+                    self.inner.expand(&spelling, &mut emit_corrected)?;
+                }
+                SharedSink::Graphs(emit_shared) => {
+                    self.inner.expand_for_query(
+                        &spelling,
+                        &mut emit_corrected,
+                        &mut |mut graph| {
+                            graph.add_cost_and_reason(correction_cost, TransformationReason::Typo);
+                            let accepted = (**emit_shared)(graph);
+                            stopped.set(stopped.get() || !accepted);
+                            accepted
+                        },
+                    )?;
+                }
+            }
+            if stopped.get() {
                 return Ok(());
             }
         }
         Ok(())
+    }
+}
+
+impl<E: JapaneseExpander> JapaneseExpander for TypoExpanding<E> {
+    fn expand(
+        &self,
+        term: &str,
+        emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+    ) -> Result<(), ExpansionError> {
+        self.expand_internal(term, emit, SharedSink::CompleteStrings)
+    }
+
+    fn expand_for_query(
+        &self,
+        term: &str,
+        emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+        emit_shared: &mut dyn FnMut(SharedExpansion) -> bool,
+    ) -> Result<(), ExpansionError> {
+        self.expand_internal(term, emit, SharedSink::Graphs(emit_shared))
+    }
+
+    fn shared_expansions_for_query(
+        &self,
+        term: &str,
+        emit_shared: &mut dyn FnMut(SharedExpansion) -> bool,
+    ) -> Result<(), ExpansionError> {
+        // The mixed-input route already bypassed typo fallback before shared
+        // dictionary lattices existed. Preserve that contract and forward the
+        // inner expander's independent shared routes only.
+        self.inner.shared_expansions_for_query(term, emit_shared)
     }
 
     fn shared_mixed_kana_segments<'a>(&'a self, term: &'a str) -> Option<Vec<Vec<&'a str>>> {

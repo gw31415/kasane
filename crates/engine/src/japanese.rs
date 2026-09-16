@@ -18,6 +18,70 @@ pub struct Expansion<'a> {
     reason: Option<TransformationReason>,
 }
 
+/// A bounded expansion DAG whose labelled edges can be attached directly to
+/// the compiled query graph. This keeps dictionary segment alternatives
+/// shared instead of materializing every completed-string product.
+///
+/// This is an extension point for [`JapaneseExpander`] implementations. Most
+/// callers only need [`JapaneseExpander::expand`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct SharedExpansion {
+    pub(crate) states: Vec<SharedExpansionState>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SharedExpansionState {
+    pub(crate) edges: Vec<SharedExpansionEdge>,
+    pub(crate) accepting: Option<SharedExpansionAcceptance>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SharedExpansionEdge {
+    pub(crate) text: String,
+    pub(crate) to: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SharedExpansionAcceptance {
+    pub(crate) kind: InterpretationKind,
+    pub(crate) cost: u32,
+    pub(crate) reason: Option<TransformationReason>,
+}
+
+impl SharedExpansion {
+    pub(crate) fn has_exact_interpretation(&self) -> bool {
+        self.states.iter().any(|state| {
+            state.accepting.is_some_and(|accepting| {
+                matches!(
+                    accepting.kind,
+                    InterpretationKind::DictionaryExact | InterpretationKind::Kana
+                )
+            })
+        })
+    }
+
+    pub(crate) fn add_cost_and_reason(
+        &mut self,
+        additional_cost: u32,
+        reason: TransformationReason,
+    ) {
+        for state in &mut self.states {
+            if let Some(accepting) = &mut state.accepting {
+                accepting.cost = accepting.cost.saturating_add(additional_cost);
+                accepting.reason = Some(reason);
+            }
+        }
+    }
+
+    pub(crate) fn contains_ascii_letters(&self) -> bool {
+        self.states
+            .iter()
+            .flat_map(|state| &state.edges)
+            .any(|edge| edge.text.bytes().any(|byte| byte.is_ascii_alphabetic()))
+    }
+}
+
 impl<'a> Expansion<'a> {
     #[must_use]
     pub fn borrowed(text: &'a str, kind: InterpretationKind) -> Self {
@@ -104,6 +168,32 @@ pub trait JapaneseExpander: Send + Sync + fmt::Debug + 'static {
         term: &str,
         emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
     ) -> Result<(), ExpansionError>;
+
+    /// Query compilation may receive shared expansion DAGs in addition to
+    /// ordinary complete strings. The default preserves existing expander
+    /// behavior. Implementations with combinatorial segment alternatives can
+    /// override this to avoid enumerating complete strings.
+    #[doc(hidden)]
+    fn expand_for_query(
+        &self,
+        term: &str,
+        emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+        _emit_shared: &mut dyn FnMut(SharedExpansion) -> bool,
+    ) -> Result<(), ExpansionError> {
+        self.expand(term, emit)
+    }
+
+    /// Emits only shared routes that are independent of
+    /// [`Self::shared_mixed_kana_segments`]. Query compilation calls this when
+    /// the mixed IME route already replaces ordinary complete-string expansion.
+    #[doc(hidden)]
+    fn shared_expansions_for_query(
+        &self,
+        _term: &str,
+        _emit_shared: &mut dyn FnMut(SharedExpansion) -> bool,
+    ) -> Result<(), ExpansionError> {
+        Ok(())
+    }
 
     /// A mixed literal/romaji term can retain rule alternatives as ordered
     /// segments. The query compiler joins them in a DAG without enumerating
@@ -1332,6 +1422,7 @@ fn marked_long_vowel_spellings(vowel: char) -> Option<&'static [&'static str]> {
 
 #[cfg(feature = "migemo")]
 mod migemo {
+    use std::collections::{BTreeMap, VecDeque};
     use std::fs;
     use std::io::Cursor;
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1370,26 +1461,30 @@ mod migemo {
     struct SafeKeyTrie(LoudsTrie);
 
     impl SafeKeyTrie {
-        fn node_for(&self, key: &[u16]) -> Option<usize> {
+        fn child(&self, node: usize, character: u16) -> Option<usize> {
             let trie = &self.0;
             let bits = &trie.bit_vector;
+            if node == 0 || node >= trie.edges.len() {
+                return None;
+            }
+            let child_bit = bits.select(node, false).checked_add(1)?;
+            if child_bit >= bits.size() || !bits.get(child_bit) {
+                return None;
+            }
+            let first_child = bits.rank(child_bit, true).checked_add(1)?;
+            let edge_bit = bits.select(first_child, true);
+            let end_bit = bits.next_clear_bit(edge_bit).min(bits.size());
+            let child_count = end_bit.saturating_sub(edge_bit);
+            let last_child = first_child.checked_add(child_count)?;
+            let edges = trie.edges.get(first_child..last_child)?;
+            let index = edges.binary_search(&character).ok()?;
+            Some(first_child + index)
+        }
+
+        fn node_for(&self, key: &[u16]) -> Option<usize> {
             let mut node = 1usize;
             for &character in key {
-                if node == 0 || node >= trie.edges.len() {
-                    return None;
-                }
-                let child_bit = bits.select(node, false).checked_add(1)?;
-                if child_bit >= bits.size() || !bits.get(child_bit) {
-                    return None;
-                }
-                let first_child = bits.rank(child_bit, true).checked_add(1)?;
-                let edge_bit = bits.select(first_child, true);
-                let end_bit = bits.next_clear_bit(edge_bit).min(bits.size());
-                let child_count = end_bit.saturating_sub(edge_bit);
-                let last_child = first_child.checked_add(child_count)?;
-                let edges = trie.edges.get(first_child..last_child)?;
-                let index = edges.binary_search(&character).ok()?;
-                node = first_child + index;
+                node = self.child(node, character)?;
             }
             Some(node)
         }
@@ -1414,37 +1509,74 @@ mod migemo {
 
     /// Controls bounded, ordered dictionary segmentation after romaji conversion.
     ///
-    /// The initial implementation deliberately supports exactly two dictionary
-    /// keys. Both keys must contain at least two Unicode scalar values.
-    /// [`Self::TWO_PART`] waits for a seven-scalar reading by default.
+    /// [`Self::TWO_PART`] preserves the original two-key, two-scalar minimum.
+    /// [`Self::LATTICE`] admits two to four ordered keys, including a one-scalar
+    /// component, and retains the alternatives as a shared query DAG.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct DictionarySegmentation {
-        two_part: bool,
+        mode: DictionarySegmentationMode,
+        min_parts: usize,
+        max_parts: usize,
+        min_part_chars: usize,
         boundary_cost: u32,
         min_reading_chars: usize,
         max_values_per_part: usize,
+        max_states_per_reading: usize,
+        max_edges_per_reading: usize,
         max_expansions_per_reading: usize,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DictionarySegmentationMode {
+        None,
+        TwoPart,
+        Lattice,
     }
 
     impl DictionarySegmentation {
         const DEFAULT_BOUNDARY_COST: u32 = 1;
         const DEFAULT_MIN_READING_CHARS: usize = 7;
         const DEFAULT_MAX_VALUES_PER_PART: usize = 256;
+        const DEFAULT_MAX_STATES_PER_READING: usize = 256;
+        const DEFAULT_MAX_EDGES_PER_READING: usize = 4_096;
         const DEFAULT_MAX_EXPANSIONS_PER_READING: usize = 1_024;
 
         pub const NONE: Self = Self {
-            two_part: false,
+            mode: DictionarySegmentationMode::None,
+            min_parts: 0,
+            max_parts: 0,
+            min_part_chars: 0,
             boundary_cost: 0,
             min_reading_chars: 0,
             max_values_per_part: 0,
+            max_states_per_reading: 0,
+            max_edges_per_reading: 0,
             max_expansions_per_reading: 0,
         };
 
         pub const TWO_PART: Self = Self {
-            two_part: true,
+            mode: DictionarySegmentationMode::TwoPart,
+            min_parts: 2,
+            max_parts: 2,
+            min_part_chars: 2,
             boundary_cost: Self::DEFAULT_BOUNDARY_COST,
             min_reading_chars: Self::DEFAULT_MIN_READING_CHARS,
             max_values_per_part: Self::DEFAULT_MAX_VALUES_PER_PART,
+            max_states_per_reading: Self::DEFAULT_MAX_STATES_PER_READING,
+            max_edges_per_reading: Self::DEFAULT_MAX_EDGES_PER_READING,
+            max_expansions_per_reading: Self::DEFAULT_MAX_EXPANSIONS_PER_READING,
+        };
+
+        pub const LATTICE: Self = Self {
+            mode: DictionarySegmentationMode::Lattice,
+            min_parts: 2,
+            max_parts: 4,
+            min_part_chars: 1,
+            boundary_cost: Self::DEFAULT_BOUNDARY_COST,
+            min_reading_chars: Self::DEFAULT_MIN_READING_CHARS,
+            max_values_per_part: Self::DEFAULT_MAX_VALUES_PER_PART,
+            max_states_per_reading: Self::DEFAULT_MAX_STATES_PER_READING,
+            max_edges_per_reading: Self::DEFAULT_MAX_EDGES_PER_READING,
             max_expansions_per_reading: Self::DEFAULT_MAX_EXPANSIONS_PER_READING,
         };
 
@@ -1455,8 +1587,7 @@ mod migemo {
         }
 
         /// Sets the minimum converted reading length, counted in Unicode scalar
-        /// values, before trying two-part segmentation. Each part must still
-        /// contain at least two scalar values.
+        /// values, before trying segmentation.
         #[must_use]
         pub const fn min_reading_chars(mut self, minimum: usize) -> Self {
             self.min_reading_chars = minimum;
@@ -1467,6 +1598,30 @@ mod migemo {
         #[must_use]
         pub const fn max_values_per_part(mut self, limit: usize) -> Self {
             self.max_values_per_part = limit;
+            self
+        }
+
+        #[must_use]
+        pub const fn max_parts(mut self, limit: usize) -> Self {
+            self.max_parts = limit;
+            self
+        }
+
+        #[must_use]
+        pub const fn min_part_chars(mut self, minimum: usize) -> Self {
+            self.min_part_chars = minimum;
+            self
+        }
+
+        #[must_use]
+        pub const fn max_states_per_reading(mut self, limit: usize) -> Self {
+            self.max_states_per_reading = limit;
+            self
+        }
+
+        #[must_use]
+        pub const fn max_edges_per_reading(mut self, limit: usize) -> Self {
+            self.max_edges_per_reading = limit;
             self
         }
 
@@ -1482,6 +1637,11 @@ mod migemo {
         fn default() -> Self {
             Self::NONE
         }
+    }
+
+    enum SegmentationEmission<'a> {
+        CompleteStrings,
+        Shared(&'a mut dyn FnMut(SharedExpansion) -> bool),
     }
 
     impl RustMigemo {
@@ -1553,11 +1713,13 @@ mod migemo {
         }
     }
 
-    impl JapaneseExpander for RustMigemo {
-        fn expand(
+    impl RustMigemo {
+        fn expand_internal(
             &self,
             term: &str,
             emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+            segmentation_emission: &mut SegmentationEmission<'_>,
+            include_mixed_input: bool,
         ) -> Result<(), ExpansionError> {
             let lower = lowercase_nfc(term);
             let lower = lower.as_ref();
@@ -1569,7 +1731,7 @@ mod migemo {
                 dictionary_segmentation,
                 ..
             } = &self.inner;
-            if !visit_mixed_roman_kana(romaji, lower, emit)? {
+            if include_mixed_input && !visit_mixed_roman_kana(romaji, lower, emit)? {
                 return Ok(());
             }
             let mut romaji_scratch = RomajiScratch::default();
@@ -1624,13 +1786,16 @@ mod migemo {
                     })? {
                         return Ok(false);
                     }
-                    emit_two_part_dictionary_expansions(
+                    emit_dictionary_segmentations(
                         dictionary,
                         safe_keys,
                         reading,
                         InterpretationKind::DictionaryExact,
                         *dictionary_segmentation,
-                        &mut |expansion| emit(apply_reading_reason(expansion, cost, reason)),
+                        cost,
+                        reason,
+                        segmentation_emission,
+                        emit,
                     )
                 };
 
@@ -1735,15 +1900,16 @@ mod migemo {
                             )? {
                                 return Ok(false);
                             }
-                            emit_two_part_dictionary_expansions(
+                            emit_dictionary_segmentations(
                                 dictionary,
                                 safe_keys,
                                 reading,
                                 InterpretationKind::DictionaryPrefix,
                                 *dictionary_segmentation,
-                                &mut |expansion| {
-                                    emit(apply_reading_variant(expansion, cost, variant))
-                                },
+                                cost,
+                                variant.then_some(TransformationReason::LongVowel),
+                                segmentation_emission,
+                                emit,
                             )
                         },
                     )
@@ -1757,6 +1923,43 @@ mod migemo {
                 }
             }
             Ok(())
+        }
+    }
+
+    impl JapaneseExpander for RustMigemo {
+        fn expand(
+            &self,
+            term: &str,
+            emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+        ) -> Result<(), ExpansionError> {
+            self.expand_internal(term, emit, &mut SegmentationEmission::CompleteStrings, true)
+        }
+
+        fn expand_for_query(
+            &self,
+            term: &str,
+            emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+            emit_shared: &mut dyn FnMut(SharedExpansion) -> bool,
+        ) -> Result<(), ExpansionError> {
+            self.expand_internal(
+                term,
+                emit,
+                &mut SegmentationEmission::Shared(emit_shared),
+                true,
+            )
+        }
+
+        fn shared_expansions_for_query(
+            &self,
+            term: &str,
+            emit_shared: &mut dyn FnMut(SharedExpansion) -> bool,
+        ) -> Result<(), ExpansionError> {
+            self.expand_internal(
+                term,
+                &mut |_| true,
+                &mut SegmentationEmission::Shared(emit_shared),
+                false,
+            )
         }
 
         fn shared_mixed_kana_segments<'a>(&'a self, term: &'a str) -> Option<Vec<Vec<&'a str>>> {
@@ -1849,6 +2052,53 @@ mod migemo {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_dictionary_segmentations(
+        dictionary: &CompactDictionary,
+        safe_keys: &SafeKeyTrie,
+        reading: &str,
+        kind: InterpretationKind,
+        segmentation: DictionarySegmentation,
+        base_cost: u32,
+        reason: Option<TransformationReason>,
+        emission: &mut SegmentationEmission<'_>,
+        emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+    ) -> Result<bool, ExpansionError> {
+        match segmentation.mode {
+            DictionarySegmentationMode::None => Ok(true),
+            DictionarySegmentationMode::TwoPart => emit_two_part_dictionary_expansions(
+                dictionary,
+                safe_keys,
+                reading,
+                kind,
+                segmentation,
+                &mut |expansion| emit(apply_reading_reason(expansion, base_cost, reason)),
+            ),
+            DictionarySegmentationMode::Lattice => {
+                let Some(graph) = build_dictionary_segmentation_lattice(
+                    dictionary,
+                    safe_keys,
+                    reading,
+                    kind,
+                    segmentation,
+                    base_cost,
+                    reason,
+                )?
+                else {
+                    return Ok(true);
+                };
+                match emission {
+                    SegmentationEmission::CompleteStrings => enumerate_shared_expansion(
+                        &graph,
+                        segmentation.max_expansions_per_reading,
+                        emit,
+                    ),
+                    SegmentationEmission::Shared(emit_shared) => Ok((**emit_shared)(graph)),
+                }
+            }
+        }
+    }
+
     fn emit_two_part_dictionary_expansions(
         dictionary: &CompactDictionary,
         safe_keys: &SafeKeyTrie,
@@ -1857,7 +2107,7 @@ mod migemo {
         segmentation: DictionarySegmentation,
         emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
     ) -> Result<bool, ExpansionError> {
-        if !segmentation.two_part {
+        if segmentation.mode != DictionarySegmentationMode::TwoPart {
             return Ok(true);
         }
 
@@ -1889,6 +2139,7 @@ mod migemo {
                 safe_keys,
                 &left_key,
                 segmentation.max_values_per_part,
+                "two-part dictionary segmentation",
                 &mut left_values,
             )?;
             if left_values.is_empty() {
@@ -1899,6 +2150,7 @@ mod migemo {
                 safe_keys,
                 &right_key,
                 segmentation.max_values_per_part,
+                "two-part dictionary segmentation",
                 &mut right_values,
             )?;
 
@@ -1927,11 +2179,255 @@ mod migemo {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_dictionary_segmentation_lattice(
+        dictionary: &CompactDictionary,
+        safe_keys: &SafeKeyTrie,
+        reading: &str,
+        kind: InterpretationKind,
+        segmentation: DictionarySegmentation,
+        base_cost: u32,
+        reason: Option<TransformationReason>,
+    ) -> Result<Option<SharedExpansion>, ExpansionError> {
+        const LABEL: &str = "dictionary segmentation lattice";
+        if segmentation.min_parts < 2
+            || segmentation.max_parts < segmentation.min_parts
+            || segmentation.min_part_chars == 0
+        {
+            return Err(ExpansionError::new(
+                "dictionary segmentation lattice has invalid part-count or part-length bounds",
+            ));
+        }
+
+        let boundaries = reading
+            .char_indices()
+            .map(|(offset, _)| offset)
+            .chain(std::iter::once(reading.len()))
+            .collect::<Vec<_>>();
+        let char_count = boundaries.len().saturating_sub(1);
+        let minimum_chars = segmentation
+            .min_part_chars
+            .saturating_mul(segmentation.min_parts);
+        if char_count < minimum_chars || char_count < segmentation.min_reading_chars {
+            return Ok(None);
+        }
+        if segmentation.max_states_per_reading == 0 {
+            return Err(ExpansionError::new(
+                "dictionary segmentation lattice exceeded its limit of 0 states for one reading",
+            ));
+        }
+
+        let mut state_keys = vec![(0usize, 0usize)];
+        let mut state_by_key = BTreeMap::from([((0usize, 0usize), 0usize)]);
+        let mut states = vec![SharedExpansionState {
+            edges: Vec::new(),
+            accepting: None,
+        }];
+        let mut pending = VecDeque::from([0usize]);
+        let mut key = Vec::<u16>::new();
+        let mut values = Vec::<String>::new();
+        let mut edge_count = 0usize;
+
+        while let Some(state_index) = pending.pop_front() {
+            let (position, parts) = state_keys[state_index];
+            if position == char_count || parts >= segmentation.max_parts {
+                continue;
+            }
+
+            let mut trie_node = 1usize;
+            key.clear();
+            'end_positions: for end in position + 1..=char_count {
+                let scalar = &reading[boundaries[end - 1]..boundaries[end]];
+                for unit in scalar.encode_utf16() {
+                    let Some(next) = safe_keys.child(trie_node, unit) else {
+                        break 'end_positions;
+                    };
+                    trie_node = next;
+                    key.push(unit);
+                }
+                if end - position < segmentation.min_part_chars {
+                    continue;
+                }
+                let next_parts = parts + 1;
+                if !segmented_target_is_viable(end, next_parts, char_count, segmentation) {
+                    continue;
+                }
+
+                collect_dictionary_values(
+                    dictionary,
+                    safe_keys,
+                    &key,
+                    segmentation.max_values_per_part,
+                    LABEL,
+                    &mut values,
+                )?;
+                values.retain(|value| !value.is_empty());
+                values.sort();
+                values.dedup();
+                if values.is_empty() {
+                    continue;
+                }
+
+                let target_key = (end, next_parts);
+                let target = if let Some(&known) = state_by_key.get(&target_key) {
+                    known
+                } else {
+                    if states.len() >= segmentation.max_states_per_reading {
+                        return Err(ExpansionError::new(format!(
+                            "{LABEL} exceeded its limit of {} states for one reading",
+                            segmentation.max_states_per_reading
+                        )));
+                    }
+                    let accepting = (end == char_count).then(|| SharedExpansionAcceptance {
+                        kind,
+                        cost: base_cost.saturating_add(
+                            segmentation
+                                .boundary_cost
+                                .saturating_mul(u32::try_from(next_parts - 1).unwrap_or(u32::MAX)),
+                        ),
+                        reason,
+                    });
+                    let next = states.len();
+                    states.push(SharedExpansionState {
+                        edges: Vec::new(),
+                        accepting,
+                    });
+                    state_keys.push(target_key);
+                    state_by_key.insert(target_key, next);
+                    if end < char_count {
+                        pending.push_back(next);
+                    }
+                    next
+                };
+
+                if edge_count.saturating_add(values.len()) > segmentation.max_edges_per_reading {
+                    return Err(ExpansionError::new(format!(
+                        "{LABEL} exceeded its limit of {} edges for one reading",
+                        segmentation.max_edges_per_reading
+                    )));
+                }
+                states[state_index].edges.extend(
+                    values
+                        .iter()
+                        .cloned()
+                        .map(|text| SharedExpansionEdge { text, to: target }),
+                );
+                edge_count += values.len();
+            }
+        }
+
+        let mut live = states
+            .iter()
+            .map(|state| state.accepting.is_some())
+            .collect::<Vec<_>>();
+        loop {
+            let mut changed = false;
+            for index in (0..states.len()).rev() {
+                if !live[index] && states[index].edges.iter().any(|edge| live[edge.to]) {
+                    live[index] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if !live[0] {
+            return Ok(None);
+        }
+
+        let mut remap = vec![usize::MAX; states.len()];
+        let mut retained = Vec::with_capacity(live.iter().filter(|&&value| value).count());
+        for (old, state) in states.into_iter().enumerate() {
+            if live[old] {
+                remap[old] = retained.len();
+                retained.push(state);
+            }
+        }
+        for state in &mut retained {
+            state.edges.retain(|edge| live[edge.to]);
+            for edge in &mut state.edges {
+                edge.to = remap[edge.to];
+            }
+            state.edges.sort_unstable_by(|left, right| {
+                left.text.cmp(&right.text).then(left.to.cmp(&right.to))
+            });
+            state
+                .edges
+                .dedup_by(|left, right| left.text == right.text && left.to == right.to);
+        }
+        Ok(Some(SharedExpansion { states: retained }))
+    }
+
+    fn segmented_target_is_viable(
+        end: usize,
+        parts: usize,
+        char_count: usize,
+        segmentation: DictionarySegmentation,
+    ) -> bool {
+        if end == char_count {
+            return parts >= segmentation.min_parts && parts <= segmentation.max_parts;
+        }
+        if parts >= segmentation.max_parts {
+            return false;
+        }
+        let additional_parts = segmentation.min_parts.saturating_sub(parts).max(1);
+        char_count.saturating_sub(end)
+            >= additional_parts.saturating_mul(segmentation.min_part_chars)
+    }
+
+    fn enumerate_shared_expansion(
+        graph: &SharedExpansion,
+        limit: usize,
+        emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+    ) -> Result<bool, ExpansionError> {
+        fn visit(
+            graph: &SharedExpansion,
+            state: usize,
+            path: &mut String,
+            emitted: &mut usize,
+            limit: usize,
+            emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+        ) -> Result<bool, ExpansionError> {
+            if let Some(accepting) = graph.states[state].accepting {
+                if *emitted >= limit {
+                    return Err(ExpansionError::new(format!(
+                        "dictionary segmentation lattice exceeded its limit of {limit} expansions for one reading"
+                    )));
+                }
+                *emitted += 1;
+                let expansion =
+                    Expansion::borrowed(path, accepting.kind).additional_cost(accepting.cost);
+                let expansion = if let Some(reason) = accepting.reason {
+                    expansion.reason(reason)
+                } else {
+                    expansion
+                };
+                if !emit(expansion) {
+                    return Ok(false);
+                }
+            }
+            for edge in &graph.states[state].edges {
+                let previous_len = path.len();
+                path.push_str(&edge.text);
+                let continued = visit(graph, edge.to, path, emitted, limit, emit)?;
+                path.truncate(previous_len);
+                if !continued {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+
+        visit(graph, 0, &mut String::new(), &mut 0usize, limit, emit)
+    }
+
     fn collect_dictionary_values(
         dictionary: &CompactDictionary,
         safe_keys: &SafeKeyTrie,
         key: &Vec<u16>,
         limit: usize,
+        label: &str,
         output: &mut Vec<String>,
     ) -> Result<(), ExpansionError> {
         output.clear();
@@ -1946,7 +2442,7 @@ mod migemo {
         })?;
         if exceeded {
             return Err(ExpansionError::new(format!(
-                "two-part dictionary segmentation exceeded its limit of {limit} values for one part"
+                "{label} exceeded its limit of {limit} values for one part"
             )));
         }
         Ok(())
@@ -2010,6 +2506,14 @@ mod migemo {
                     "ないか".to_owned(),
                     right.into_iter().map(str::to_owned).collect(),
                 ),
+            ]))
+        }
+
+        fn three_part_dictionary() -> Vec<u8> {
+            compact_dictionary_builder::build(HashMap::from([
+                ("とうきょう".to_owned(), vec!["東京".to_owned()]),
+                ("と".to_owned(), vec!["都".to_owned()]),
+                ("ちょう".to_owned(), vec!["庁".to_owned()]),
             ]))
         }
 
@@ -2326,6 +2830,103 @@ mod migemo {
                 .compile("toukyoutochou")
                 .expect("ordinary written long vowels must compile");
             assert!(!program.terms().is_empty());
+        }
+
+        #[test]
+        fn lattice_segmentation_reaches_three_ordered_parts_with_a_short_middle_key() {
+            let adapter = RustMigemo::from_bytes(three_part_dictionary())
+                .expect("fixture dictionary")
+                .with_reading_variants(ReadingVariants::NONE)
+                .with_dictionary_segmentation(DictionarySegmentation::LATTICE.boundary_cost(3));
+            let mut expansions = Vec::new();
+
+            adapter
+                .expand("toukyoutochou", &mut |expansion| {
+                    expansions.push((
+                        expansion.text().to_owned(),
+                        expansion.kind(),
+                        expansion.cost(),
+                    ));
+                    true
+                })
+                .expect("three-part expansion");
+
+            assert!(expansions.contains(&(
+                "東京都庁".to_owned(),
+                InterpretationKind::DictionaryExact,
+                6,
+            )));
+            assert!(!expansions.iter().any(|(text, _, _)| text == "庁都東京"));
+        }
+
+        #[test]
+        fn query_compiler_keeps_dense_segment_products_as_a_shared_graph() {
+            const VALUES: &[&str] = &["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛"];
+            let dictionary = (1..=4)
+                .map(|length| {
+                    (
+                        "あ".repeat(length),
+                        VALUES.iter().map(|value| (*value).to_owned()).collect(),
+                    )
+                })
+                .collect::<HashMap<_, Vec<String>>>();
+            let bytes = compact_dictionary_builder::build(dictionary);
+            let segmentation = DictionarySegmentation::LATTICE.min_reading_chars(1);
+
+            let direct = RustMigemo::from_bytes(bytes.clone())
+                .expect("fixture dictionary")
+                .with_reading_variants(ReadingVariants::NONE)
+                .with_dictionary_segmentation(segmentation);
+            let error = direct
+                .expand("aaaaaaaa", &mut |_| true)
+                .expect_err("complete-string compatibility API remains explicitly bounded");
+            assert!(error.to_string().contains("limit of 1024 expansions"));
+
+            fn complete_paths(position: usize, parts: usize) -> usize {
+                if position == 8 {
+                    return usize::from((2..=4).contains(&parts));
+                }
+                if parts == 4 {
+                    return 0;
+                }
+                (1..=4)
+                    .filter(|length| position + length <= 8)
+                    .map(|length| 8 * complete_paths(position + length, parts + 1))
+                    .sum()
+            }
+            let completed_products = complete_paths(0, 0);
+            assert!(completed_products > 100_000);
+
+            let shared = RustMigemo::from_bytes(bytes)
+                .expect("fixture dictionary")
+                .with_reading_variants(ReadingVariants::NONE)
+                .with_dictionary_segmentation(segmentation);
+            let program = crate::query::QueryCompiler::new(shared)
+                .compile("aaaaaaaa")
+                .expect("shared lattice does not consume the complete-string output budget");
+            assert!(program.state_count() < completed_products);
+            assert!(program.edge_count() < completed_products);
+            assert!(program.state_count() < 512, "{}", program.state_count());
+            assert!(program.edge_count() < 4_096, "{}", program.edge_count());
+        }
+
+        #[test]
+        fn lattice_segmentation_reports_its_edge_budget() {
+            let adapter = RustMigemo::from_bytes(three_part_dictionary())
+                .expect("fixture dictionary")
+                .with_reading_variants(ReadingVariants::NONE)
+                .with_dictionary_segmentation(
+                    DictionarySegmentation::LATTICE.max_edges_per_reading(1),
+                );
+
+            let error = adapter
+                .expand("toukyoutochou", &mut |_| true)
+                .expect_err("lattice edge truncation must be explicit");
+            assert!(
+                error
+                    .to_string()
+                    .contains("limit of 1 edges for one reading")
+            );
         }
 
         #[test]
