@@ -5,6 +5,7 @@ mod enrich;
 mod index;
 mod input_typo;
 mod japanese;
+mod joint;
 mod model;
 mod normalize;
 mod query;

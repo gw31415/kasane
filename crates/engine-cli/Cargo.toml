@@ -42,5 +42,9 @@ name = "parent_corpus"
 harness = false
 
 [[bench]]
+name = "mixed_corpus"
+harness = false
+
+[[bench]]
 name = "walk_schedule"
 harness = false

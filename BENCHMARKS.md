@@ -502,3 +502,62 @@ not a controlled before/after speedup. Against the Q06 fixed 52-task provider
 quality probe, reachability, rank, Recall@20, and all 32 route summaries stay
 unchanged. One mixed task changes its best explanation from literal mixed-key
 cost 343 to mixed-kana cost 322, and its priority candidate count rises 4→5.
+
+Q07's second candidate-side step derives ordered original/kana choices from
+contiguous, non-overlapping `OriginSpan` word ranges in one field value. A
+query DAG and those candidate choices are scored together, merging DP states
+at each word boundary rather than registering every completed candidate
+spelling. The route requires a matched original character and a matched
+reading character; the evidence is `MixedReading` with source grapheme
+ranges. The actual IPADIC-provider regression reaches `消化器内科` for both
+`消化器naika` and `しょうかき内科`, rejects reversed and different words,
+and removes the old result after updating its original value.
+
+The fixed `provider_quality` evaluator now has 16 candidates and 15 tasks,
+including these two mixed queries. The same benchmark source was run against
+pre-change commit `3f92be4` in a detached worktree with an isolated release
+target, and against the current implementation. Its original 52 task rows
+and 32 summaries retain reachability, rank, and Recall@20. Input-side route
+A misses both new tasks in both builds. Candidate-reading routes B, C, and D
+each change both tasks from unmatched to rank 0 and Recall@20, six task rows
+in total. This fixed fixture shows no added benefit from C over B for these
+two tasks and cannot estimate population Recall or false-positive rates.
+
+The release CLI PTY replay used 100 noise files and an immediate paste of
+`消化器naika` for `消化器内科.txt`. Without a dictionary and with the local
+compact dictionary, the target appeared at rank 0 in 3/3 samples each,
+with zero dropped trace events. In the final optimized CLI binary,
+input-to-target bytes span 3.314–10.098 ms without a dictionary and
+2.483–8.370 ms with it. The script stops at first visibility; 37–85 other
+reading tickets were still pending, and these values
+are neither final-query nor terminal-frame completion times.
+
+Run `cargo test -p kasane-engine --release joint_release_scorer_probe -- --ignored --nocapture` for a fixed, synthetic no-match scorer probe.
+It has 15 query states, five original characters, seven reading characters,
+two word segments, and 12 option characters. Each mode runs 32 batches of
+128 calls with alternating order. Across five serial invocations of the
+same optimized test executable, the two existing single-string surface
+matches have p95 201–247 ns per call pair and the added joint match has p95
+244–299 ns per call; the joint scratch retains 4,096 bytes. This is a warm,
+tiny core measurement. It does not give a 10,000-candidate p95, indexing
+cost, or query-to-display latency.
+
+Run `cargo bench -p kasane-cli --bench mixed_corpus -- 10000` for a separate
+10,000-candidate stress fixture. It registers 9,999 `消化器外科` stems and one
+`消化器内科` stem with distinct paths, 60,000 derived representations from the
+real embedded IPADIC provider, and four workers. The exact bench source and
+manifest were copied to the detached `3f92be4` worktree and each engine
+was built into its own release target. In five alternating process pairs,
+the target is unreachable before the joint route and rank 0 afterward.
+Final packed word offsets and a boxed segment array raise counted Engine
+payload from 56,981,054 to 58,781,054 bytes, an extra 180 bytes per item;
+the initial uncompressed joint prototype added 360 bytes per item. Sampled
+registration RSS ranges move from 94,896–95,104 to 97,664–97,840 KiB.
+Registration time ranges are 103.939–106.014 ms before and
+106.134–107.912 ms after. Complete-query wall time ranges are
+6.414–6.536 ms before and 6.529–7.782 ms after, while summed four-worker
+scoring time ranges are 8.273–11.176 and 12.548–15.859 ms. These five
+samples cannot separate the new scorer work from the target's Top-K trace
+and publication cost. Repeating one medical stem is a stress case rather
+than a representative file-name distribution, and RSS is a checkpoint
+rather than an update peak.

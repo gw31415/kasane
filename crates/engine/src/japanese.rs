@@ -304,7 +304,7 @@ fn emit_mixed_input_paths(
     complete
 }
 
-fn is_han(ch: char) -> bool {
+pub(crate) fn is_han(ch: char) -> bool {
     matches!(
         ch as u32,
         0x3007 | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF

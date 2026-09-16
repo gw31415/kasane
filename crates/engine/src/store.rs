@@ -5,6 +5,7 @@ use std::sync::{Arc, Weak};
 
 use thiserror::Error;
 
+use crate::joint::JointCandidate;
 use crate::model::{
     Batch, FieldId, Item, ItemId, ItemRevision, MAX_REPRESENTATIONS_PER_ITEM, MemoryDiagnostics,
     Mutation, Normalization, ProducerEpoch, ReplaceMode, RepresentationState, SourceId,
@@ -38,6 +39,7 @@ pub(crate) struct PreparedRepresentation {
     pub provider: ProviderIdentity,
     pub confidence: crate::representation::Confidence,
     pub cost: u32,
+    pub joint: Option<JointCandidate>,
 }
 
 const MAX_PARENT_INTERN_KEYS: usize = 4_096;
@@ -66,16 +68,20 @@ impl ParentRepresentationInterner {
     fn get_or_prepare(
         &mut self,
         input: crate::representation::RepresentationInput,
-        original_parent: &str,
+        original_parent: &PreparedText,
         normalization: Normalization,
     ) -> Arc<PreparedRepresentation> {
-        if original_parent.len() > MAX_PARENT_INTERN_SOURCE_BYTES {
+        if original_parent.original.len() > MAX_PARENT_INTERN_SOURCE_BYTES {
             self.misses += 1;
-            return Arc::new(PreparedRepresentation::from_input(input, normalization));
+            return Arc::new(PreparedRepresentation::from_input(
+                input,
+                normalization,
+                Some(original_parent),
+            ));
         }
-        let key = self
-            .hash_builder
-            .hash_one((normalization, original_parent, &input));
+        let key =
+            self.hash_builder
+                .hash_one((normalization, original_parent.original.as_str(), &input));
         if let Some(entries) = self.entries.get_mut(&key) {
             let prior_source_bytes = entries
                 .iter()
@@ -88,7 +94,7 @@ impl ParentRepresentationInterner {
                     .map(|entry| entry.original_parent.len())
                     .sum::<usize>();
             for entry in entries {
-                if entry.original_parent.as_ref() == original_parent
+                if entry.original_parent.as_ref() == original_parent.original
                     && let Some(shared) = entry.representation.upgrade()
                     && shared.kind == input.kind()
                     && shared.text.original == input.text()
@@ -103,7 +109,11 @@ impl ParentRepresentationInterner {
             }
         }
         self.misses += 1;
-        let prepared = Arc::new(PreparedRepresentation::from_input(input, normalization));
+        let prepared = Arc::new(PreparedRepresentation::from_input(
+            input,
+            normalization,
+            Some(original_parent),
+        ));
         if self
             .entries
             .get(&key)
@@ -112,7 +122,7 @@ impl ParentRepresentationInterner {
             return prepared;
         }
         while (!self.entries.contains_key(&key) && self.entries.len() >= MAX_PARENT_INTERN_KEYS)
-            || self.retained_source_bytes + original_parent.len()
+            || self.retained_source_bytes + original_parent.original.len()
                 > MAX_PARENT_INTERN_RETAINED_SOURCE_BYTES
         {
             let Some(oldest) = self.insertion_order.pop_front() else {
@@ -129,12 +139,12 @@ impl ParentRepresentationInterner {
         if !self.entries.contains_key(&key) {
             self.insertion_order.push_back(key);
         }
-        self.retained_source_bytes += original_parent.len();
+        self.retained_source_bytes += original_parent.original.len();
         self.entries
             .entry(key)
             .or_default()
             .push(ParentInternEntry {
-                original_parent: Arc::from(original_parent),
+                original_parent: Arc::from(original_parent.original.as_str()),
                 representation: Arc::downgrade(&prepared),
             });
         prepared
@@ -189,8 +199,7 @@ impl PreparedItem {
         let parent_value = fields
             .iter()
             .find(|field: &&PreparedField| field.id.as_str() == "parent")
-            .and_then(|field| field.values.first())
-            .map(|value| value.original.as_str());
+            .and_then(|field| field.values.first());
         let representations = representations
             .into_iter()
             .map(|representation| {
@@ -201,9 +210,16 @@ impl PreparedItem {
                 {
                     parent_interner.get_or_prepare(representation, parent_value, normalization)
                 } else {
+                    let original = representation.origins().first().and_then(|origin| {
+                        fields
+                            .iter()
+                            .find(|field| &field.id == origin.field_id())
+                            .and_then(|field| field.values.get(origin.value_index()))
+                    });
                     Arc::new(PreparedRepresentation::from_input(
                         representation,
                         normalization,
+                        original,
                     ))
                 }
             })
@@ -222,15 +238,26 @@ impl PreparedRepresentation {
     fn from_input(
         representation: crate::representation::RepresentationInput,
         normalization: Normalization,
+        original: Option<&PreparedText>,
     ) -> Self {
         let (kind, text, origins, provider, confidence, cost) = representation.into_parts();
+        let text = prepare(text, normalization);
+        let joint = if matches!(
+            kind,
+            RepresentationKind::ReadingKana | RepresentationKind::ReadingMixed
+        ) {
+            original.and_then(|original| JointCandidate::from_reading(original, &text, &origins))
+        } else {
+            None
+        };
         Self {
             kind,
-            text: prepare(text, normalization),
+            text,
             origins,
             provider,
             confidence,
             cost,
+            joint,
         }
     }
 }
@@ -1357,6 +1384,9 @@ fn add_prepared_item_memory(
             representation.text.chars.capacity() * std::mem::size_of::<PreparedChar>();
         memory.origin_span_capacity_bytes +=
             representation.origins.capacity() * std::mem::size_of::<OriginSpan>();
+        if let Some(joint) = &representation.joint {
+            memory.corpus_header_payload_bytes += joint.retained_capacity_bytes();
+        }
     }
 }
 
@@ -1564,6 +1594,7 @@ mod tests {
                 4,
             ),
             normalization,
+            None,
         ));
         interner.entries.insert(
             key,
@@ -1574,16 +1605,18 @@ mod tests {
         );
         interner.insertion_order.push_back(key);
         interner.retained_source_bytes = parent.len();
-        let prepared = interner.get_or_prepare(input.clone(), parent, normalization);
+        let prepared_parent = prepare(parent.to_owned(), normalization);
+        let prepared = interner.get_or_prepare(input.clone(), &prepared_parent, normalization);
         assert!(!Arc::ptr_eq(&prepared, &wrong));
         assert_eq!(prepared.text.original, input.text());
-        let same = interner.get_or_prepare(input.clone(), parent, normalization);
+        let same = interner.get_or_prepare(input.clone(), &prepared_parent, normalization);
         assert!(Arc::ptr_eq(&prepared, &same));
         let changed_normalization = Normalization {
             kana_equivalent: false,
             ..normalization
         };
-        let changed = interner.get_or_prepare(input, parent, changed_normalization);
+        let changed_parent = prepare(parent.to_owned(), changed_normalization);
+        let changed = interner.get_or_prepare(input, &changed_parent, changed_normalization);
         assert!(!Arc::ptr_eq(&prepared, &changed));
     }
 
@@ -1607,14 +1640,15 @@ mod tests {
             )
         };
         let long_parent = "x".repeat(MAX_PARENT_INTERN_SOURCE_BYTES + 1);
+        let long_prepared = prepare(long_parent.clone(), Normalization::default());
         let first = interner.get_or_prepare(
             input_for(&long_parent),
-            &long_parent,
+            &long_prepared,
             Normalization::default(),
         );
         let second = interner.get_or_prepare(
             input_for(&long_parent),
-            &long_parent,
+            &long_prepared,
             Normalization::default(),
         );
         assert!(!Arc::ptr_eq(&first, &second));
@@ -1625,7 +1659,8 @@ mod tests {
         for number in 0..(MAX_PARENT_INTERN_KEYS + 1) {
             let parent = format!("{number:04}-{}", "x".repeat(507));
             assert_eq!(parent.len(), MAX_PARENT_INTERN_SOURCE_BYTES);
-            interner.get_or_prepare(input_for(&parent), &parent, Normalization::default());
+            let prepared = prepare(parent.clone(), Normalization::default());
+            interner.get_or_prepare(input_for(&parent), &prepared, Normalization::default());
         }
         assert_eq!(interner.entries.len(), MAX_PARENT_INTERN_KEYS);
         assert!(interner.evictions >= 1);

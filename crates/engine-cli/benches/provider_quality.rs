@@ -227,6 +227,16 @@ const TASKS: &[Task] = &[
         target: "known-around-unknown",
         group: "mixed-unknown",
     },
+    Task {
+        query: "消化器naika",
+        target: "digestive",
+        group: "mixed-source-reading",
+    },
+    Task {
+        query: "しょうかき内科",
+        target: "digestive",
+        group: "mixed-source-reading",
+    },
 ];
 
 struct AnalyzedCase {

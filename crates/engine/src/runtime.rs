@@ -2149,16 +2149,27 @@ impl Coordinator {
                 },
             )?;
             let (kind, text, origins, provider, confidence, cost) = representation.into_parts();
+            let text = prepare(text, self.config.normalization);
+            let joint = if matches!(
+                kind,
+                crate::representation::RepresentationKind::ReadingKana
+                    | crate::representation::RepresentationKind::ReadingMixed
+            ) {
+                crate::joint::JointCandidate::from_reading(original, &text, &origins)
+            } else {
+                None
+            };
             let mut proposed = item.as_ref().clone();
             proposed
                 .representations
                 .push(Arc::new(PreparedRepresentation {
                     kind,
-                    text: prepare(text, self.config.normalization),
+                    text,
                     origins,
                     provider,
                     confidence,
                     cost,
+                    joint,
                 }));
             Some(proposed)
         } else {

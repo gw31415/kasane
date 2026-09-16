@@ -9,6 +9,8 @@ use crate::align::{
     AlignError, AlignmentQuality, AlignmentSummary, Cancellation, ScoreScratch, match_cancellable,
     trace_cancellable,
 };
+use crate::japanese::is_han;
+use crate::joint;
 use crate::model::{
     AlignmentCosts, FeatureCosts, FieldId, Highlight, InterpretationKind, MatchEvidence,
     MatchQuality, RankTier, Score, SearchProfile, TransformationReason,
@@ -66,6 +68,7 @@ impl ChoiceTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChoiceAlignment {
     Graph(AlignmentSummary),
+    Joint(AlignmentSummary),
     ReadingLiteral(AlignmentSummary),
     Typo { cost: u32, edits: u16 },
 }
@@ -73,7 +76,9 @@ enum ChoiceAlignment {
 impl ChoiceAlignment {
     fn cost(self) -> u32 {
         match self {
-            Self::Graph(summary) | Self::ReadingLiteral(summary) => summary.cost,
+            Self::Graph(summary) | Self::Joint(summary) | Self::ReadingLiteral(summary) => {
+                summary.cost
+            }
             Self::Typo { cost, .. } => cost,
         }
     }
@@ -190,6 +195,7 @@ pub(crate) fn probe_item_terms<C: Cancellation>(
                     };
                     let (interpretation, typing_correction) = match choice.alignment {
                         ChoiceAlignment::Graph(summary)
+                        | ChoiceAlignment::Joint(summary)
                         | ChoiceAlignment::ReadingLiteral(summary) => {
                             (Some(summary.interpretation), false)
                         }
@@ -224,6 +230,7 @@ where
     C: Cancellation,
 {
     let mut best: Option<(u32, FieldChoice, FieldId, usize)> = None;
+    let mut joint_limit = None;
     for (field_index, field) in item.fields.iter().enumerate() {
         let field_cost = profile.cost_for(&field.id);
         for (value_index, value) in field.values.iter().enumerate() {
@@ -300,9 +307,9 @@ where
         };
         if let Some(alignment) = reading_literal {
             let quality = match alignment {
-                ChoiceAlignment::Graph(summary) | ChoiceAlignment::ReadingLiteral(summary) => {
-                    summary.quality
-                }
+                ChoiceAlignment::Graph(summary)
+                | ChoiceAlignment::Joint(summary)
+                | ChoiceAlignment::ReadingLiteral(summary) => summary.quality,
                 ChoiceAlignment::Typo { .. } => unreachable!("reading literal cannot be a typo"),
             };
             let tier = if quality == AlignmentQuality::Exact
@@ -328,6 +335,48 @@ where
             if representation.kind == RepresentationKind::ReadingRomaji {
                 // A valid unfinished prefix is a prediction, not a typo.
                 continue;
+            }
+        }
+
+        if eligible_joint_term(term)
+            && let Some(joint) = &representation.joint
+            && let Some(original) = item
+                .fields
+                .iter()
+                .find(|field| &field.id == field_id)
+                .and_then(|field| field.values.get(value_index))
+        {
+            let alignment = match joint::match_cancellable(
+                &mut scratch.joint,
+                joint::JointAlignmentInput {
+                    graph: &term.graph,
+                    candidate: joint,
+                    original,
+                    reading: &representation.text,
+                    costs: profile.costs(),
+                    max_cells: program.limits().max_dp_cells,
+                },
+                cancellation,
+            ) {
+                Ok(alignment) => alignment,
+                Err(limit @ AlignError::ResourceLimit { .. }) => {
+                    joint_limit.get_or_insert(limit);
+                    None
+                }
+                Err(other) => return Err(other.into()),
+            };
+            if let Some(alignment) = alignment {
+                let choice = FieldChoice {
+                    target: ChoiceTarget::Representation {
+                        representation_index,
+                    },
+                    alignment: ChoiceAlignment::Joint(alignment),
+                    tier: RankTier::GENERAL,
+                };
+                let combined = base_cost
+                    .checked_add(alignment.cost)
+                    .ok_or(RankError::ScoreOverflow)?;
+                consider_choice(&mut best, combined, choice, field_id, value_index);
             }
         }
 
@@ -376,7 +425,28 @@ where
         consider_choice(&mut best, combined, choice, field_id, value_index);
     }
 
+    if best.is_none()
+        && let Some(limit) = joint_limit
+    {
+        return Err(limit.into());
+    }
     Ok(best.map(|(cost, choice, _, _)| (cost, choice)))
+}
+
+fn eligible_joint_term(term: &TermProgram) -> bool {
+    if term.match_kind != TermMatch::Fuzzy {
+        return false;
+    }
+    let mut has_han = false;
+    let mut has_other_letter = false;
+    for ch in term.original.chars() {
+        if is_han(ch) {
+            has_han = true;
+        } else if ch.is_alphabetic() {
+            has_other_letter = true;
+        }
+    }
+    has_han && has_other_letter
 }
 
 fn literal_reading_match(
@@ -732,6 +802,7 @@ fn trace_choice<C: Cancellation>(
                 alignment_cost,
                 typing_cost,
                 steps,
+                source_ranges,
             ) = match choice.alignment {
                 ChoiceAlignment::Graph(expected) => {
                     let Some(alignment) = trace_cancellable(
@@ -764,6 +835,50 @@ fn trace_choice<C: Cancellation>(
                         alignment.summary.cost,
                         0,
                         Vec::new(),
+                        false,
+                    )
+                }
+                ChoiceAlignment::Joint(expected) => {
+                    let Some(joint) = &representation.joint else {
+                        return Err(RankError::InconsistentTrace);
+                    };
+                    let Some(original) = item
+                        .fields
+                        .iter()
+                        .find(|field| field.id == *origin.field_id())
+                        .and_then(|field| field.values.get(value_index))
+                    else {
+                        return Err(RankError::InconsistentTrace);
+                    };
+                    let Some(alignment) = joint::trace_cancellable(
+                        joint::JointAlignmentInput {
+                            graph: &term.graph,
+                            candidate: joint,
+                            original,
+                            reading: &representation.text,
+                            costs: profile.costs(),
+                            max_cells: program.limits().max_dp_cells,
+                        },
+                        cancellation,
+                    )?
+                    else {
+                        return Err(RankError::InconsistentTrace);
+                    };
+                    if alignment.summary != expected {
+                        return Err(RankError::InconsistentTrace);
+                    }
+                    (
+                        alignment.summary.interpretation,
+                        MatchQuality::MixedReading,
+                        vec![
+                            alignment.summary.reason,
+                            representation_reason(representation.kind),
+                        ],
+                        alignment.ranges,
+                        alignment.summary.cost,
+                        0,
+                        Vec::new(),
+                        true,
                     )
                 }
                 ChoiceAlignment::ReadingLiteral(expected) => {
@@ -791,6 +906,7 @@ fn trace_choice<C: Cancellation>(
                         summary.cost,
                         0,
                         Vec::new(),
+                        false,
                     )
                 }
                 ChoiceAlignment::Typo { cost, edits } => {
@@ -826,10 +942,15 @@ fn trace_choice<C: Cancellation>(
                         0,
                         corrected.cost(),
                         corrected.steps().to_vec(),
+                        false,
                     )
                 }
             };
-            let ranges = map_representation_ranges(&represented_ranges, &representation.origins);
+            let ranges = if source_ranges {
+                represented_ranges
+            } else {
+                map_representation_ranges(&represented_ranges, &representation.origins)
+            };
             if ranges.is_empty() {
                 return Err(RankError::InconsistentTrace);
             }

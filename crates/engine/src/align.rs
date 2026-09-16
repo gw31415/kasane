@@ -1,5 +1,6 @@
 use thiserror::Error;
 
+use crate::joint::JointScoreScratch;
 use crate::model::AlignmentCosts;
 use crate::model::{InterpretationKind, TransformationReason};
 use crate::normalize::{Boundary, PreparedText};
@@ -99,11 +100,12 @@ impl<M: Copy + Default> Scratch<M> {
 #[derive(Debug, Default)]
 pub(crate) struct ScoreScratch {
     inner: Scratch<MatchMark>,
+    pub(crate) joint: JointScoreScratch,
 }
 
 impl ScoreScratch {
     pub(crate) fn retained_capacity_bytes(&self) -> usize {
-        self.inner.retained_capacity_bytes()
+        self.inner.retained_capacity_bytes() + self.joint.retained_capacity_bytes()
     }
 }
 
