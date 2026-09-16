@@ -500,6 +500,7 @@ pub enum MatchQuality {
 pub enum TransformationReason {
     Literal,
     Kana,
+    Prediction,
     LongVowel,
     DictionaryExact,
     DictionaryPrefix,

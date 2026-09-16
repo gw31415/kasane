@@ -59,6 +59,76 @@ fn ime_n_apostrophe_matches_a_different_reading_than_unseparated_ni() {
 }
 
 #[test]
+fn pending_n_prediction_is_replaced_when_the_next_key_resolves_the_reading() {
+    let engine = Engine::new(EngineConfig::default(), RomanKanaExpander::standard())
+        .expect("dictionary-free IME engine");
+    let source = engine.create_source("fixture").expect("source");
+    let provider = ProviderIdentity::new("curated-kana", "1", 1).expect("identity");
+    for (key, original, kana) in [("kan", "勘", "かん"), ("kani", "蟹", "かに")] {
+        source
+            .upsert(Item::new(key).field("stem", original).representation(
+                RepresentationInput::new(
+                    RepresentationKind::ReadingKana,
+                    kana,
+                    vec![OriginSpan::new(
+                        FieldId::new("stem"),
+                        0,
+                        0..original.len(),
+                        0..kana.len(),
+                    )],
+                    provider.clone(),
+                    Confidence::CERTAIN,
+                    0,
+                ),
+            ))
+            .expect("reading fixture");
+    }
+
+    let pending = complete(&engine, "kan");
+    assert_eq!(pending.results()[0].item_id().key_utf8(), Some("kan"));
+    let predicted = pending
+        .results()
+        .iter()
+        .find(|result| result.item_id().key_utf8() == Some("kani"))
+        .expect("pending n predicts the ni continuation");
+    assert_eq!(predicted.score().tier(), RankTier::GENERAL);
+    assert_eq!(predicted.evidence()[0].quality(), MatchQuality::Prefix);
+    assert!(
+        predicted.evidence()[0]
+            .reasons()
+            .contains(&TransformationReason::Prediction)
+    );
+
+    let revision = engine
+        .submit_query("kani")
+        .expect("submit resolved query")
+        .wait()
+        .expect("compile resolved query");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let resolved = loop {
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        if snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete {
+            break snapshot;
+        }
+        assert!(Instant::now() < deadline, "resolved query timed out");
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert!(resolved.query_revision() > pending.query_revision());
+    assert_eq!(resolved.results().len(), 1);
+    assert_eq!(resolved.results()[0].item_id().key_utf8(), Some("kani"));
+    assert_eq!(
+        resolved.results()[0].score().tier(),
+        RankTier::READING_EXACT
+    );
+    assert!(
+        !resolved.results()[0].evidence()[0]
+            .reasons()
+            .contains(&TransformationReason::Prediction)
+    );
+    engine.shutdown().expect("shutdown");
+}
+
+#[test]
 fn standalone_long_vowel_path_promotes_a_dense_candidate_reading() {
     for (variants, expected_tier, long_vowel_reason) in [
         (ReadingVariants::NONE, RankTier::GENERAL, false),
@@ -101,6 +171,60 @@ fn standalone_long_vowel_path_promotes_a_dense_candidate_reading() {
         );
         engine.shutdown().expect("shutdown");
     }
+}
+
+#[test]
+fn kana_long_mark_path_prefers_biiru_without_equating_it_to_biru() {
+    let engine = Engine::new(EngineConfig::default(), RomanKanaExpander::standard())
+        .expect("standalone engine");
+    let source = engine.create_source("fixture").expect("source");
+    source
+        .apply_batch(
+            Batch::new()
+                .upsert(Item::new("building").field("stem", "ビル"))
+                .upsert(Item::new("beer").field("stem", "ビール")),
+        )
+        .expect("long-vowel fixtures");
+
+    let short = complete(&engine, "biru");
+    assert_eq!(short.results()[0].item_id().key_utf8(), Some("building"));
+    let beer_from_short = short
+        .results()
+        .iter()
+        .find(|result| result.item_id().key_utf8() == Some("beer"))
+        .expect("ordinary fuzzy matching may retain the wider candidate");
+    assert_eq!(beer_from_short.score().tier(), RankTier::GENERAL);
+    assert!(
+        !beer_from_short.evidence()[0]
+            .reasons()
+            .contains(&TransformationReason::LongVowel)
+    );
+
+    let written_long = complete(&engine, "biiru");
+    assert_eq!(written_long.results()[0].item_id().key_utf8(), Some("beer"));
+    assert_eq!(
+        written_long.results()[0].score().tier(),
+        RankTier::READING_EXACT
+    );
+    assert!(
+        written_long.results()[0].evidence()[0]
+            .reasons()
+            .contains(&TransformationReason::LongVowel)
+    );
+    engine.shutdown().expect("shutdown");
+
+    let exact_only = Engine::new(
+        EngineConfig::default(),
+        RomanKanaExpander::standard().with_reading_variants(ReadingVariants::NONE),
+    )
+    .expect("exact-only engine");
+    exact_only
+        .create_source("fixture")
+        .expect("source")
+        .upsert(Item::new("beer").field("stem", "ビール"))
+        .expect("beer fixture");
+    assert!(complete(&exact_only, "biiru").results().is_empty());
+    exact_only.shutdown().expect("shutdown");
 }
 
 #[derive(Debug)]

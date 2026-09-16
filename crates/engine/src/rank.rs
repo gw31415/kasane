@@ -306,13 +306,16 @@ where
             .map(ChoiceAlignment::Graph)
         };
         if let Some(alignment) = reading_literal {
-            let quality = match alignment {
+            let (quality, interpretation) = match alignment {
                 ChoiceAlignment::Graph(summary)
                 | ChoiceAlignment::Joint(summary)
-                | ChoiceAlignment::ReadingLiteral(summary) => summary.quality,
+                | ChoiceAlignment::ReadingLiteral(summary) => {
+                    (summary.quality, summary.interpretation)
+                }
                 ChoiceAlignment::Typo { .. } => unreachable!("reading literal cannot be a typo"),
             };
             let tier = if quality == AlignmentQuality::Exact
+                && interpretation != InterpretationKind::DictionaryPrefix
                 && !matches!(
                     representation.kind,
                     RepresentationKind::ReadingMixed | RepresentationKind::ReadingMixedRomaji
@@ -656,7 +659,9 @@ fn rank_tier(
         && term.original == value.original
     {
         RankTier::ORIGINAL_EXACT
-    } else if alignment.quality == AlignmentQuality::Exact {
+    } else if alignment.quality == AlignmentQuality::Exact
+        && alignment.interpretation != InterpretationKind::DictionaryPrefix
+    {
         if alignment.interpretation == InterpretationKind::Literal {
             RankTier::NORMALIZED_EXACT
         } else {
@@ -827,7 +832,12 @@ fn trace_choice<C: Cancellation>(
                 field_id: field.id.clone(),
                 value_index,
                 interpretation: alignment.summary.interpretation,
-                quality: evidence_quality(choice.tier, alignment.summary.quality, None),
+                quality: evidence_quality(
+                    choice.tier,
+                    alignment.summary.quality,
+                    alignment.summary.interpretation,
+                    None,
+                ),
                 reasons: vec![alignment.summary.reason],
                 ranges: highlight_ranges(value, &alignment.positions),
                 costs: FeatureCosts {
@@ -883,6 +893,7 @@ fn trace_choice<C: Cancellation>(
                         evidence_quality(
                             choice.tier,
                             alignment.summary.quality,
+                            alignment.summary.interpretation,
                             Some(representation.kind),
                         ),
                         reasons,
@@ -957,7 +968,12 @@ fn trace_choice<C: Cancellation>(
                     let positions = (0..term.normalized.chars().count()).collect::<Vec<_>>();
                     (
                         InterpretationKind::Literal,
-                        evidence_quality(choice.tier, summary.quality, Some(representation.kind)),
+                        evidence_quality(
+                            choice.tier,
+                            summary.quality,
+                            summary.interpretation,
+                            Some(representation.kind),
+                        ),
                         vec![
                             TransformationReason::Literal,
                             representation_reason(representation.kind),
@@ -1072,6 +1088,7 @@ fn map_representation_ranges(
 fn evidence_quality(
     tier: RankTier,
     quality: AlignmentQuality,
+    interpretation: InterpretationKind,
     representation: Option<RepresentationKind>,
 ) -> MatchQuality {
     if tier == RankTier::ORIGINAL_EXACT {
@@ -1079,6 +1096,9 @@ fn evidence_quality(
     }
     if tier == RankTier::READING_EXACT {
         return MatchQuality::ReadingExact;
+    }
+    if interpretation == InterpretationKind::DictionaryPrefix {
+        return MatchQuality::Prefix;
     }
     if quality == AlignmentQuality::Exact
         && matches!(
@@ -1241,6 +1261,21 @@ mod tests {
             .expect("score")
             .expect("match");
         assert!(exact < prefix);
+        assert_eq!(prefix.tier(), RankTier::GENERAL);
+        let traced = trace_result(
+            &QueryCompiler::new(StaticExpander::new().with(
+                "kensak",
+                "検索",
+                InterpretationKind::DictionaryPrefix,
+            ))
+            .compile("kensak")
+            .expect("prefix trace program"),
+            item,
+            prefix,
+            &SearchProfile::default(),
+        )
+        .expect("prefix trace");
+        assert_eq!(traced.evidence[0].quality(), MatchQuality::Prefix);
     }
 
     #[test]

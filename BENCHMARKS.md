@@ -659,3 +659,42 @@ with first target PTY bytes 0.858–3.697 ms after input. `kani` leaves
 that target absent after final convergence in 3/3 samples. Each run reports
 zero dropped trace events. The positive samples stop at first visibility,
 so their times do not represent final search or terminal-frame completion.
+
+Q08's pending-key slice connects the standard table's predictive traversal to
+the dictionary-free route. A lone `n` and incomplete two-letter IME keys such
+as `sh` emit at most 32 completed readings. `nn` and `n'` remain exact moraic-n
+spellings, while an ordinary complete two-letter word such as `go` keeps only
+its literal path. Predictions use the existing prefix cost of 12 and carry a
+separate `Prediction` reason; even an exact candidate-reading alignment remains
+in the General tier with Prefix quality.
+
+An engine fixture searches `kan` over `かん` and `かに`: the exact `かん` reading
+ranks first and `かに` remains a predicted result. Replacing the query with
+`kani` advances the query revision, leaves only `かに`, promotes it to
+ReadingExact, and removes the `Prediction` reason. A CLI search-loop event
+replay checks the same `kan` to `kani` transition and rejects the old displayed
+candidate. The fixed 16-candidate, 16-task, four-route provider probe
+(`/tmp/kasane-q08-pending-provider-quality.jsonl`) has the same 64 task
+outcomes and 40 summaries as the preceding Q08 baseline. These fixtures do not
+measure broad one- and two-letter false-positive rates or real input latency.
+
+The current release CLI binary (SHA-256
+`621b3a4e6d850e2a278d0ef6cf924913c9a9c55ed97797eaa3936598d6eafbbe`)
+was replayed through a real PTY with 100 noise files and immediate paste.
+`kan` displayed `かに.txt` through `dictionary_prefix` in 3/3 samples; the
+last input byte to target byte range was 1.061–5.323 ms. A separate resolved
+`kani` run kept `かん.txt` absent after complete convergence in 3/3 samples,
+with input-to-complete ranges of 7.029–13.686 ms. Normal and target trace drops
+were zero in all six runs. These are three-sample PTY-byte observations from
+separate processes, not terminal-frame latency percentiles or a live two-query
+transition measurement.
+
+The same Q08 slice adds a bounded kana-side long-mark route after exact romaji
+conversion. Each route changes one or two consecutive long-vowel kana into
+`ー`, emits at most 32 variants, and adds cost 2 per changed position. In the
+engine contract, `biiru` ranks `ビール` as ReadingExact with a LongVowel
+reason, while `biru` keeps `ビル` first and does not make `ビール` an
+equivalent long-vowel path. `koohii` and `kouhii` both reach `こーひー` at
+cost 4. Disabling `ReadingVariants` removes the route. These fixed fixtures
+establish the intended ordering and bound; the cost and false-positive rate
+have not yet been calibrated against a representative search corpus.

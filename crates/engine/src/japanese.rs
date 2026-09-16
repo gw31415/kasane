@@ -5,7 +5,10 @@ use std::fmt;
 use std::path::Path;
 
 use crate::model::{InterpretationKind, TransformationReason};
-use crate::romaji::{RomajiScratch, RomajiTable, ime_romaji_byte_at};
+use crate::romaji::{PredictionKind, RomajiScratch, RomajiTable, ime_romaji_byte_at};
+
+const MAX_STANDALONE_PREDICTIONS: usize = 32;
+const MAX_KANA_LONG_MARK_VARIANTS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expansion<'a> {
@@ -139,10 +142,11 @@ impl JapaneseExpander for LiteralOnly {
 
 /// Dictionary-free IME romaji interpretation for candidate kana readings.
 ///
-/// The query compiler always keeps the original literal. Only complete ASCII
-/// romaji terms of at least three characters are converted; unconverted Latin
-/// fragments, numbers, and symbols stay on the literal path. Dictionary word
-/// surfaces and incomplete-key predictions are handled by separate routes.
+/// The query compiler always keeps the original literal. Complete ASCII
+/// romaji terms of at least three characters are converted, while `nn` and
+/// `n'` explicitly complete a shorter moraic-n. A pending `n` or a two-letter
+/// IME prefix such as `sh` emits bounded, penalized predictions. Other short
+/// Latin terms, numbers, and symbols stay on the literal path.
 #[derive(Debug, Clone)]
 pub struct RomanKanaExpander {
     table: RomajiTable,
@@ -185,7 +189,9 @@ impl JapaneseExpander for RomanKanaExpander {
         term: &str,
         emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
     ) -> Result<(), ExpansionError> {
-        if term.len() < 3 {
+        let character_count = term.chars().count();
+        let pending_moraic_n = term.eq_ignore_ascii_case("n");
+        if character_count < 2 && !pending_moraic_n {
             return Ok(());
         }
         if !term.char_indices().all(|(position, ch)| {
@@ -202,24 +208,66 @@ impl JapaneseExpander for RomanKanaExpander {
             Cow::Owned(term.to_lowercase())
         };
         let variants = standalone_bounded_variants(&lower, self.reading_variants);
+        let exact = character_count >= 3 || matches!(lower.as_ref(), "nn" | "n'");
+        let spelling_bound = spelling_variant_bound(&lower, variants).max(usize::from(exact));
+        let mut kana_long_mark_budget = MAX_KANA_LONG_MARK_VARIANTS.min(
+            variants
+                .max_generated_spellings
+                .saturating_sub(spelling_bound),
+        );
         let mut spelling = String::with_capacity(lower.len());
+        let mut kana_variant = String::with_capacity(lower.len());
+        let mut kana_long_mark_positions = Vec::new();
         let mut scratch = RomajiScratch::default();
+        let mut predictions = 0usize;
         let flow =
             variants.visit_spellings(&lower, &mut spelling, &mut |spelling, cost, variant| {
+                if exact
+                    && !self
+                        .table
+                        .visit_exact(spelling, &mut scratch, &mut |reading| {
+                            if reading
+                                .chars()
+                                .all(|ch| matches!(ch as u32, 0x3041..=0x3096 | 0x30FC))
+                            {
+                                if !emit(apply_reading_variant(
+                                    Expansion::borrowed(reading, InterpretationKind::Kana),
+                                    cost,
+                                    variant,
+                                )) {
+                                    return Ok::<_, ExpansionError>(false);
+                                }
+                                Ok(visit_kana_long_mark_variants(
+                                    reading,
+                                    cost,
+                                    variants,
+                                    &mut kana_long_mark_budget,
+                                    &mut kana_variant,
+                                    &mut kana_long_mark_positions,
+                                    emit,
+                                ))
+                            } else {
+                                Ok(true)
+                            }
+                        })?
+                {
+                    return Ok(false);
+                }
                 self.table
-                    .visit_exact(spelling, &mut scratch, &mut |reading| {
-                        if reading
-                            .chars()
-                            .all(|ch| matches!(ch as u32, 0x3041..=0x3096 | 0x30FC))
-                        {
-                            Ok::<_, ExpansionError>(emit(apply_reading_variant(
-                                Expansion::borrowed(reading, InterpretationKind::Kana),
-                                cost,
-                                variant,
-                            )))
-                        } else {
-                            Ok(true)
+                    .visit_predictive(spelling, &mut scratch, &mut |reading, prediction| {
+                        if prediction == PredictionKind::Exact {
+                            return Ok(true);
                         }
+                        if predictions == MAX_STANDALONE_PREDICTIONS {
+                            return Ok(false);
+                        }
+                        predictions += 1;
+                        Ok(emit(apply_reading_variant(
+                            Expansion::borrowed(reading, InterpretationKind::DictionaryPrefix)
+                                .reason(TransformationReason::Prediction),
+                            cost,
+                            variant,
+                        )))
                     })
             })?;
         if flow == SpellingFlow::LimitReached {
@@ -233,7 +281,7 @@ impl JapaneseExpander for RomanKanaExpander {
     }
 
     fn generation(&self) -> u64 {
-        2
+        3
     }
 
     fn retained_payload_bytes(&self) -> Option<usize> {
@@ -339,6 +387,110 @@ fn spelling_variant_bound(term: &str, variants: ReadingVariants) -> usize {
         counts = next;
     }
     counts.into_iter().fold(0usize, usize::saturating_add)
+}
+
+fn visit_kana_long_mark_variants(
+    reading: &str,
+    base_cost: u32,
+    variants: ReadingVariants,
+    remaining_budget: &mut usize,
+    buffer: &mut String,
+    positions: &mut Vec<usize>,
+    emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+) -> bool {
+    if !variants.kana_long_marks || *remaining_budget == 0 {
+        return true;
+    }
+    positions.clear();
+    let mut previous_vowel = None;
+    for (position, ch) in reading.char_indices() {
+        let vowel = kana_vowel(ch);
+        if previous_vowel
+            .zip(vowel)
+            .is_some_and(|(previous, current)| is_kana_long_vowel(previous, current))
+        {
+            positions.push(position);
+        }
+        previous_vowel = vowel;
+    }
+
+    for &position in positions.iter() {
+        if *remaining_budget == 0 {
+            return true;
+        }
+        write_kana_long_mark_variant(reading, &[position], buffer);
+        *remaining_budget -= 1;
+        if !emit(
+            Expansion::borrowed(buffer, InterpretationKind::Kana)
+                .additional_cost(base_cost.saturating_add(ReadingVariants::KANA_LONG_MARK_COST))
+                .reason(TransformationReason::LongVowel),
+        ) {
+            return false;
+        }
+    }
+    for left in 0..positions.len() {
+        for right in left + 1..positions.len() {
+            if *remaining_budget == 0 {
+                return true;
+            }
+            write_kana_long_mark_variant(reading, &[positions[left], positions[right]], buffer);
+            *remaining_budget -= 1;
+            if !emit(
+                Expansion::borrowed(buffer, InterpretationKind::Kana)
+                    .additional_cost(
+                        base_cost
+                            .saturating_add(ReadingVariants::KANA_LONG_MARK_COST.saturating_mul(2)),
+                    )
+                    .reason(TransformationReason::LongVowel),
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn write_kana_long_mark_variant(reading: &str, positions: &[usize], buffer: &mut String) {
+    buffer.clear();
+    buffer.reserve(reading.len());
+    let mut copied = 0usize;
+    for &position in positions {
+        buffer.push_str(&reading[copied..position]);
+        buffer.push('ー');
+        let replaced = reading[position..]
+            .chars()
+            .next()
+            .expect("long-vowel position is a character boundary");
+        copied = position + replaced.len_utf8();
+    }
+    buffer.push_str(&reading[copied..]);
+}
+
+fn is_kana_long_vowel(previous: char, current: char) -> bool {
+    match previous {
+        'a' => current == 'a',
+        'i' => current == 'i',
+        'u' => current == 'u',
+        'e' => matches!(current, 'e' | 'i'),
+        'o' => matches!(current, 'o' | 'u'),
+        _ => false,
+    }
+}
+
+fn kana_vowel(ch: char) -> Option<char> {
+    match ch {
+        'ぁ' | 'あ' | 'か' | 'が' | 'さ' | 'ざ' | 'た' | 'だ' | 'な' | 'は' | 'ば' | 'ぱ'
+        | 'ま' | 'ゃ' | 'や' | 'ら' | 'ゎ' | 'わ' | 'ゕ' => Some('a'),
+        'ぃ' | 'い' | 'き' | 'ぎ' | 'し' | 'じ' | 'ち' | 'ぢ' | 'に' | 'ひ' | 'び' | 'ぴ'
+        | 'み' | 'り' | 'ゐ' => Some('i'),
+        'ぅ' | 'う' | 'く' | 'ぐ' | 'す' | 'ず' | 'つ' | 'づ' | 'ぬ' | 'ふ' | 'ぶ' | 'ぷ'
+        | 'む' | 'ゅ' | 'ゆ' | 'る' | 'ゔ' => Some('u'),
+        'ぇ' | 'え' | 'け' | 'げ' | 'せ' | 'ぜ' | 'て' | 'で' | 'ね' | 'へ' | 'べ' | 'ぺ'
+        | 'め' | 'れ' | 'ゑ' | 'ゖ' => Some('e'),
+        'ぉ' | 'お' | 'こ' | 'ご' | 'そ' | 'ぞ' | 'と' | 'ど' | 'の' | 'ほ' | 'ぼ' | 'ぽ'
+        | 'も' | 'ょ' | 'よ' | 'ろ' | 'を' => Some('o'),
+        _ => None,
+    }
 }
 
 const MAX_MIXED_ROMAN_SEGMENT_VARIANTS: usize = 256;
@@ -477,6 +629,35 @@ mod mixed_input_tests {
     }
 
     #[test]
+    fn standalone_pending_keys_are_predictions_while_explicit_n_is_exact() {
+        let expander = RomanKanaExpander::standard();
+        for (query, expected) in [("n", ["な", "に"]), ("sh", ["し", "しゃ"])] {
+            let mut predicted = Vec::new();
+            expander
+                .expand(query, &mut |value| {
+                    assert_eq!(value.kind(), InterpretationKind::DictionaryPrefix);
+                    assert_eq!(
+                        value.transformation_reason(),
+                        Some(TransformationReason::Prediction)
+                    );
+                    predicted.push(value.text().to_owned());
+                    true
+                })
+                .expect("bounded prediction");
+            assert!(predicted.len() <= MAX_STANDALONE_PREDICTIONS);
+            for reading in expected {
+                assert!(
+                    predicted.iter().any(|value| value == reading),
+                    "{query}: {predicted:?}"
+                );
+            }
+        }
+        assert_eq!(expansions(&expander, "nn"), vec!["ん"]);
+        assert_eq!(expansions(&expander, "n'"), vec!["ん"]);
+        assert!(expansions(&expander, "go").is_empty());
+    }
+
+    #[test]
     fn standalone_long_vowel_path_is_weighted_and_short_keys_stay_exact() {
         let expander = RomanKanaExpander::standard();
         for (query, expected_cost, reading) in [
@@ -508,6 +689,43 @@ mod mixed_input_tests {
             !expansions(&exact_only, "syokaki")
                 .iter()
                 .any(|reading| reading == "しょうかき")
+        );
+    }
+
+    #[test]
+    fn written_kana_long_vowels_can_use_a_bounded_long_mark_path() {
+        let expander = RomanKanaExpander::standard();
+        for (query, expected, expected_cost) in [
+            ("biiru", "びーる", 2),
+            ("koohii", "こーひー", 4),
+            ("kouhii", "こーひー", 4),
+        ] {
+            let mut outcomes = Vec::new();
+            expander
+                .expand(query, &mut |value| {
+                    if value.text() == expected {
+                        outcomes.push((value.cost(), value.transformation_reason()));
+                    }
+                    true
+                })
+                .expect("kana long mark");
+            assert!(
+                outcomes.contains(&(expected_cost, Some(TransformationReason::LongVowel))),
+                "{query}: {outcomes:?}"
+            );
+        }
+        assert!(
+            !expansions(&expander, "biru")
+                .iter()
+                .any(|value| value == "びーる")
+        );
+        assert!(
+            !expansions(
+                &expander.with_reading_variants(ReadingVariants::NONE),
+                "biiru"
+            )
+            .iter()
+            .any(|value| value == "びーる")
         );
     }
 
@@ -647,6 +865,7 @@ impl JapaneseExpander for StaticExpander {
 pub struct ReadingVariants {
     omitted_long_vowels: bool,
     marked_long_vowels: bool,
+    kana_long_marks: bool,
     max_omitted_long_vowels: usize,
     max_generated_spellings: usize,
 }
@@ -654,10 +873,12 @@ pub struct ReadingVariants {
 impl ReadingVariants {
     const DEFAULT_MAX_GENERATED_SPELLINGS: usize = 256;
     const OMITTED_LONG_VOWEL_COST: u32 = 5;
+    const KANA_LONG_MARK_COST: u32 = 2;
 
     pub const NONE: Self = Self {
         omitted_long_vowels: false,
         marked_long_vowels: false,
+        kana_long_marks: false,
         max_omitted_long_vowels: 0,
         max_generated_spellings: 0,
     };
@@ -665,6 +886,7 @@ impl ReadingVariants {
     pub const COMMON: Self = Self {
         omitted_long_vowels: true,
         marked_long_vowels: true,
+        kana_long_marks: true,
         max_omitted_long_vowels: usize::MAX,
         max_generated_spellings: Self::DEFAULT_MAX_GENERATED_SPELLINGS,
     };
@@ -687,6 +909,15 @@ impl ReadingVariants {
         self
     }
 
+    #[must_use]
+    pub const fn kana_long_marks(mut self, enabled: bool) -> Self {
+        self.kana_long_marks = enabled;
+        if enabled && self.max_generated_spellings == 0 {
+            self.max_generated_spellings = Self::DEFAULT_MAX_GENERATED_SPELLINGS;
+        }
+        self
+    }
+
     /// Caps the number of omitted letters in one spelling. Explicitly
     /// written macrons and circumflexes do not consume this budget.
     #[must_use]
@@ -696,8 +927,9 @@ impl ReadingVariants {
     }
 
     /// Bounds optional spelling candidates independently from the query
-    /// expansion budget. The original spelling is not counted. Expansion
-    /// fails explicitly rather than silently truncating when this limit is
+    /// expansion budget. Kana long-mark variants share any remaining capacity
+    /// after the spelling paths have been reserved. Expansion fails explicitly
+    /// rather than silently truncating spelling paths when this limit is
     /// exceeded.
     #[must_use]
     pub const fn max_generated_spellings(mut self, limit: usize) -> Self {
@@ -763,9 +995,10 @@ impl SpellingPath {
 }
 
 fn apply_reading_variant<'a>(expansion: Expansion<'a>, cost: u32, variant: bool) -> Expansion<'a> {
+    let has_explicit_reason = expansion.transformation_reason().is_some();
     let combined_cost = expansion.cost().saturating_add(cost);
     let expansion = expansion.additional_cost(combined_cost);
-    if variant {
+    if variant && !has_explicit_reason {
         expansion.reason(TransformationReason::LongVowel)
     } else {
         expansion
@@ -926,7 +1159,7 @@ mod migemo {
     use unicode_normalization::{UnicodeNormalization, is_nfc};
 
     use super::*;
-    use crate::romaji::{PredictionKind, RomajiScratch, RomajiTable};
+    use crate::romaji::{RomajiScratch, RomajiTable};
 
     #[derive(Debug, Error)]
     pub enum MigemoError {

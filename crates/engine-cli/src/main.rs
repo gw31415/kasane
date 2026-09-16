@@ -4533,6 +4533,58 @@ mod tests {
     }
 
     #[test]
+    fn pending_n_results_are_replaced_after_the_next_input_event() {
+        let engine = Engine::new(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("dictionary-free engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        source
+            .apply_batch(
+                Batch::new()
+                    .upsert(file_item(PathBuf::from("かん.txt")))
+                    .upsert(file_item(PathBuf::from("かに.txt"))),
+            )
+            .expect("files");
+        source.set_state(SourceState::Ready).expect("ready");
+        let shared = Arc::new(Shared::new());
+        shared.publish_discovery_ready(2, DiscoveryStats::default());
+        let worker_engine = engine.clone();
+        let worker_shared = Arc::clone(&shared);
+        let (repaint_tx, _repaint_rx) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || search_loop(worker_engine, worker_shared, repaint_tx));
+
+        shared.observe_input("kan");
+        wait_until(|| {
+            let state = shared.lock();
+            state.view.query == "kan"
+                && matches!(state.view.status, SearchStatus::Complete)
+                && state
+                    .view
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.path == Path::new("かん.txt"))
+                && state
+                    .view
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.path == Path::new("かに.txt"))
+        });
+
+        shared.observe_input("kani");
+        wait_until(|| {
+            let state = shared.lock();
+            state.view.query == "kani"
+                && matches!(state.view.status, SearchStatus::Complete)
+                && state.view.candidates.len() == 1
+                && state.view.candidates[0].path == Path::new("かに.txt")
+        });
+        assert!(!shared.render("kani").contains("かん.txt"));
+
+        shared.stop();
+        worker.join().expect("search worker");
+        engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
     fn stale_results_do_not_replace_the_current_query() {
         let shared = Shared::new();
         shared.observe_input("old");
