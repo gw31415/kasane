@@ -722,3 +722,61 @@ artifacts are `/tmp/kasane-q08-mora-baseline-quality.jsonl` and
 `/tmp/kasane-q08-mora-provider-quality.jsonl`. These controlled triples prove
 exact English preservation only for two strings and do not estimate false
 positives for ordinary names or the broader English-identifier population.
+
+## Dictionary segmentation lattice
+
+`crates/engine/benches/dictionary_segmentation.rs` compares disabled input-side
+segmentation, the CLI's existing two-part mode, and the opt-in shared lattice.
+The fixture deliberately omits whole-compound entries, includes a three-part
+reading with a one-character middle key, a reversed-order negative, and a
+short input guarded by the default seven-character threshold. It also reports
+the compiled query graph for a dense dictionary whose completed split products
+would number 133,184.
+
+```sh
+KASANE_SEGMENTATION_SAMPLES=100 \
+  cargo bench -p kasane-engine --bench dictionary_segmentation
+```
+
+On the local release run of 2026-09-16, two-part segmentation reached one of
+two positive tasks and the default lattice reached both. Neither matched the
+reversed target, and neither expanded the short guarded input. The two-part
+positive tasks compiled at p50 6.958 and 6.291 us; the lattice compiled at
+9.209 and 9.834 us. The dense case retained 34 states and 344 edges rather
+than materializing 133,184 products; the compatibility API stopped explicitly
+at its 1,024-output bound. This is a tiny controlled dictionary. The CLI keeps
+two-part mode until a real compact dictionary and broader false-positive corpus
+justify changing the default.
+
+## Incremental romaji prefix experiment
+
+`crates/engine/benches/incremental_query.rs` replays `sh→shi`, `kan→kani`, an
+unfinished dictionary word, a carried-sokuon spelling, and every prefix of a
+long compound. Every row records synchronous submission, first target
+visibility, and complete-Snapshot time. The final `kani` Snapshot must not
+contain the candidate reached by the pending `kan` interpretation.
+
+Run disabled and opt-in reuse in separate warmed processes so build time and
+the other mode's cache do not enter a sample:
+
+```sh
+KASANE_INCREMENTAL_SAMPLES=200 KASANE_INCREMENTAL_MODES=disabled \
+  cargo bench -p kasane-engine --bench incremental_query
+KASANE_INCREMENTAL_SAMPLES=200 KASANE_INCREMENTAL_MODES=reuse \
+  cargo bench -p kasane-engine --bench incremental_query
+```
+
+The opt-in cache stores at most eight confirmed prefixes, 64 output paths per
+prefix, and 64 KiB of output text. Pending `n`, `sh`, and carried consonants are
+recomputed. In the 2026-09-16 local release comparison, all targets remained
+visible and every final forbidden-candidate check was false. Across 200 long
+compound sequences the cache reported 156,400 reused bytes, 73,600 newly
+confirmed bytes, 4,000 unstable bytes, no overflow, and at most 1,304 bytes of
+retained payload. Timing did not improve consistently: warmed p50 submission
+for final `kensaku`, `tamitti`, and `shoukakinaika` was 16.500/13.542/38.125 us
+with reuse disabled and 18.792/14.750/43.042 us with reuse enabled. Some
+intermediate prefixes improved, so the small synthetic result does not prove a
+general slowdown, but it does not justify product activation. `RomajiTable`
+therefore leaves this cache disabled by default. The benchmark does not measure
+real compact-dictionary traversal, large-corpus candidate scoring, terminal
+frame completion, or population false-positive rates.

@@ -529,3 +529,21 @@ Engineの二候補試験では`kan`に対し`かん`を確定一致として先�
 かな側の長音記号・促音・拗音変種は、ローマ字綴り経路を予約した後の既存256件枠を共有し、合計32経路までとする。同種の変更だけを最大2か所まで組み合わせ、ローマ字長音補正済み経路とは促音・拗音を重ねない。漢字を含む混在文字列へ後処理を適用すると既存解釈が増えることを比較中に検出したため、全体がひらがなと長音記号だけの確定読みに限定した。辞書なしRomanKanaとcompact辞書の両経路に同じ変種を接続した。
 
 実provider品質評価を22候補・22課題へ拡張し、`gakou`に英字完全一致`gakou`・正確なかな`がこう`・補正対象`学校`、`shiyou`に英字完全一致`shiyou`・正確なかな`しよう`・補正対象`賞`を同居させた。同じ評価器を直前commit`2009056`と現版で実行し、従来16課題×4方式の64課題行ではstatus、matcher到達、順位、Recall@20、入力解釈、term outcomeの変化は0件だった。新規課題は全方式で英字完全一致が順位0、正確なかなが順位1、補正候補が順位2である。`賞`は全方式で未到達から到達へ、`学校`は入力側Aで未到達から到達へ変わった。候補読みB/Dは`学校`へ従来も広い部分列で到達しており、term費用が189から185へ下がった。比較ファイルは`/tmp/kasane-q08-mora-baseline-quality.jsonl`と`/tmp/kasane-q08-mora-provider-quality.jsonl`である。二つの英字完全一致を守ったことは確認できたが、意味的に補正候補が不正解となる実入力群の誤提示率、一般の英字識別子への副作用、費用2/4の校正は未評価のため、Q08の採否完了条件として残す。
+
+## 31. Q09辞書trie分割ラティス（2026-09-16）
+
+既存の`DictionarySegmentation::TWO_PART`を残し、比較用の`LATTICE`を追加した。LATTICEはcompact辞書のkey trieを読み位置から遅延探索し、既定で二語から四語、一語一文字以上を許す。辞書値は分割状態間のlabel付き辺として保持し、QueryCompilerは完成した表記文字列の直積を作らず共有DAGを直接query graphへ接続する。読み一件当たり状態256、辺4,096、各辞書keyの値256、直接Expansion APIの完成出力1,024を個別に制限し、超過は明示エラーにする。TypoExpandingと混在IME経路も共有DAGを失わず転送する。従来TWO_PARTの左右二文字・二語という意味とCLI既定は変更していない。
+
+小辞書の正例は`しょうかき+ないか`と`とうきょう+と+ちょう`、難負例は同じ語の逆順、短入力は`と+ちょう`である。LATTICEは正例2/2、TWO_PARTは1/2、無効時は0/2へ到達した。逆順は全方式で不一致、既定七文字guardでは短入力も不一致で、`min_reading_chars(4)`を明示した方式だけ短語へ到達した。8文字の読みの各1–4文字keyへ8表記ずつ置いた密な辞書では完成分割の理論値133,184件に対し、共有query graphは34 state・344 edgeだった。直接Expansion APIは通常経路を含む1,026件をemitした時点で上限エラーを返し、黙って切り捨てなかった。
+
+release・100標本の制御ベンチでは、TWO_PARTの二つの正例query構築p50は6.958/6.291 μs、LATTICEは9.209/9.834 μsだった。密な共有DAGはp50 69.375 μs。この差は小さなwarm辞書のquery構築だけで、実compact辞書のfalse positive、provider読みとの重複、入力から画面まで、候補100万件の照合費用を示さない。そのため実装と比較器は保持するがCLIを直ちにLATTICEへ切り替えず、実provider corpusでの増分Recall・誤提示・状態数を次の採否条件にする。Q09の制御条件は満たしたが、製品既定の変更はdeferredである。
+
+## 32. Q10未完入力と確定接頭辞の再利用比較（2026-09-16）
+
+未完入力の意味契約はQ08第三段で実装済みである。単独`n`と`sh`等の未完IME keyは最大32件の`Prediction`経路とprefix費用を持ち、`nn`/`n'`は確定、通常の入力削除とは別根拠である。`kan→kani`では新しいQueryRevisionだけを公開し、`かん`由来の古い予測を復活させない。Q10ではその上に、追加入力で意味が変わらないローマ字接頭辞だけを保持する実験を追加した。
+
+RomajiTableの試作cacheは、現在の末尾がrule trieの未完prefix、より長いkeyを持つterminal、または促音carryなら、そのrule開始位置より前だけを確定とする。次の入力が確定byte列をそのまま含む場合にだけ変換済み出力を再利用し、未確定suffixはexact/predictiveの双方で再計算する。backspace、`sh→shi`、`kan→kani→kan→kan'`、`tamitt→tamitti`をcache無効の全変換と比較し、出力集合が一致した。cacheは8 prefix、prefix当たり64出力、出力文字列64 KiBに制限し、超過時は全変換へ戻る。前回Top-K、候補評価、辞書検索結果は再利用しない。
+
+同じ6候補を使うreleaseベンチで、`sh→shi`、`kan→kani`、`kensak→kensaku`、`tamitt→tamitti`、`sh`から`shoukakinaika`までの各prefixを測った。全prefixで対象が表示され、200標本すべての最終`kani`で旧`かん`候補は不在だった。長い系列では再利用156,400 byte、新規確定73,600 byte、未確定4,000 byte、overflow 0、保持payload最大1,304 Bを記録した。一方、warm-up後に別processで測ったp50 submitは、無効/有効の順に最終`kensaku` 16.500/18.792 μs、`tamitti` 13.542/14.750 μs、`shoukakinaika` 38.125/43.042 μsで、他の途中prefixには改善と悪化が混在した。first-correctも一貫した改善ではなかった。少数候補・同一機・短い文字列の結果で一般的な遅延悪化は断定しないが、既定有効化の根拠にはならない。
+
+したがって確定境界・上限・比較器はopt-in試作として残し、RomajiTableの既定経路はcache用allocationとlockを持たない。Q10の予測・世代置換契約は採用し、接頭辞cacheはdeviated/rejected、実compact辞書のfrontier再利用や長い入力分布が得られるまで製品へ入れない。次はQ11として、二文字以下の実在候補読みprefix索引を用い、短入力の初回正解と誤提示を候補集合側で比較する。

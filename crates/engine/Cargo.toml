@@ -33,3 +33,7 @@ required-features = ["migemo", "bench-heap-profile"]
 name = "dictionary_segmentation"
 harness = false
 required-features = ["migemo"]
+
+[[bench]]
+name = "incremental_query"
+harness = false

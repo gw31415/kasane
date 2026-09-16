@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use thiserror::Error;
 use unicode_normalization::{UnicodeNormalization, is_nfc};
@@ -24,6 +24,53 @@ pub enum RomajiTableError {
 #[derive(Clone)]
 pub struct RomajiTable {
     inner: Arc<CompiledTable>,
+    incremental: Option<Arc<Mutex<IncrementalCache>>>,
+}
+
+const MAX_INCREMENTAL_PREFIXES: usize = 8;
+const MAX_INCREMENTAL_PREFIX_OUTPUTS: usize = 64;
+const MAX_INCREMENTAL_PREFIX_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Bounded counters for the confirmed-prefix conversion cache.
+///
+/// The cache only retains input that cannot change when more keys are appended.
+/// Pending suffixes such as `n`, `sh`, and a carried sokuon consonant are always
+/// converted again. These counters measure conversion work, not dictionary
+/// lookup, query graph construction, candidate scoring, or UI latency.
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RomajiIncrementalDiagnostics {
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub reused_input_bytes: u64,
+    pub newly_confirmed_input_bytes: u64,
+    pub unstable_input_bytes: u64,
+    pub cache_overflows: u64,
+    pub cached_prefixes: usize,
+    pub cached_output_paths: usize,
+    pub cached_payload_bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct IncrementalCache {
+    entries: VecDeque<ConfirmedPrefix>,
+    counters: IncrementalCounters,
+}
+
+#[derive(Debug, Default)]
+struct IncrementalCounters {
+    hits: u64,
+    misses: u64,
+    reused_input_bytes: u64,
+    newly_confirmed_input_bytes: u64,
+    unstable_input_bytes: u64,
+    overflows: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ConfirmedPrefix {
+    input: String,
+    outputs: Vec<String>,
 }
 
 impl fmt::Debug for RomajiTable {
@@ -53,6 +100,7 @@ impl RomajiTable {
         });
         Self {
             inner: Arc::clone(inner),
+            incremental: None,
         }
     }
 
@@ -73,6 +121,50 @@ impl RomajiTable {
             + table.rules.len() * std::mem::size_of::<CompiledRule>()
             + table.readings.len() * std::mem::size_of::<TextRange>()
             + table.text.len()
+            + self
+                .incremental_cache()
+                .as_deref()
+                .map_or(0, incremental_payload_bytes)
+    }
+
+    /// Returns counters and retained payload for the bounded confirmed-prefix
+    /// cache. It is intended for tests and benchmark attribution.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn incremental_diagnostics(&self) -> RomajiIncrementalDiagnostics {
+        let Some(cache) = self.incremental_cache() else {
+            return RomajiIncrementalDiagnostics::default();
+        };
+        RomajiIncrementalDiagnostics {
+            cache_hits: cache.counters.hits,
+            cache_misses: cache.counters.misses,
+            reused_input_bytes: cache.counters.reused_input_bytes,
+            newly_confirmed_input_bytes: cache.counters.newly_confirmed_input_bytes,
+            unstable_input_bytes: cache.counters.unstable_input_bytes,
+            cache_overflows: cache.counters.overflows,
+            cached_prefixes: cache.entries.len(),
+            cached_output_paths: cache.entries.iter().map(|entry| entry.outputs.len()).sum(),
+            cached_payload_bytes: incremental_payload_bytes(&cache),
+        }
+    }
+
+    /// Clears confirmed prefixes and counters without changing the immutable
+    /// conversion rules. Interactive benchmarks use this for a cold-query
+    /// comparison; normal callers do not need to call it.
+    #[doc(hidden)]
+    pub fn clear_incremental_cache(&self) {
+        if let Some(mut cache) = self.incremental_cache() {
+            *cache = IncrementalCache::default();
+        }
+    }
+
+    /// Enables or disables confirmed-prefix reuse for controlled comparisons.
+    /// Disabling it does not change conversion results or the rule table.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_incremental_cache(mut self, enabled: bool) -> Self {
+        self.incremental = enabled.then(|| Arc::new(Mutex::new(IncrementalCache::default())));
+        self
     }
 
     pub(crate) fn visit_exact<E>(
@@ -81,8 +173,19 @@ impl RomajiTable {
         scratch: &mut RomajiScratch,
         visit: &mut impl FnMut(&str) -> Result<bool, E>,
     ) -> Result<bool, E> {
-        scratch.output.clear();
-        visit_exact_from(&self.inner, input, 0, &mut scratch.output, visit)
+        if self.incremental.is_none() {
+            scratch.output.clear();
+            return visit_exact_from(&self.inner, input, 0, &mut scratch.output, visit);
+        }
+        let (position, prefixes) = self.prepare_incremental(input);
+        for prefix in prefixes {
+            scratch.output.clear();
+            scratch.output.push_str(&prefix);
+            if !visit_exact_from(&self.inner, input, position, &mut scratch.output, visit)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The same longest-rule interpretation as `visit_exact`, kept as
@@ -114,16 +217,107 @@ impl RomajiTable {
         scratch: &mut RomajiScratch,
         visit: &mut impl FnMut(&str, PredictionKind) -> Result<bool, E>,
     ) -> Result<bool, E> {
-        scratch.output.clear();
-        scratch.seen_predictions.clear();
-        visit_predictive_from(
-            &self.inner,
-            input,
-            0,
-            &mut scratch.output,
-            &mut scratch.seen_predictions,
-            visit,
-        )
+        if self.incremental.is_none() {
+            scratch.output.clear();
+            scratch.seen_predictions.clear();
+            return visit_predictive_from(
+                &self.inner,
+                input,
+                0,
+                &mut scratch.output,
+                &mut scratch.seen_predictions,
+                visit,
+            );
+        }
+        let (position, prefixes) = self.prepare_incremental(input);
+        for prefix in prefixes {
+            scratch.output.clear();
+            scratch.output.push_str(&prefix);
+            scratch.seen_predictions.clear();
+            if !visit_predictive_from(
+                &self.inner,
+                input,
+                position,
+                &mut scratch.output,
+                &mut scratch.seen_predictions,
+                visit,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn prepare_incremental(&self, input: &str) -> (usize, Vec<String>) {
+        let mut cache = self
+            .incremental_cache()
+            .expect("incremental preparation requires an enabled cache");
+        let confirmed_end = self.inner.confirmed_prefix_end(input);
+        let best = cache
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.input.len() <= confirmed_end && input.starts_with(&entry.input)
+            })
+            .max_by_key(|(_, entry)| entry.input.len())
+            .map(|(index, _)| index);
+        let (reused_end, reused_outputs) = if let Some(index) = best {
+            let entry = cache
+                .entries
+                .remove(index)
+                .expect("the selected prefix exists");
+            let reused_end = entry.input.len();
+            let outputs = entry.outputs.clone();
+            cache.entries.push_back(entry);
+            cache.counters.hits = cache.counters.hits.saturating_add(1);
+            cache.counters.reused_input_bytes = cache
+                .counters
+                .reused_input_bytes
+                .saturating_add(reused_end as u64);
+            (reused_end, outputs)
+        } else {
+            cache.counters.misses = cache.counters.misses.saturating_add(1);
+            (0, vec![String::new()])
+        };
+        let mut position = reused_end;
+        let mut outputs = reused_outputs;
+        if confirmed_end > reused_end {
+            match extend_confirmed_outputs(&self.inner, input, reused_end, confirmed_end, &outputs)
+            {
+                Some(confirmed) => {
+                    position = confirmed_end;
+                    outputs = confirmed;
+                    cache.counters.newly_confirmed_input_bytes = cache
+                        .counters
+                        .newly_confirmed_input_bytes
+                        .saturating_add((confirmed_end - reused_end) as u64);
+                    insert_confirmed_prefix(
+                        &mut cache.entries,
+                        ConfirmedPrefix {
+                            input: input[..confirmed_end].to_owned(),
+                            outputs: outputs.clone(),
+                        },
+                    );
+                }
+                None => {
+                    cache.counters.overflows = cache.counters.overflows.saturating_add(1);
+                }
+            }
+        }
+        cache.counters.unstable_input_bytes = cache
+            .counters
+            .unstable_input_bytes
+            .saturating_add((input.len() - position) as u64);
+        (position, outputs)
+    }
+
+    fn incremental_cache(&self) -> Option<MutexGuard<'_, IncrementalCache>> {
+        self.incremental.as_ref().map(|cache| {
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
     }
 }
 
@@ -336,6 +530,7 @@ impl RomajiTableBuilder {
         }
         Ok(RomajiTable {
             inner: Arc::new(CompiledTable::compile(self.rules)),
+            incremental: None,
         })
     }
 }
@@ -540,6 +735,45 @@ impl CompiledTable {
         longest
     }
 
+    /// Returns the byte boundary before the suffix whose interpretation may
+    /// change when more input arrives. A terminal rule is stable only when no
+    /// longer rule shares the complete remaining key and it retains no input.
+    fn confirmed_prefix_end(&self, input: &str) -> usize {
+        let mut position = 0usize;
+        while position < input.len() {
+            let remaining = &input[position..];
+            if let Some(node_index) = self.prefix_node(remaining) {
+                let node = &self.nodes[node_index];
+                let terminal_count = usize::from(node.terminal_rule.is_some());
+                let has_longer_rule = node.descendant_rule_count > terminal_count;
+                let stable_terminal = node
+                    .terminal_rule
+                    .is_some_and(|rule| !has_longer_rule && self.rules[rule].retain_bytes == 0);
+                return if stable_terminal {
+                    input.len()
+                } else {
+                    position
+                };
+            }
+
+            if let Some((rule_index, matched_bytes)) = self.longest_rule(remaining) {
+                let rule = &self.rules[rule_index];
+                let next = position + matched_bytes - rule.retain_bytes;
+                if next <= position {
+                    return position;
+                }
+                position = next;
+            } else {
+                let ch = remaining
+                    .chars()
+                    .next()
+                    .expect("position is before the input end");
+                position += ch.len_utf8();
+            }
+        }
+        input.len()
+    }
+
     fn descendant_rules(&self, node: usize) -> &[CompiledRule] {
         let node = &self.nodes[node];
         if node.descendant_rule_count == 0 {
@@ -566,6 +800,69 @@ impl CompiledTable {
     fn text(&self, range: TextRange) -> &str {
         &self.text[range.start..range.start + range.len]
     }
+}
+
+fn extend_confirmed_outputs(
+    table: &CompiledTable,
+    input: &str,
+    start: usize,
+    end: usize,
+    prefixes: &[String],
+) -> Option<Vec<String>> {
+    debug_assert!(start <= end);
+    debug_assert!(input.is_char_boundary(start));
+    debug_assert!(input.is_char_boundary(end));
+    let confirmed_input = &input[..end];
+    let mut outputs = Vec::<String>::new();
+    let mut output_bytes = 0usize;
+    let mut overflow = false;
+    for prefix in prefixes {
+        let mut output = prefix.clone();
+        let completed =
+            visit_exact_from(table, confirmed_input, start, &mut output, &mut |value| {
+                if outputs.iter().any(|known| known == value) {
+                    return Ok::<_, ()>(true);
+                }
+                if outputs.len() == MAX_INCREMENTAL_PREFIX_OUTPUTS
+                    || output_bytes.saturating_add(value.len())
+                        > MAX_INCREMENTAL_PREFIX_OUTPUT_BYTES
+                {
+                    overflow = true;
+                    return Ok(false);
+                }
+                output_bytes += value.len();
+                outputs.push(value.to_owned());
+                Ok(true)
+            })
+            .expect("the confirmed-prefix collector is infallible");
+        if !completed || overflow {
+            return None;
+        }
+    }
+    (!outputs.is_empty()).then_some(outputs)
+}
+
+fn insert_confirmed_prefix(entries: &mut VecDeque<ConfirmedPrefix>, entry: ConfirmedPrefix) {
+    if let Some(index) = entries.iter().position(|known| known.input == entry.input) {
+        entries.remove(index);
+    }
+    entries.push_back(entry);
+    while entries.len() > MAX_INCREMENTAL_PREFIXES {
+        entries.pop_front();
+    }
+}
+
+fn incremental_payload_bytes(cache: &IncrementalCache) -> usize {
+    cache.entries.capacity() * std::mem::size_of::<ConfirmedPrefix>()
+        + cache
+            .entries
+            .iter()
+            .map(|entry| {
+                entry.input.capacity()
+                    + entry.outputs.capacity() * std::mem::size_of::<String>()
+                    + entry.outputs.iter().map(String::capacity).sum::<usize>()
+            })
+            .sum::<usize>()
 }
 
 fn append_text(text: &mut String, value: &str) -> TextRange {
@@ -1191,6 +1488,141 @@ mod tests {
         let first = RomajiTable::standard();
         let second = RomajiTable::standard();
         assert!(Arc::ptr_eq(&first.inner, &second.inner));
+        assert!(first.incremental.is_none());
+        assert!(second.incremental.is_none());
+    }
+
+    #[test]
+    fn incremental_cache_reuses_only_a_confirmed_prefix() {
+        let table = RomajiTable::standard().with_incremental_cache(true);
+        table.clear_incremental_cache();
+
+        let pending = predictive(&table, "kan");
+        assert!(pending.contains("かん"));
+        assert!(pending.contains("かに"));
+        let first = table.incremental_diagnostics();
+        assert_eq!(first.reused_input_bytes, 0);
+        assert_eq!(first.newly_confirmed_input_bytes, 2);
+        assert_eq!(first.unstable_input_bytes, 1);
+        assert_eq!(first.cached_prefixes, 1);
+
+        let resolved = predictive(&table, "kani");
+        assert_eq!(resolved, BTreeSet::from(["かに".to_owned()]));
+        assert!(!resolved.contains("かん"));
+        let second = table.incremental_diagnostics();
+        assert_eq!(second.cache_hits, first.cache_hits + 1);
+        assert_eq!(second.reused_input_bytes, first.reused_input_bytes + 2);
+        assert_eq!(
+            second.newly_confirmed_input_bytes,
+            first.newly_confirmed_input_bytes + 2
+        );
+        assert_eq!(second.unstable_input_bytes, first.unstable_input_bytes);
+
+        table.clear_incremental_cache();
+        assert!(predictive(&table, "sh").contains("し"));
+        let unfinished = table.incremental_diagnostics();
+        assert_eq!(unfinished.cached_prefixes, 0);
+        assert_eq!(unfinished.newly_confirmed_input_bytes, 0);
+        assert_eq!(unfinished.unstable_input_bytes, 2);
+        assert_eq!(predictive(&table, "shi"), BTreeSet::from(["し".to_owned()]));
+        let completed = table.incremental_diagnostics();
+        assert_eq!(completed.reused_input_bytes, 0);
+        assert_eq!(completed.newly_confirmed_input_bytes, 3);
+    }
+
+    #[test]
+    fn incremental_cache_keeps_carried_sokuon_suffix_unstable() {
+        let table = RomajiTable::standard().with_incremental_cache(true);
+        table.clear_incremental_cache();
+
+        assert_eq!(exact(&table, "tamitt"), ["たみっt"]);
+        let pending = table.incremental_diagnostics();
+        assert_eq!(pending.newly_confirmed_input_bytes, 4);
+        assert_eq!(pending.unstable_input_bytes, 2);
+        assert_eq!(exact(&table, "tamitti"), ["たみっち"]);
+        let resolved = table.incremental_diagnostics();
+        assert_eq!(resolved.reused_input_bytes, 4);
+        assert_eq!(resolved.newly_confirmed_input_bytes, 7);
+    }
+
+    #[test]
+    fn incremental_and_cold_conversion_agree_across_extension_and_backspace() {
+        let incremental = RomajiTable::standard().with_incremental_cache(true);
+        let cold = RomajiTable::standard();
+        incremental.clear_incremental_cache();
+        for input in [
+            "sh",
+            "sho",
+            "shou",
+            "shouk",
+            "shouka",
+            "shoukak",
+            "shoukaki",
+            "shoukakin",
+            "shoukakina",
+            "shoukakinai",
+            "shoukakinaik",
+            "shoukakinaika",
+            "kan",
+            "kani",
+            "kan",
+            "kan'",
+            "tamitt",
+            "tamitti",
+        ] {
+            cold.clear_incremental_cache();
+            assert_eq!(exact(&incremental, input), exact(&cold, input), "{input}");
+            cold.clear_incremental_cache();
+            assert_eq!(
+                predictive(&incremental, input),
+                predictive(&cold, input),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn disabling_incremental_reuse_preserves_outputs_without_retaining_prefixes() {
+        let enabled = RomajiTable::standard();
+        let disabled = RomajiTable::standard().with_incremental_cache(false);
+        for input in ["sh", "shi", "kan", "kani", "tamitt", "tamitti"] {
+            assert_eq!(exact(&enabled, input), exact(&disabled, input), "{input}");
+            assert_eq!(
+                predictive(&enabled, input),
+                predictive(&disabled, input),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            disabled.incremental_diagnostics(),
+            RomajiIncrementalDiagnostics::default()
+        );
+    }
+
+    #[test]
+    fn incremental_cache_is_bounded_and_overflow_falls_back_to_full_conversion() {
+        let table = RomajiTable::standard().with_incremental_cache(true);
+        table.clear_incremental_cache();
+        for input in ["a", "i", "u", "e", "o", "ka", "ki", "ku", "ke", "ko"] {
+            assert!(!exact(&table, input).is_empty());
+        }
+        assert_eq!(
+            table.incremental_diagnostics().cached_prefixes,
+            MAX_INCREMENTAL_PREFIXES
+        );
+
+        let readings = (0..=MAX_INCREMENTAL_PREFIX_OUTPUTS)
+            .map(|index| format!("候補{index}"))
+            .collect::<Vec<_>>();
+        let ambiguous = RomajiTableBuilder::empty()
+            .add("a", readings.clone())
+            .build()
+            .expect("ambiguous table")
+            .with_incremental_cache(true);
+        assert_eq!(exact(&ambiguous, "a"), readings);
+        let diagnostics = ambiguous.incremental_diagnostics();
+        assert_eq!(diagnostics.cache_overflows, 1);
+        assert_eq!(diagnostics.cached_prefixes, 0);
     }
 
     #[test]

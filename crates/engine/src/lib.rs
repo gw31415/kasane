@@ -46,8 +46,8 @@ pub use representation::{
     RepresentationProvider, validate_representation,
 };
 pub use romaji::{
-    RomajiConversionSpan, RomajiTable, RomajiTableBuilder, RomajiTableError, RomanizedReading,
-    romanize_standard_reading,
+    RomajiConversionSpan, RomajiIncrementalDiagnostics, RomajiTable, RomajiTableBuilder,
+    RomajiTableError, RomanizedReading, romanize_standard_reading,
 };
 pub use runtime::{
     CandidateCounterfactual, CandidateCounterfactualDiagnostic, CandidateDiagnostic,

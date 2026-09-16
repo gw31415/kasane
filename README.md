@@ -210,7 +210,16 @@ Migemo は `max_generated_spellings` を超えた場合にコンパイルエラ�
 未完のローマ字入力は既存の辞書前方一致として評価し、分割境界には追加コストを付けます。
 既定は `NONE` で、CLI の Migemo モードは `TWO_PART` を明示的に有効化します。各片の辞書値数と
 一つの読みに対する結合結果数には独立した上限があり、超えた場合は `ExpansionError` になります。
-三語以上の全分割は候補数が急増するため、この方式では扱いません。
+`DictionarySegmentation::LATTICE` は比較用の opt-in 方式です。辞書trieを読み順に辿り、
+既定では二語から四語までと一文字の構成語を許し、完成文字列の直積を作らず共有DAGとして
+QueryCompilerへ渡します。状態数・辺数・各片の辞書値数を独立に制限します。七文字の
+短入力ガードは同じで、`min_reading_chars` を明示しない限り短い複合語へ広げません。
+CLI の既定は実corpusでの誤提示比較が終わるまで `TWO_PART` のままです。
+
+入力が伸びる間に確定したローマ字区間だけを再利用する bounded cache も比較できますが、
+`RomajiTable` の既定では無効です。短い入力ではlockとprefix複製の費用が上回ったため、
+現在はベンチ用の `with_incremental_cache(true)` でのみ有効化します。未確定の `n`、`sh`、
+促音carryはcache対象にせず、追加入力ごとに再解釈します。
 
 `Engine`, `Source`, `Snapshot`, `QueryProgram`, Item 本体は内部共有に `Arc` を使います。
 Coordinator が Store の唯一の writer で、worker には不変 Item を共有します。
