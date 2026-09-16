@@ -152,6 +152,48 @@ const CASES: &[Case] = &[
         gold_readings: &[],
         path: "fixture/内科消化器.txt",
     },
+    Case {
+        key: "literal-gakou",
+        stem: "gakou",
+        group: "literal-control",
+        gold_readings: &[],
+        path: "fixture/gakou.txt",
+    },
+    Case {
+        key: "plain-gakou",
+        stem: "がこう",
+        group: "mora-control",
+        gold_readings: &["がこう"],
+        path: "fixture/がこう.txt",
+    },
+    Case {
+        key: "school",
+        stem: "学校",
+        group: "mora-sokuon",
+        gold_readings: &["がっこう"],
+        path: "fixture/学校.txt",
+    },
+    Case {
+        key: "literal-shiyou",
+        stem: "shiyou",
+        group: "literal-control",
+        gold_readings: &[],
+        path: "fixture/shiyou.txt",
+    },
+    Case {
+        key: "plain-shiyou",
+        stem: "しよう",
+        group: "mora-control",
+        gold_readings: &["しよう"],
+        path: "fixture/しよう.txt",
+    },
+    Case {
+        key: "prize",
+        stem: "賞",
+        group: "mora-small-kana",
+        gold_readings: &["しょう"],
+        path: "fixture/賞.txt",
+    },
 ];
 
 #[derive(Clone, Copy)]
@@ -241,6 +283,36 @@ const TASKS: &[Task] = &[
         query: "消化器nka",
         target: "digestive",
         group: "mixed-source-keys",
+    },
+    Task {
+        query: "gakou",
+        target: "literal-gakou",
+        group: "literal-control",
+    },
+    Task {
+        query: "gakou",
+        target: "plain-gakou",
+        group: "mora-control",
+    },
+    Task {
+        query: "gakou",
+        target: "school",
+        group: "mora-sokuon",
+    },
+    Task {
+        query: "shiyou",
+        target: "literal-shiyou",
+        group: "literal-control",
+    },
+    Task {
+        query: "shiyou",
+        target: "plain-shiyou",
+        group: "mora-control",
+    },
+    Task {
+        query: "shiyou",
+        target: "prize",
+        group: "mora-small-kana",
     },
 ];
 

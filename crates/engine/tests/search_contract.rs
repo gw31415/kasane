@@ -227,6 +227,125 @@ fn kana_long_mark_path_prefers_biiru_without_equating_it_to_biru() {
     exact_only.shutdown().expect("shutdown");
 }
 
+#[test]
+fn mora_variants_rescue_omitted_sokuon_and_large_yoon_without_beating_exact_readings() {
+    let provider = ProviderIdentity::new("curated-kana", "1", 1).expect("identity");
+    let reading = |original: &'static str, kana: &'static str| {
+        RepresentationInput::new(
+            RepresentationKind::ReadingKana,
+            kana,
+            vec![OriginSpan::new(
+                FieldId::new("stem"),
+                0,
+                0..original.len(),
+                0..kana.len(),
+            )],
+            provider.clone(),
+            Confidence::CERTAIN,
+            0,
+        )
+    };
+    let config = EngineConfig {
+        profile: SearchProfile::default().protect_original_exact("stem"),
+        ..EngineConfig::default()
+    };
+    let engine = Engine::new(config, RomanKanaExpander::standard()).expect("standalone engine");
+    let source = engine.create_source("fixture").expect("source");
+    source
+        .apply_batch(
+            Batch::new()
+                .upsert(Item::new("literal-gakou").field("stem", "gakou"))
+                .upsert(Item::new("plain-gakou").field("stem", "がこう"))
+                .upsert(
+                    Item::new("school")
+                        .field("stem", "学校")
+                        .representation(reading("学校", "がっこう")),
+                )
+                .upsert(Item::new("literal-shiyou").field("stem", "shiyou"))
+                .upsert(Item::new("plain-shiyou").field("stem", "しよう"))
+                .upsert(
+                    Item::new("prize")
+                        .field("stem", "賞")
+                        .representation(reading("賞", "しょう")),
+                ),
+        )
+        .expect("mora fixtures");
+
+    let sokuon = complete(&engine, "gakou");
+    assert_eq!(
+        sokuon.results()[0].item_id().key_utf8(),
+        Some("literal-gakou")
+    );
+    assert_eq!(sokuon.results()[0].score().tier(), RankTier::ORIGINAL_EXACT);
+    let plain_gakou = sokuon
+        .results()
+        .iter()
+        .position(|result| result.item_id().key_utf8() == Some("plain-gakou"))
+        .expect("exact kana reading");
+    let school_rank = sokuon
+        .results()
+        .iter()
+        .position(|result| result.item_id().key_utf8() == Some("school"))
+        .expect("missing sokuon reaches the school reading");
+    assert!(plain_gakou < school_rank);
+    let school = &sokuon.results()[school_rank];
+    assert_eq!(school.score().tier(), RankTier::READING_EXACT);
+    assert!(
+        school.evidence()[0]
+            .reasons()
+            .contains(&TransformationReason::Sokuon)
+    );
+
+    let yoon = complete(&engine, "shiyou");
+    assert_eq!(
+        yoon.results()[0].item_id().key_utf8(),
+        Some("literal-shiyou")
+    );
+    assert_eq!(yoon.results()[0].score().tier(), RankTier::ORIGINAL_EXACT);
+    let plain_shiyou = yoon
+        .results()
+        .iter()
+        .position(|result| result.item_id().key_utf8() == Some("plain-shiyou"))
+        .expect("exact large-kana reading");
+    let prize_rank = yoon
+        .results()
+        .iter()
+        .position(|result| result.item_id().key_utf8() == Some("prize"))
+        .expect("large yoon reaches the small-kana reading");
+    assert!(plain_shiyou < prize_rank);
+    let prize = &yoon.results()[prize_rank];
+    assert_eq!(prize.score().tier(), RankTier::READING_EXACT);
+    assert!(
+        prize.evidence()[0]
+            .reasons()
+            .contains(&TransformationReason::SmallKana)
+    );
+    engine.shutdown().expect("shutdown");
+
+    let strict = Engine::new(
+        EngineConfig::default(),
+        RomanKanaExpander::standard().with_reading_variants(ReadingVariants::NONE),
+    )
+    .expect("strict engine");
+    strict
+        .create_source("fixture")
+        .expect("source")
+        .upsert(
+            Item::new("school")
+                .field("stem", "学校")
+                .representation(reading("学校", "がっこう")),
+        )
+        .expect("strict fixture");
+    let broad = complete(&strict, "gakou");
+    assert_eq!(broad.results()[0].score().tier(), RankTier::GENERAL);
+    assert!(
+        !broad.results()[0].evidence()[0]
+            .reasons()
+            .contains(&TransformationReason::Sokuon)
+    );
+    strict.shutdown().expect("shutdown");
+}
+
 #[derive(Debug)]
 struct MixedAsciiAlias;
 

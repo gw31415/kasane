@@ -502,6 +502,8 @@ pub enum TransformationReason {
     Kana,
     Prediction,
     LongVowel,
+    Sokuon,
+    SmallKana,
     DictionaryExact,
     DictionaryPrefix,
     Reading,

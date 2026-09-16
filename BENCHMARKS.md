@@ -698,3 +698,27 @@ equivalent long-vowel path. `koohii` and `kouhii` both reach `こーひー` at
 cost 4. Disabling `ReadingVariants` removes the route. These fixed fixtures
 establish the intended ordering and bound; the cost and false-positive rate
 have not yet been calibrated against a representative search corpus.
+
+Q08's next mora slice uses the same kana-side budget for two explicit error
+paths. It inserts an omitted `っ` before common k/s/t/p-row onsets, or contracts
+an i-row kana followed by `や/ゆ/よ` to the corresponding small kana. Each
+change costs 4, at most two changes of one kind are composed, and all kana-side
+variants together consume at most 32 of the capacity left after spelling paths.
+Mixed Han/kana strings are excluded from this post-conversion route. The exact
+`gakkou`, `tamitti`, and `kya` IME paths remain unchanged.
+
+The `provider_quality` corpus now contains 22 candidates and 22 tasks. Six new
+tasks pair `gakou` with literal `gakou`, exact `がこう`, and corrected `学校`,
+and pair `shiyou` with literal `shiyou`, exact `しよう`, and corrected `賞`.
+The current build and commit `2009056` were run with this same evaluator and
+compact dictionary. Across the original 64 route/task rows, status, matcher
+reachability, rank, Recall@20, query interpretations, and term outcomes are
+unchanged. All four routes order each triple as literal rank 0, exact kana rank
+1, and corrected reading rank 2. `賞` moves from unmatched to matched for all
+routes. `学校` moves from unmatched to rank 2 for the input-side route; the
+candidate-reading routes already reached it by a wider subsequence and reduce
+that term cost from 189 to 185. The comparison
+artifacts are `/tmp/kasane-q08-mora-baseline-quality.jsonl` and
+`/tmp/kasane-q08-mora-provider-quality.jsonl`. These controlled triples prove
+exact English preservation only for two strings and do not estimate false
+positives for ordinary names or the broader English-identifier population.
