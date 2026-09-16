@@ -137,6 +137,17 @@ fn mixed_surface_and_reading_must_align_within_one_original_value() {
                 full.origins().len() >= 2,
                 "word ranges must permit switching"
             );
+            let keys = paths
+                .iter()
+                .find(|path| {
+                    path.kind() == RepresentationKind::ReadingRomaji
+                        && path.text() == "shoukakinaika"
+                })
+                .expect("full compound IME keys");
+            assert!(
+                keys.origins().len() >= 2,
+                "key ranges must preserve the same word boundaries"
+            );
         }
         let mut item = Item::new(key).field("stem", stem);
         for path in paths {
@@ -147,7 +158,11 @@ fn mixed_surface_and_reading_must_align_within_one_original_value() {
     }
     source.set_state(SourceState::Ready).expect("source ready");
 
-    for query in ["消化器naika", "しょうかき内科"] {
+    for (query, expected_kind) in [
+        ("消化器naika", RepresentationKind::ReadingKana),
+        ("しょうかき内科", RepresentationKind::ReadingKana),
+        ("消化器nka", RepresentationKind::ReadingRomaji),
+    ] {
         let revision = engine.set_query(query).expect("mixed query");
         let deadline = Instant::now() + Duration::from_secs(10);
         let snapshot = loop {
@@ -171,10 +186,7 @@ fn mixed_surface_and_reading_must_align_within_one_original_value() {
             .iter()
             .find(|evidence| evidence.quality() == MatchQuality::MixedReading)
             .expect("joint original/reading evidence");
-        assert_eq!(
-            evidence.representation_kind(),
-            Some(RepresentationKind::ReadingKana)
-        );
+        assert_eq!(evidence.representation_kind(), Some(expected_kind));
         assert!(
             evidence
                 .original_ranges()

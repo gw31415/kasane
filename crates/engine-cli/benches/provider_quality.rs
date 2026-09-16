@@ -237,6 +237,11 @@ const TASKS: &[Task] = &[
         target: "digestive",
         group: "mixed-source-reading",
     },
+    Task {
+        query: "消化器nka",
+        target: "digestive",
+        group: "mixed-source-keys",
+    },
 ];
 
 struct AnalyzedCase {

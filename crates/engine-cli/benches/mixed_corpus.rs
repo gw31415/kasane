@@ -26,6 +26,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !(2..=100_000).contains(&count) {
         return Err("candidate count must be 2..=100000".into());
     }
+    let query = std::env::args()
+        .nth(2)
+        .unwrap_or_else(|| "消化器naika".to_owned());
+    if query != "消化器naika" && query != "消化器nka" {
+        return Err("query must be 消化器naika or 消化器nka".into());
+    }
     let profile = SearchProfile::default()
         .field_cost("stem", 0)
         .field_cost("path", 8)
@@ -80,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let memory = engine.memory_diagnostics()?;
     let rss_kib = current_rss_kib();
     let started = Instant::now();
-    let revision = engine.set_query("消化器naika")?;
+    let revision = engine.set_query(&query)?;
     let deadline = Instant::now() + Duration::from_secs(60);
     let snapshot = loop {
         let snapshot = engine.latest_snapshot()?;
@@ -110,7 +116,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "type": "sample",
             "candidate_count": count,
             "worker_count": 4,
-            "query": "消化器naika",
+            "query": query,
             "target_stem": "消化器内科",
             "noise_stem": "消化器外科",
             "provider_version": provider.identity().version(),

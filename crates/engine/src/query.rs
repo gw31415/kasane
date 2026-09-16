@@ -521,6 +521,10 @@ impl QueryCompiler {
         let mut cancelled = false;
         let mut build_limit = None;
         let mut expansion_text = String::new();
+        // A pure Han original and pure ASCII candidate key may use the
+        // observed ASCII letters as a necessary filter only if no input-side
+        // alternative introduces its own ASCII spelling.
+        let mut key_ascii_literal_only = true;
         if match_kind == TermMatch::Fuzzy && shared_kana.is_none() {
             self.expander.expand(&normalized, &mut |expansion| {
                 if is_cancelled() {
@@ -530,6 +534,12 @@ impl QueryCompiler {
                 normalize_query_into(expansion.text(), self.normalization, &mut expansion_text);
                 if expansion_text.is_empty() {
                     return true;
+                }
+                if expansion_text
+                    .bytes()
+                    .any(|byte| byte.is_ascii_alphabetic())
+                {
+                    key_ascii_literal_only = false;
                 }
                 let kind_cost = match expansion.kind() {
                     InterpretationKind::DictionaryPrefix => self.costs.prefix_interpretation,
@@ -592,6 +602,13 @@ impl QueryCompiler {
 
         let mut graph = graph.finish();
         if let Some(segments) = shared_kana {
+            if segments
+                .iter()
+                .flatten()
+                .any(|option| option.bytes().any(|byte| byte.is_ascii_alphabetic()))
+            {
+                key_ascii_literal_only = false;
+            }
             graph
                 .append_shared_kana_segments(&segments, self.limits)
                 .map_err(|limit| match limit {
@@ -629,6 +646,7 @@ impl QueryCompiler {
             graph,
             source: term.source,
             match_kind,
+            key_ascii_literal_only,
         })
     }
 }
@@ -736,6 +754,7 @@ pub(crate) struct TermProgram {
     pub graph: QueryGraph,
     pub source: Range<usize>,
     pub match_kind: TermMatch,
+    pub key_ascii_literal_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2,7 +2,7 @@
 //!
 //! A candidate reading's provenance divides one original field value into
 //! ordered segments. Each segment may use the original surface or its known
-//! kana reading. Dynamic programming merges paths at every segment boundary,
+//! kana/IME-key representation. Dynamic programming merges paths at every segment boundary,
 //! so the candidate's completed spelling combinations are never materialized.
 
 use std::ops::Range;
@@ -22,6 +22,7 @@ const FLAG_COUNT: usize = 4;
 const ORIGINAL_MATCHED: usize = 1;
 const READING_MATCHED: usize = 2;
 const BOTH_MATCHED: usize = ORIGINAL_MATCHED | READING_MATCHED;
+const MAX_ROMAJI_OMITTED_VOWELS: usize = 2;
 const INFINITE: u32 = u32::MAX;
 
 #[derive(Debug, Clone)]
@@ -223,13 +224,17 @@ impl<M> Default for Scratch<M> {
 }
 
 impl<M: Copy + Default> Scratch<M> {
-    fn reset(&mut self, states: usize, root: M) {
-        let count = states.saturating_mul(MODE_COUNT).saturating_mul(FLAG_COUNT);
+    fn reset(&mut self, states: usize, skip_states: usize, root: M) {
+        let count = states
+            .saturating_mul(MODE_COUNT)
+            .saturating_mul(FLAG_COUNT)
+            .saturating_mul(skip_states);
         self.boundary.resize_and_clear(count);
         self.work.resize_and_clear(count);
         self.next.resize_and_clear(count);
         self.merged.resize_and_clear(count);
-        self.boundary.update(index(0, BEFORE, 0), 0, root);
+        self.boundary
+            .update(index(0, BEFORE, 0, 0, skip_states), 0, root);
     }
 
     fn retained_capacity_bytes(&self) -> usize {
@@ -339,6 +344,9 @@ pub(crate) struct JointAlignmentInput<'a> {
     pub candidate: &'a JointCandidate,
     pub original: &'a PreparedText,
     pub reading: &'a PreparedText,
+    /// IME-key branches may omit at most two vowels before the query accepts.
+    /// Kana branches retain the ordinary candidate-side fuzzy contract.
+    pub romaji_key: bool,
     pub costs: AlignmentCosts,
     pub max_cells: usize,
 }
@@ -388,15 +396,22 @@ fn run<P: TracePolicy, C: Cancellation>(
         candidate,
         original,
         reading,
+        romaji_key,
         costs,
         max_cells,
     } = input;
+    let skip_states = if romaji_key {
+        MAX_ROMAJI_OMITTED_VOWELS + 1
+    } else {
+        1
+    };
     let required = graph
         .states
         .len()
         .saturating_mul(candidate.option_chars())
         .saturating_mul(MODE_COUNT)
-        .saturating_mul(FLAG_COUNT);
+        .saturating_mul(FLAG_COUNT)
+        .saturating_mul(skip_states);
     if required > max_cells {
         return Err(AlignError::ResourceLimit {
             actual: required,
@@ -406,7 +421,7 @@ fn run<P: TracePolicy, C: Cancellation>(
     if cancellation.is_cancelled() {
         return Err(AlignError::Cancelled);
     }
-    scratch.reset(graph.states.len(), trace.root());
+    scratch.reset(graph.states.len(), skip_states, trace.root());
     let mut processed = 0usize;
     for segment in &candidate.segments {
         scratch.merged.clear();
@@ -438,7 +453,7 @@ fn run<P: TracePolicy, C: Cancellation>(
                     if processed & 4_095 == 0 && cancellation.is_cancelled() {
                         return Err(AlignError::Cancelled);
                     }
-                    let (state, mode, flags) = decode(cell_index);
+                    let (state, mode, flags, skipped_vowels) = decode(cell_index, skip_states);
                     let from = scratch.work.cells[cell_index];
                     let (skip_mode, skip_cost) = match mode {
                         BEFORE => (BEFORE, costs.leading),
@@ -447,11 +462,22 @@ fn run<P: TracePolicy, C: Cancellation>(
                         AFTER => (AFTER, costs.trailing),
                         _ => unreachable!("four candidate alignment modes"),
                     };
-                    scratch.next.update(
-                        index(state, skip_mode, flags),
-                        add(from.cost, skip_cost),
-                        from.mark,
-                    );
+                    let skip_allowed = !romaji_key
+                        || !reading_option
+                        || mode == AFTER
+                        || (is_ascii_vowel(ch.ch) && skipped_vowels < MAX_ROMAJI_OMITTED_VOWELS);
+                    if skip_allowed {
+                        let next_skipped = if romaji_key && reading_option && mode != AFTER {
+                            skipped_vowels + 1
+                        } else {
+                            skipped_vowels
+                        };
+                        scratch.next.update(
+                            index(state, skip_mode, flags, next_skipped, skip_states),
+                            add(from.cost, skip_cost),
+                            from.mark,
+                        );
+                    }
                     if mode == AFTER {
                         continue;
                     }
@@ -484,7 +510,7 @@ fn run<P: TracePolicy, C: Cancellation>(
                         };
                         let mark = trace.matched(from.mark, source);
                         scratch.next.update(
-                            index(edge.to, CONTIGUOUS, next_flags),
+                            index(edge.to, CONTIGUOUS, next_flags, skipped_vowels, skip_states),
                             matched_cost,
                             mark,
                         );
@@ -492,7 +518,7 @@ fn run<P: TracePolicy, C: Cancellation>(
                             && let Some(interpretation) = graph.states[edge.to].accepting
                         {
                             scratch.next.update(
-                                index(edge.to, AFTER, next_flags),
+                                index(edge.to, AFTER, next_flags, skipped_vowels, skip_states),
                                 add(matched_cost, interpretation.cost),
                                 mark,
                             );
@@ -516,7 +542,7 @@ fn run<P: TracePolicy, C: Cancellation>(
     }
     let mut best: Option<Best<P::Mark>> = None;
     for &cell_index in &scratch.boundary.active {
-        let (state, mode, flags) = decode(cell_index);
+        let (state, mode, flags, _) = decode(cell_index, skip_states);
         if mode != AFTER || flags != BOTH_MATCHED {
             continue;
         }
@@ -538,16 +564,23 @@ fn run<P: TracePolicy, C: Cancellation>(
     Ok(best)
 }
 
-fn index(state: usize, mode: usize, flags: usize) -> usize {
-    (state * MODE_COUNT + mode) * FLAG_COUNT + flags
+fn index(state: usize, mode: usize, flags: usize, skipped: usize, skip_states: usize) -> usize {
+    ((state * MODE_COUNT + mode) * FLAG_COUNT + flags) * skip_states + skipped
 }
 
-fn decode(index: usize) -> (usize, usize, usize) {
+fn decode(index: usize, skip_states: usize) -> (usize, usize, usize, usize) {
+    let skipped = index % skip_states;
+    let index = index / skip_states;
     (
         index / (MODE_COUNT * FLAG_COUNT),
         (index / FLAG_COUNT) % MODE_COUNT,
         index % FLAG_COUNT,
+        skipped,
     )
+}
+
+fn is_ascii_vowel(ch: char) -> bool {
+    matches!(ch.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u')
 }
 
 fn add(left: u32, right: u32) -> u32 {
@@ -603,6 +636,7 @@ mod tests {
                 candidate: &joint,
                 original: &original,
                 reading: &reading,
+                romaji_key: false,
                 costs,
                 max_cells: usize::MAX,
             };
@@ -632,6 +666,7 @@ mod tests {
             candidate: &joint,
             original: &original,
             reading: &reading,
+            romaji_key: false,
             costs,
             max_cells: usize::MAX,
         };
@@ -641,6 +676,55 @@ mod tests {
             None,
             "one segment cannot use original a and reading y in one path"
         );
+    }
+
+    #[test]
+    fn mixed_ime_key_path_accepts_two_vowel_omissions_but_not_unbounded_skips() {
+        let original_text = "消化器内科";
+        let original = prepare(original_text.to_owned(), Normalization::default());
+        let source_cut = "消化器".len();
+        let program = QueryCompiler::literal_only()
+            .compile_single("消化器nka")
+            .expect("mixed literal query");
+        for (tail, must_match) in [
+            ("naika", true),
+            ("nka", true),
+            ("naxka", false),
+            ("naaaika", false),
+        ] {
+            let key = format!("shoukaki{tail}");
+            let reading = prepare(key.clone(), Normalization::default());
+            let origins = [
+                OriginSpan::new(FieldId::new("stem"), 0, 0..source_cut, 0.."shoukaki".len()),
+                OriginSpan::new(
+                    FieldId::new("stem"),
+                    0,
+                    source_cut..original_text.len(),
+                    "shoukaki".len()..key.len(),
+                ),
+            ];
+            let candidate = JointCandidate::from_reading(&original, &reading, &origins)
+                .expect("ordered key ranges");
+            let input = JointAlignmentInput {
+                graph: &program.terms()[0].graph,
+                candidate: &candidate,
+                original: &original,
+                reading: &reading,
+                romaji_key: true,
+                costs: AlignmentCosts::default(),
+                max_cells: usize::MAX,
+            };
+            let scored =
+                match_cancellable(&mut JointScoreScratch::default(), input, &NeverCancelled)
+                    .expect("bounded key scoring");
+            assert_eq!(scored.is_some(), must_match, "key tail {tail}");
+            if let Some(scored) = scored {
+                let traced = trace_cancellable(input, &NeverCancelled)
+                    .expect("bounded key trace")
+                    .expect("same key path");
+                assert_eq!(traced.summary, scored);
+            }
+        }
     }
 
     #[test]
@@ -654,6 +738,7 @@ mod tests {
             candidate: &joint,
             original: &original,
             reading: &reading,
+            romaji_key: false,
             costs: AlignmentCosts::default(),
             max_cells: 1,
         };
@@ -721,6 +806,7 @@ mod tests {
             candidate: &joint,
             original: &original,
             reading: &reading,
+            romaji_key: false,
             costs,
             max_cells: usize::MAX,
         };

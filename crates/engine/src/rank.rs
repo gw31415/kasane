@@ -338,13 +338,14 @@ where
             }
         }
 
-        if eligible_joint_term(term)
+        if eligible_joint_term(term, representation.kind)
             && let Some(joint) = &representation.joint
             && let Some(original) = item
                 .fields
                 .iter()
                 .find(|field| &field.id == field_id)
                 .and_then(|field| field.values.get(value_index))
+            && pure_romanized_key_could_match(term, representation, original)
         {
             let alignment = match joint::match_cancellable(
                 &mut scratch.joint,
@@ -353,6 +354,10 @@ where
                     candidate: joint,
                     original,
                     reading: &representation.text,
+                    romaji_key: matches!(
+                        representation.kind,
+                        RepresentationKind::ReadingRomaji | RepresentationKind::ReadingMixedRomaji
+                    ),
                     costs: profile.costs(),
                     max_cells: program.limits().max_dp_cells,
                 },
@@ -433,20 +438,70 @@ where
     Ok(best.map(|(cost, choice, _, _)| (cost, choice)))
 }
 
-fn eligible_joint_term(term: &TermProgram) -> bool {
+fn eligible_joint_term(term: &TermProgram, kind: RepresentationKind) -> bool {
     if term.match_kind != TermMatch::Fuzzy {
         return false;
     }
     let mut has_han = false;
     let mut has_other_letter = false;
+    let mut ascii_run = 0usize;
+    let mut has_full_key_run = false;
     for ch in term.original.chars() {
         if is_han(ch) {
             has_han = true;
         } else if ch.is_alphabetic() {
             has_other_letter = true;
         }
+        if ch.is_ascii_alphabetic() {
+            ascii_run += 1;
+            has_full_key_run |= ascii_run >= 3;
+        } else {
+            ascii_run = 0;
+        }
     }
-    has_han && has_other_letter
+    has_han
+        && if matches!(
+            kind,
+            RepresentationKind::ReadingRomaji | RepresentationKind::ReadingMixedRomaji
+        ) {
+            has_full_key_run
+        } else {
+            has_other_letter
+        }
+}
+
+/// If the source is all Han and the derived key is all ASCII letters, every
+/// ASCII letter in a mixed query must be consumed from that key in order.
+/// Kana alternatives cannot match an all-ASCII key branch. Other source/key
+/// shapes keep the full joint matcher instead of assuming this condition.
+fn pure_romanized_key_could_match(
+    term: &TermProgram,
+    representation: &PreparedRepresentation,
+    original: &PreparedText,
+) -> bool {
+    if !term.key_ascii_literal_only
+        || representation.kind != RepresentationKind::ReadingRomaji
+        || !original.original.chars().all(is_han)
+        || !representation
+            .text
+            .original
+            .bytes()
+            .all(|byte| byte.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    let mut input = term
+        .original
+        .bytes()
+        .filter(u8::is_ascii_alphabetic)
+        .map(|byte| byte.to_ascii_lowercase());
+    let mut required = input.next();
+    for byte in representation.text.original.bytes() {
+        if required == Some(byte.to_ascii_lowercase()) {
+            required = input.next();
+        }
+    }
+    required.is_none()
 }
 
 fn literal_reading_match(
@@ -856,6 +911,11 @@ fn trace_choice<C: Cancellation>(
                             candidate: joint,
                             original,
                             reading: &representation.text,
+                            romaji_key: matches!(
+                                representation.kind,
+                                RepresentationKind::ReadingRomaji
+                                    | RepresentationKind::ReadingMixedRomaji
+                            ),
                             costs: profile.costs(),
                             max_cells: program.limits().max_dp_cells,
                         },

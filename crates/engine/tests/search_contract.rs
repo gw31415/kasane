@@ -2,8 +2,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kasane_engine::{
-    Batch, Coverage, Engine, EngineConfig, Item, LiteralOnly, MatchQuality, RankTier,
-    SearchProfile, Snapshot, TransformationReason,
+    Batch, Confidence, Coverage, Engine, EngineConfig, Expansion, ExpansionError, FieldId,
+    InterpretationKind, Item, JapaneseExpander, LiteralOnly, MatchQuality, OriginSpan,
+    ProviderIdentity, RankTier, RepresentationInput, RepresentationKind, SearchProfile, Snapshot,
+    TransformationReason,
 };
 
 fn complete(engine: &Engine, query: &str) -> Snapshot {
@@ -17,6 +19,68 @@ fn complete(engine: &Engine, query: &str) -> Snapshot {
         assert!(Instant::now() < deadline, "query {query:?} timed out");
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[derive(Debug)]
+struct MixedAsciiAlias;
+
+impl JapaneseExpander for MixedAsciiAlias {
+    fn expand(
+        &self,
+        term: &str,
+        emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+    ) -> Result<(), ExpansionError> {
+        if term == "alias消化器nka" {
+            emit(
+                Expansion::owned("消化器nka".to_owned(), InterpretationKind::DictionaryExact)
+                    .additional_cost(10),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn an_input_side_ascii_alias_must_not_be_pruned_by_the_candidate_key_filter() {
+    let original = "消化器内科";
+    let key = "shoukakinaika";
+    let source_cut = "消化器".len();
+    let key_cut = "shoukaki".len();
+    let field = FieldId::new("stem");
+    let representation = RepresentationInput::new(
+        RepresentationKind::ReadingRomaji,
+        key,
+        vec![
+            OriginSpan::new(field.clone(), 0, 0..source_cut, 0..key_cut),
+            OriginSpan::new(field, 0, source_cut..original.len(), key_cut..key.len()),
+        ],
+        ProviderIdentity::new("curated-key", "1", 1).expect("identity"),
+        Confidence::CERTAIN,
+        250,
+    );
+    let engine = Engine::new(EngineConfig::default(), MixedAsciiAlias).expect("engine");
+    let source = engine.create_source("fixture").expect("source");
+    source
+        .upsert(
+            Item::new("target")
+                .field("stem", original)
+                .representation(representation),
+        )
+        .expect("manual key candidate");
+    let snapshot = complete(&engine, "alias消化器nka");
+    assert_eq!(snapshot.results()[0].item_id().key_utf8(), Some("target"));
+    let evidence = &snapshot.results()[0].evidence()[0];
+    assert_eq!(evidence.quality(), MatchQuality::MixedReading);
+    assert_eq!(
+        evidence.representation_kind(),
+        Some(RepresentationKind::ReadingRomaji)
+    );
+    let full_original = 0..original.len();
+    assert_eq!(
+        evidence.original_ranges(),
+        std::slice::from_ref(&full_original)
+    );
+    engine.shutdown().expect("shutdown");
 }
 
 #[test]

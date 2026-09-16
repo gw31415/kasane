@@ -244,7 +244,10 @@ impl PreparedRepresentation {
         let text = prepare(text, normalization);
         let joint = if matches!(
             kind,
-            RepresentationKind::ReadingKana | RepresentationKind::ReadingMixed
+            RepresentationKind::ReadingKana
+                | RepresentationKind::ReadingMixed
+                | RepresentationKind::ReadingRomaji
+                | RepresentationKind::ReadingMixedRomaji
         ) {
             original.and_then(|original| JointCandidate::from_reading(original, &text, &origins))
         } else {

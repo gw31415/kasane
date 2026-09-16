@@ -561,3 +561,63 @@ samples cannot separate the new scorer work from the target's Top-K trace
 and publication cost. Repeating one medical stem is a stress case rather
 than a representative file-name distribution, and RSS is a checkpoint
 rather than an update peak.
+
+Q07's third step connects the same ordered original word ranges to the
+provider's `ReadingRomaji` and `ReadingMixedRomaji` key paths. A real IPADIC
+regression now reaches `消化器内科` with `消化器nka`: the original `消化器`
+and a bounded vowel-omission path through `naika` are matched within one
+stem. The evidence identifies `ReadingRomaji` and highlights the original
+stem. The reversed `内科消化器` and different `消化器外科` candidates remain
+unmatched, and changing the target value removes its old match. A key branch
+accepts at most two omitted vowels before query acceptance, and requires an
+observed ASCII run of at least three letters. A necessary ASCII-subsequence
+filter is used only when the original value is entirely Han, the registered
+key is entirely ASCII letters, and input-side expansions introduce no ASCII
+alternatives. An input-side ASCII alias regression proves that other query
+graphs keep the full matcher.
+
+The fixed `provider_quality` evaluator now has 16 candidates and 16 tasks.
+The exact same evaluator source was built at `c837a92` and in this version.
+Of 64 task rows, only the new `消化器nka` row changes: B, C, and D move
+from unmatched to rank 0/Recall@20, while input-only A still misses. The
+original 60 rows retain reachability, rank, and Recall@20. Of 40 route/group
+summaries, only the three new key-group summaries change. This fixture does
+not estimate realistic typo Recall or false-positive rates.
+
+The final release CLI binary (SHA-256 `15d8a697921e573854c7e76b4ee0a762faf6b798358293b83d13ffe5626ea08e`)
+was replayed through a real PTY with 100 noise files, immediate bracketed
+paste of `消化器nka`, and `消化器内科.txt` as the tracked target. Both no-dictionary
+and local compact-dictionary modes display the target at rank 0 in 3/3
+samples, with `matched_reading_romaji` diagnostics and zero dropped trace
+events. Input-to-target PTY byte ranges are 4.313–7.227 ms without a
+dictionary and 3.539–3.840 ms with it. At first visibility, the latest
+snapshot still has 32–69 and 37 reading tickets pending respectively; these
+times do not represent final search or terminal-frame completion.
+
+The same `mixed_corpus` source accepts either `消化器naika` (default) or
+`消化器nka` as its second argument. Run
+`cargo bench -p kasane-cli --bench mixed_corpus -- 10000 消化器nka` for the
+new key-path stress case. The identical benchmark source was built in a
+detached `c837a92` worktree and the current checkout with separate release
+targets. Five alternating process pairs contain 9,999 `消化器外科` names and
+one `消化器内科` target, six provider representations per item, and four
+search workers. The key query is unmatched before and rank 0 afterward.
+Counted Engine payload rises 58,781,054→60,461,054 B (+168 B/item).
+Sampled registration RSS ranges are 97,600–97,888→99,664–99,744 KiB,
+and registration times 106.191–113.135→108.738–111.108 ms. Complete-query
+wall time ranges are 7.681–9.427→8.164–8.900 ms; summed worker scoring
+time ranges are 14.069–16.865→16.610–17.690 ms. The older `消化器naika`
+query still reaches rank 0 in both builds; wall ranges are
+7.841–8.519→7.285–8.401 ms and worker scoring ranges
+14.322–16.523→15.675–16.414 ms.
+
+An intermediate unfiltered key-path binary and the final filtered/bounded
+binary were also run in five alternating process pairs with the same bench
+source and `消化器nka`. Both reach rank 0; summed worker scoring ranges
+21.465–27.811→16.315–17.636 ms and wall ranges
+8.035–11.634→7.912–9.621 ms. The comparison combines query-run admission,
+the safe pure-key filter, and the vowel-omission bound, so it does not
+attribute the change to any one condition. The near-identical pure-Han
+medical noise names favor that filter. Five warm synthetic samples are
+insufficient for general search p95/p99, first visible result, update-peak
+memory, or population ranking claims.

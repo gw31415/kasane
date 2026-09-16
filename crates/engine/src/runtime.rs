@@ -2154,6 +2154,8 @@ impl Coordinator {
                 kind,
                 crate::representation::RepresentationKind::ReadingKana
                     | crate::representation::RepresentationKind::ReadingMixed
+                    | crate::representation::RepresentationKind::ReadingRomaji
+                    | crate::representation::RepresentationKind::ReadingMixedRomaji
             ) {
                 crate::joint::JointCandidate::from_reading(original, &text, &origins)
             } else {
