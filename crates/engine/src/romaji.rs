@@ -85,6 +85,29 @@ impl RomajiTable {
         visit_exact_from(&self.inner, input, 0, &mut scratch.output, visit)
     }
 
+    /// The same longest-rule interpretation as `visit_exact`, kept as
+    /// borrowed per-rule alternatives rather than complete output strings.
+    /// A caller can join the groups in a DAG without their Cartesian product.
+    pub(crate) fn exact_kana_segments(&self, input: &str) -> Option<Vec<Vec<&str>>> {
+        let table = &self.inner;
+        let mut position = 0usize;
+        let mut segments = Vec::new();
+        while position < input.len() {
+            let (rule_index, matched_bytes) = table.longest_rule(&input[position..])?;
+            let rule = &table.rules[rule_index];
+            let readings = table
+                .readings(rule)
+                .filter(|reading| reading.chars().all(|ch| is_hiragana(ch) || ch == 'ー'))
+                .collect::<Vec<_>>();
+            if readings.is_empty() {
+                return None;
+            }
+            segments.push(readings);
+            position += matched_bytes - rule.retain_bytes;
+        }
+        (!segments.is_empty()).then_some(segments)
+    }
+
     pub(crate) fn visit_predictive<E>(
         &self,
         input: &str,

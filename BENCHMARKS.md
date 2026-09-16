@@ -469,3 +469,36 @@ PTY samples for `shoukakinaika.txt`, with 100 noise files and an immediate
 paste. Input-to-target bytes span 11.275–25.594 ms; the PTY stops on first
 visibility and does not certify that all reading tickets reached a terminal
 state or that the terminal finished a frame.
+
+Q07 first tests mixed literal/IME input such as `konkai𪚥shiti` against
+`今回𪚥しち.txt`. The candidate provider keeps the unknown Han literally.
+`RomajiTable::exact_kana_segments` returns borrowed rule alternatives;
+`QueryCompiler` attaches them to one DAG with shared local prefixes and
+segment boundaries. `TypoExpanding` and the CLI expander both forward this
+shared-path contract. Complete-string expansion remains available to direct
+`JapaneseExpander::expand` callers with explicit 256-alternative-per-segment
+and 4,096-complete-path budgets. These budgets are not silent omissions.
+
+Run `cargo test -p kasane-engine --release shared_mixed_rule_graph_release_probe
+-- --ignored --nocapture` for the synthetic one-best/128-best/shared comparison.
+Its custom `x -> あ/い` rule has 14 choice positions around a literal Han.
+The all-`い` target is absent from the first two modes but reachable with the
+shared DAG. Across five serial runs of the same optimized test executable,
+one-best has 31 states/30 edges, 128-best has 1,294/1,293, and shared has
+31/44. Per-run p95 build-call times span 3.167–3.417 μs, 152.541–173.500 μs,
+and 4.208–5.333 μs respectively. For the head candidate reached by all
+three modes, p95 alignment-call times span 1.334–1.375 μs, 1.459–1.541 μs,
+and 1.500–1.542 μs. Tail alignment misses in one-best and N-best are not
+comparable with the successful shared tail alignment. The fixed mode order,
+hand-made rule, warm allocations, and small candidate exclude production
+query-to-display speed or population Recall claims.
+
+The final release CLI PTY probe used 100 noise files, immediate paste, and
+three samples each with no dictionary and with the real compact dictionary.
+The target appeared at rank 0 in 3/3 samples in each mode, with zero dropped
+trace events. Input-to-target PTY bytes span 5.557–6.669 ms without a
+dictionary and 5.587–5.838 ms with it. These are warm repeated observations,
+not a controlled before/after speedup. Against the Q06 fixed 52-task provider
+quality probe, reachability, rank, Recall@20, and all 32 route summaries stay
+unchanged. One mixed task changes its best explanation from literal mixed-key
+cost 343 to mixed-kana cost 322, and its priority candidate count rises 4→5.

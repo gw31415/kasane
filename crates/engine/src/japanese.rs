@@ -102,6 +102,13 @@ pub trait JapaneseExpander: Send + Sync + fmt::Debug + 'static {
         emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
     ) -> Result<(), ExpansionError>;
 
+    /// A mixed literal/romaji term can retain rule alternatives as ordered
+    /// segments. The query compiler joins them in a DAG without enumerating
+    /// complete strings. Other expanders may keep their existing path API.
+    fn shared_mixed_kana_segments<'a>(&'a self, _term: &'a str) -> Option<Vec<Vec<&'a str>>> {
+        None
+    }
+
     fn generation(&self) -> u64 {
         0
     }
@@ -154,6 +161,11 @@ impl RomanKanaExpander {
             table: RomajiTable::standard(),
         }
     }
+
+    #[must_use]
+    pub fn with_table(table: RomajiTable) -> Self {
+        Self { table }
+    }
 }
 
 impl JapaneseExpander for RomanKanaExpander {
@@ -162,7 +174,11 @@ impl JapaneseExpander for RomanKanaExpander {
         term: &str,
         emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
     ) -> Result<(), ExpansionError> {
-        if term.len() < 3 || !term.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        if term.len() < 3 {
+            return Ok(());
+        }
+        if !term.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+            visit_mixed_roman_kana(&self.table, term, emit)?;
             return Ok(());
         }
         let lower = if term.bytes().all(|byte| byte.is_ascii_lowercase()) {
@@ -187,12 +203,156 @@ impl JapaneseExpander for RomanKanaExpander {
         Ok(())
     }
 
+    fn shared_mixed_kana_segments<'a>(&'a self, term: &'a str) -> Option<Vec<Vec<&'a str>>> {
+        mixed_kana_segments(&self.table, term)
+    }
+
     fn generation(&self) -> u64 {
         1
     }
 
     fn retained_payload_bytes(&self) -> Option<usize> {
         Some(self.table.retained_payload_bytes())
+    }
+}
+
+const MAX_MIXED_ROMAN_SEGMENT_VARIANTS: usize = 256;
+const MAX_MIXED_ROMAN_PATHS: usize = 4_096;
+
+/// The segment options borrow rule text and source literal spans. Neither a
+/// full romanization nor a full mixed candidate is constructed here.
+fn mixed_kana_segments<'a>(table: &'a RomajiTable, term: &'a str) -> Option<Vec<Vec<&'a str>>> {
+    if !term.chars().any(is_han)
+        || term
+            .chars()
+            .any(|ch| ch.is_ascii() && !ch.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut converted = 0usize;
+    let mut offset = 0usize;
+    while offset < term.len() {
+        let ascii = term.as_bytes()[offset].is_ascii_alphabetic();
+        let start = offset;
+        while offset < term.len() && term.as_bytes()[offset].is_ascii_alphabetic() == ascii {
+            let ch = term[offset..]
+                .chars()
+                .next()
+                .expect("offset is before the end of a term");
+            offset += ch.len_utf8();
+        }
+        let text = &term[start..offset];
+        if ascii && text.len() >= 3 {
+            let lower = text.to_ascii_lowercase();
+            parts.extend(table.exact_kana_segments(&lower)?);
+            converted += 1;
+        } else if ascii || text.chars().all(|ch| is_han(ch) || is_search_kana(ch)) {
+            parts.push(vec![text]);
+        } else {
+            return None;
+        }
+    }
+    (converted != 0).then_some(parts)
+}
+
+/// Direct expansion callers still receive complete paths, under an explicit
+/// budget. QueryCompiler uses `shared_mixed_kana_segments` instead.
+fn visit_mixed_roman_kana(
+    table: &RomajiTable,
+    term: &str,
+    emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+) -> Result<bool, ExpansionError> {
+    let Some(parts) = mixed_kana_segments(table, term) else {
+        return Ok(true);
+    };
+    let mut path_count = 1usize;
+    for alternatives in &parts {
+        if alternatives.len() > MAX_MIXED_ROMAN_SEGMENT_VARIANTS {
+            return Err(ExpansionError::new(
+                "mixed romaji segment exceeded its explicit variant budget",
+            ));
+        }
+        path_count = path_count.saturating_mul(alternatives.len());
+        if path_count > MAX_MIXED_ROMAN_PATHS {
+            return Err(ExpansionError::new(
+                "mixed romaji term exceeded its explicit path budget",
+            ));
+        }
+    }
+    let mut output = String::with_capacity(term.len());
+    Ok(emit_mixed_input_paths(&parts, 0, &mut output, emit))
+}
+
+fn emit_mixed_input_paths(
+    parts: &[Vec<&str>],
+    index: usize,
+    output: &mut String,
+    emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+) -> bool {
+    if index == parts.len() {
+        return emit(Expansion::borrowed(output, InterpretationKind::Kana));
+    }
+    let prior = output.len();
+    let complete = parts[index].iter().all(|alternative| {
+        output.push_str(alternative);
+        let complete = emit_mixed_input_paths(parts, index + 1, output, emit);
+        output.truncate(prior);
+        complete
+    });
+    output.truncate(prior);
+    complete
+}
+
+fn is_han(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3007 | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+fn is_search_kana(ch: char) -> bool {
+    matches!(ch as u32, 0x3041..=0x3096 | 0x30A1..=0x30FA | 0x30FC)
+}
+
+#[cfg(test)]
+mod mixed_input_tests {
+    use super::*;
+    use crate::romaji::RomajiTableBuilder;
+
+    fn expansions(expander: &impl JapaneseExpander, query: &str) -> Vec<String> {
+        let mut result = Vec::new();
+        expander
+            .expand(query, &mut |value| {
+                result.push(value.text().to_owned());
+                true
+            })
+            .expect("mixed input expansion");
+        result
+    }
+
+    #[test]
+    fn mixed_roman_runs_keep_unknown_han_literal_and_accept_hybrid_ime_keys() {
+        let expander = RomanKanaExpander::standard();
+        let paths = expansions(&expander, "konkai𪚥shiti");
+        assert_eq!(paths, vec!["こんかい𪚥しち"]);
+        assert_eq!(expansions(&expander, "消化器naika"), vec!["消化器ないか"]);
+        assert!(expansions(&expander, "konkai𪚥20mg").is_empty());
+        assert!(expansions(&expander, "foo𪚥bar").is_empty());
+    }
+
+    #[test]
+    fn ambiguous_custom_rules_hit_an_explicit_budget_before_path_enumeration() {
+        let table = RomajiTableBuilder::empty()
+            .add("x", ["あ", "い"])
+            .build()
+            .expect("two-reading custom rule");
+        let expander = RomanKanaExpander { table };
+        let error = expander
+            .expand("xxxxxxx今xxxxxxx", &mut |_| true)
+            .expect_err("the shared-path trial needs an explicit current budget");
+        assert!(error.to_string().contains("path budget"));
     }
 }
 
@@ -607,6 +767,9 @@ mod migemo {
                 dictionary_segmentation,
                 ..
             } = &self.inner;
+            if !visit_mixed_roman_kana(romaji, lower, emit)? {
+                return Ok(());
+            }
             let mut romaji_scratch = RomajiScratch::default();
             let mut dictionary_key = Vec::<u16>::with_capacity(lower.len());
             let mut dictionary_word = String::new();
@@ -720,6 +883,10 @@ mod migemo {
                 }
             }
             Ok(())
+        }
+
+        fn shared_mixed_kana_segments<'a>(&'a self, term: &'a str) -> Option<Vec<Vec<&'a str>>> {
+            mixed_kana_segments(&self.inner.romaji, term)
         }
 
         fn generation(&self) -> u64 {
@@ -1092,6 +1259,20 @@ mod migemo {
                 })
                 .collect::<HashMap<_, _>>();
             compact_dictionary_builder::build(entries)
+        }
+
+        #[test]
+        fn dictionary_mode_keeps_a_mixed_ime_kana_route_independent_of_word_expansion() {
+            let adapter = RustMigemo::from_bytes(fixture_dictionary()).expect("fixture dictionary");
+            let mut paths = Vec::new();
+            adapter
+                .expand("konkai𪚥shiti", &mut |value| {
+                    paths.push((value.text().to_owned(), value.kind()));
+                    true
+                })
+                .expect("mixed dictionary-mode input");
+            assert!(paths.contains(&("こんかい𪚥しち".to_owned(), InterpretationKind::Kana)));
+            assert!(!paths.iter().any(|(path, _)| path.contains('𪚢')));
         }
 
         fn two_part_dictionary(left: Vec<&str>, right: Vec<&str>) -> Vec<u8> {

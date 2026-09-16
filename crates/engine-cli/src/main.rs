@@ -1342,6 +1342,16 @@ impl JapaneseExpander for CliExpander {
         }
     }
 
+    fn shared_mixed_kana_segments<'a>(&'a self, term: &'a str) -> Option<Vec<Vec<&'a str>>> {
+        match self {
+            Self::RomanKana(expander) => expander.shared_mixed_kana_segments(term),
+            Self::Migemo(expander) if should_expand_migemo(term) => {
+                expander.shared_mixed_kana_segments(term)
+            }
+            Self::Migemo(_) => None,
+        }
+    }
+
     fn generation(&self) -> u64 {
         match self {
             Self::RomanKana(expander) => expander.generation(),
@@ -2773,6 +2783,23 @@ mod tests {
         assert!(!should_expand_migemo("tu"));
         assert!(should_expand_migemo("tui"));
         assert!(should_expand_migemo("あいう"));
+    }
+
+    #[test]
+    fn cli_expander_forwards_shared_mixed_rule_paths_without_complete_enumeration() {
+        let table = kasane_engine::RomajiTableBuilder::empty()
+            .add("x", ["あ", "い"])
+            .build()
+            .expect("ambiguous rule");
+        let expander = CliExpander::RomanKana(RomanKanaExpander::with_table(table));
+        let program = kasane_engine::QueryCompiler::new(expander)
+            .limits(kasane_engine::QueryLimits {
+                max_expansions_per_term: 1,
+                ..kasane_engine::QueryLimits::default()
+            })
+            .compile_single("xxxxxxx今xxxxxxx")
+            .expect("CLI wrapper must use shared mixed paths");
+        assert_eq!(program.term_count(), 1);
     }
 
     #[test]

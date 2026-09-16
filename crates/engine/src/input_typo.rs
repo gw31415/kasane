@@ -142,6 +142,12 @@ impl<E: JapaneseExpander> JapaneseExpander for TypoExpanding<E> {
         Ok(())
     }
 
+    fn shared_mixed_kana_segments<'a>(&'a self, term: &'a str) -> Option<Vec<Vec<&'a str>>> {
+        // Input correction is restricted to complete ASCII terms; a Han/kana
+        // literal between roman runs has no correction route to preserve.
+        self.inner.shared_mixed_kana_segments(term)
+    }
+
     fn generation(&self) -> u64 {
         // Both the dictionary/IME revision and local correction parameters
         // must invalidate the compiled-query cache.

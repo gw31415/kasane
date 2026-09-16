@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -513,12 +513,15 @@ impl QueryCompiler {
                 });
             }
         }
+        let shared_kana = (match_kind == TermMatch::Fuzzy)
+            .then(|| self.expander.shared_mixed_kana_segments(&normalized))
+            .flatten();
         let mut emitted = 0usize;
         let mut exceeded = false;
         let mut cancelled = false;
         let mut build_limit = None;
         let mut expansion_text = String::new();
-        if match_kind == TermMatch::Fuzzy {
+        if match_kind == TermMatch::Fuzzy && shared_kana.is_none() {
             self.expander.expand(&normalized, &mut |expansion| {
                 if is_cancelled() {
                     cancelled = true;
@@ -587,7 +590,23 @@ impl QueryCompiler {
             };
         }
 
-        let graph = graph.finish();
+        let mut graph = graph.finish();
+        if let Some(segments) = shared_kana {
+            graph
+                .append_shared_kana_segments(&segments, self.limits)
+                .map_err(|limit| match limit {
+                    BuildLimit::States(actual) => CompileError::GraphStates {
+                        term: original.clone(),
+                        actual,
+                        limit: self.limits.max_states_per_term,
+                    },
+                    BuildLimit::Edges(actual) => CompileError::GraphEdges {
+                        term: original.clone(),
+                        actual,
+                        limit: self.limits.max_edges_per_term,
+                    },
+                })?;
+        }
         if graph.states.len() > self.limits.max_states_per_term {
             return Err(CompileError::GraphStates {
                 term: original,
@@ -915,6 +934,103 @@ impl QueryGraphBuilder {
 }
 
 impl QueryGraph {
+    /// Attach a typed mixed-input route to the literal graph. Rule choices
+    /// share both their local prefixes and the next segment boundary, so the
+    /// number of states depends on alternatives, not complete path count.
+    fn append_shared_kana_segments(
+        &mut self,
+        segments: &[Vec<&str>],
+        limits: QueryLimits,
+    ) -> Result<(), BuildLimit> {
+        struct Node {
+            edges: Vec<Edge>,
+            accepting: Option<Interpretation>,
+        }
+        let mut nodes = (0..self.states.len())
+            .map(|index| Node {
+                edges: self.outgoing(index).to_vec(),
+                accepting: self.states[index].accepting,
+            })
+            .collect::<Vec<_>>();
+        let mut edge_count = self.edges.len();
+        let mut start = 0usize;
+        for alternatives in segments {
+            debug_assert!(!alternatives.is_empty());
+            let mut prefixes = BTreeMap::<(usize, char), usize>::new();
+            let mut finals = BTreeSet::<(usize, char)>::new();
+            for alternative in alternatives {
+                debug_assert!(!alternative.is_empty());
+                let mut from = start;
+                let mut characters = alternative.chars().peekable();
+                while let Some(ch) = characters.next() {
+                    if characters.peek().is_none() {
+                        finals.insert((from, ch));
+                        break;
+                    }
+                    let to = if let Some(&to) = prefixes.get(&(from, ch)) {
+                        to
+                    } else {
+                        if nodes.len() == limits.max_states_per_term {
+                            return Err(BuildLimit::States(nodes.len() + 1));
+                        }
+                        if edge_count == limits.max_edges_per_term {
+                            return Err(BuildLimit::Edges(edge_count + 1));
+                        }
+                        let to = nodes.len();
+                        nodes.push(Node {
+                            edges: Vec::new(),
+                            accepting: None,
+                        });
+                        nodes[from].edges.push(Edge { ch, to });
+                        edge_count += 1;
+                        prefixes.insert((from, ch), to);
+                        to
+                    };
+                    from = to;
+                }
+            }
+            if nodes.len() == limits.max_states_per_term {
+                return Err(BuildLimit::States(nodes.len() + 1));
+            }
+            let sink = nodes.len();
+            nodes.push(Node {
+                edges: Vec::new(),
+                accepting: None,
+            });
+            for (from, ch) in finals {
+                if edge_count == limits.max_edges_per_term {
+                    return Err(BuildLimit::Edges(edge_count + 1));
+                }
+                nodes[from].edges.push(Edge { ch, to: sink });
+                edge_count += 1;
+            }
+            start = sink;
+        }
+        nodes[start].accepting = Some(Interpretation {
+            kind: InterpretationKind::Kana,
+            cost: 0,
+            reason: TransformationReason::Kana,
+        });
+        let mut states = Vec::with_capacity(nodes.len());
+        let mut edges = Vec::with_capacity(edge_count);
+        for mut node in nodes {
+            node.edges.sort_unstable_by_key(|edge| (edge.ch, edge.to));
+            let first_edge = edges.len();
+            edges.extend(node.edges);
+            states.push(State {
+                first_edge,
+                edge_count: edges.len() - first_edge,
+                accepting: node.accepting,
+            });
+        }
+        self.states = states;
+        self.edges = edges;
+        self.single_path = None;
+        self.single_path_ascii_mask = 0;
+        debug_assert!(self.is_acyclic_and_reachable());
+        Ok(())
+    }
+
     pub(crate) fn outgoing(&self, state: usize) -> &[Edge] {
         let state = &self.states[state];
         &self.edges[state.first_edge..state.first_edge + state.edge_count]
@@ -1013,7 +1129,200 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::japanese::StaticExpander;
+    use crate::align::{ScoreScratch, score};
+    use crate::input_typo::TypoExpanding;
+    use crate::japanese::{RomanKanaExpander, StaticExpander};
+    use crate::normalize::prepare;
+    use crate::romaji::RomajiTableBuilder;
+
+    #[test]
+    fn shared_mixed_rule_graph_reaches_a_path_lost_by_one_best_and_bounded_n_best() {
+        let term = "xxxxxxx今xxxxxxx";
+        let target = format!("{}今{}", "い".repeat(7), "い".repeat(7));
+        let first = format!("{}今{}", "あ".repeat(7), "あ".repeat(7));
+        let one_best =
+            QueryCompiler::new(StaticExpander::new().with(term, first, InterpretationKind::Kana))
+                .compile_single(term)
+                .expect("one-best graph");
+        let mut n_best = StaticExpander::new();
+        for bits in 0..128 {
+            let mut path = String::new();
+            for bit in 0..14 {
+                if bit == 7 {
+                    path.push('今');
+                }
+                path.push(if bits & (1 << bit) == 0 { 'あ' } else { 'い' });
+            }
+            n_best = n_best.with(term, path, InterpretationKind::Kana);
+        }
+        let bounded = QueryCompiler::new(n_best)
+            .compile_single(term)
+            .expect("128-best graph");
+        let table = RomajiTableBuilder::empty()
+            .add("x", ["あ", "い"])
+            .build()
+            .expect("ambiguous rule");
+        let shared = QueryCompiler::new(RomanKanaExpander::with_table(table.clone()))
+            .limits(QueryLimits {
+                max_expansions_per_term: 1,
+                ..QueryLimits::default()
+            })
+            .compile_single(term)
+            .expect("shared mixed graph stays under the path cap");
+        let wrapped = QueryCompiler::new(TypoExpanding::new(RomanKanaExpander::with_table(table)))
+            .limits(QueryLimits {
+                max_expansions_per_term: 1,
+                ..QueryLimits::default()
+            })
+            .compile_single(term)
+            .expect("wrapped expander must forward the shared path contract");
+        let candidate = prepare(target, Normalization::default());
+        let mut scratch = ScoreScratch::default();
+        let matching_cost = |program: &QueryProgram, scratch: &mut ScoreScratch| {
+            score(
+                scratch,
+                &program.terms()[0].graph,
+                &candidate,
+                AlignmentCosts::default(),
+                QueryLimits::default().max_dp_cells,
+            )
+            .expect("alignment budget")
+        };
+        assert_eq!(matching_cost(&one_best, &mut scratch), None);
+        assert_eq!(matching_cost(&bounded, &mut scratch), None);
+        assert_eq!(matching_cost(&shared, &mut scratch), Some(0));
+        assert_eq!(matching_cost(&wrapped, &mut scratch), Some(0));
+        assert!(shared.terms()[0].graph.states.len() < 64);
+        assert!(shared.terms()[0].graph.edges.len() < 64);
+        assert_eq!(
+            shared.terms()[0].graph.states.len(),
+            wrapped.terms()[0].graph.states.len()
+        );
+        assert!(bounded.terms()[0].graph.states.len() > shared.terms()[0].graph.states.len());
+    }
+
+    #[test]
+    fn shared_mixed_rule_graph_keeps_overlapping_option_prefixes_distinct() {
+        let table = RomajiTableBuilder::empty()
+            .add("x", ["し", "しゃ"])
+            .build()
+            .expect("overlapping output options");
+        let program = QueryCompiler::new(RomanKanaExpander::with_table(table))
+            .compile_single("xxx今xxx")
+            .expect("shared graph");
+        let graph = &program.terms()[0].graph;
+        for target in ["ししし今ししし", "しゃしゃしゃ今ししし"] {
+            let candidate = prepare(target.to_owned(), Normalization::default());
+            assert_eq!(
+                score(
+                    &mut ScoreScratch::default(),
+                    graph,
+                    &candidate,
+                    AlignmentCosts::default(),
+                    QueryLimits::default().max_dp_cells,
+                )
+                .expect("alignment"),
+                Some(0)
+            );
+        }
+        assert!(graph.is_acyclic_and_reachable());
+    }
+
+    #[test]
+    #[ignore = "manual release-profile query graph and aligner comparison"]
+    fn shared_mixed_rule_graph_release_probe() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let term = "xxxxxxx今xxxxxxx";
+        let candidate = prepare(
+            format!("{}今{}", "い".repeat(7), "い".repeat(7)),
+            Normalization::default(),
+        );
+        let first = format!("{}今{}", "あ".repeat(7), "あ".repeat(7));
+        let head_candidate = prepare(first.clone(), Normalization::default());
+        let mut n_best = StaticExpander::new();
+        for bits in 0..128 {
+            let mut path = String::new();
+            for bit in 0..14 {
+                if bit == 7 {
+                    path.push('今');
+                }
+                path.push(if bits & (1 << bit) == 0 { 'あ' } else { 'い' });
+            }
+            n_best = n_best.with(term, path, InterpretationKind::Kana);
+        }
+        let table = RomajiTableBuilder::empty()
+            .add("x", ["あ", "い"])
+            .build()
+            .expect("ambiguous rule");
+        let cases = [
+            (
+                "one-best",
+                QueryCompiler::new(StaticExpander::new().with(
+                    term,
+                    first,
+                    InterpretationKind::Kana,
+                )),
+            ),
+            ("n-best-128", QueryCompiler::new(n_best)),
+            (
+                "shared-dag",
+                QueryCompiler::new(RomanKanaExpander::with_table(table)),
+            ),
+        ];
+        let p95 = |samples: &mut Vec<u128>| {
+            samples.sort_unstable();
+            samples[(samples.len() * 95).div_ceil(100) - 1]
+        };
+        for (name, compiler) in cases {
+            let program = compiler.compile_single(term).expect("compile");
+            let graph = &program.terms()[0].graph;
+            let mut build_times = Vec::with_capacity(500);
+            for _ in 0..500 {
+                let started = Instant::now();
+                let built = compiler.compile_single(term).expect("compile again");
+                build_times.push(started.elapsed().as_nanos());
+                black_box(built);
+            }
+            let mut scratch = ScoreScratch::default();
+            let mut measure_alignment = |candidate: &crate::normalize::PreparedText| {
+                let mut times = Vec::with_capacity(2_000);
+                for _ in 0..2_000 {
+                    let started = Instant::now();
+                    let reached = score(
+                        &mut scratch,
+                        graph,
+                        candidate,
+                        AlignmentCosts::default(),
+                        QueryLimits::default().max_dp_cells,
+                    )
+                    .expect("alignment")
+                    .is_some();
+                    times.push(started.elapsed().as_nanos());
+                    black_box(reached);
+                }
+                let reached = score(
+                    &mut scratch,
+                    graph,
+                    candidate,
+                    AlignmentCosts::default(),
+                    QueryLimits::default().max_dp_cells,
+                )
+                .expect("alignment")
+                .is_some();
+                (reached, p95(&mut times))
+            };
+            let (head_reached, head_align_p95) = measure_alignment(&head_candidate);
+            let (tail_reached, tail_align_p95) = measure_alignment(&candidate);
+            println!(
+                "q07_probe mode={name} states={} edges={} head_reached={head_reached} tail_reached={tail_reached} build_p95_ns={} align_head_p95_ns={head_align_p95} align_tail_p95_ns={tail_align_p95}",
+                graph.states.len(),
+                graph.edges.len(),
+                p95(&mut build_times)
+            );
+        }
+    }
 
     #[test]
     fn compiler_keeps_literal_and_deduplicates_terms_and_paths() {
