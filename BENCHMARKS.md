@@ -380,3 +380,92 @@ avoid allocator retention between modes, but their timing and RSS still vary
 with execution order and concurrent machine load. Use allocation accounting
 and a fixed mixed corpus before attributing the difference to a posting layer
 or deciding whether a compressed base would help.
+
+Q04 adds two mixed-reading workloads to the CLI provider cache probe:
+`cargo bench -p kasane-cli --bench provider_cache -- on mixed-repeat` reuses
+100 stems for nine warm passes, while `on mixed-unique` parses 900 distinct
+stems once. Each stem contains known words around an unknown Han character.
+The JSON line reports how many ordered mixed paths survived, representation
+text bytes, origin spans, per-call cold/warm p95, the cache payload lower
+bound, and sampled process RSS. Build baseline and candidate into separate
+`CARGO_TARGET_DIR`s and alternate process order; a shared target can silently
+reuse a stale benchmark executable across worktrees.
+
+The fixed-corpus `provider_quality` probe uses
+`KASANE_BENCH_DICTIONARY_PATH` and emits provider, task, and route summaries.
+For Q04 it includes `konkai𪚥naika` with a different-unknown-Han decoy. The
+same 16 candidates and 13 tasks were used before and after: only the new
+mixed-reading target changed reachability (B/C/D from unreachable to rank 0).
+This fixture does not estimate population Recall or false-positive rates.
+
+For terminal arrival, `scripts/bench_cli_pty.py` with `--start-mode immediate`,
+`--input-mode paste`, `--target-trace`, and `--require-overlap` can place a target such
+as `late/今回𪚥内科.txt` behind root-level noise. Its overlap check requires
+target discovery, registration, queueing, and reading after final input,
+then a visible target plus zero pending and unresolved tickets at the final
+snapshot. The target's first visible diagnostic may say `building` while
+other tickets are still running; that earlier diagnostic is not a final
+readiness observation. PTY output timestamps measure visible bytes, not a
+completed terminal frame.
+
+For Q05, `provider_cache on parent-repeat` compares 900 candidate values
+sharing the same immediate-parent name; `off parent-repeat` disables both the
+stem and parent parse caches. The on run records one miss and 899 hits. The
+per-candidate representation construction and source-range rebinding remain
+in both modes, so this probe isolates only part of the registration cost.
+
+`cargo bench -p kasane-cli --bench parent_corpus -- original 10000` and
+`-- parent-reading 10000` run in separate processes with identical original
+stem/name/path/parent values. The second mode directly attaches the CLI's
+parent representations before indexed registration. It avoids Migemo and
+reports derived text, origin spans, postings, counted Engine payload, and a
+sampled RSS checkpoint. Alternate process order. The Q05 three-representation
+choice kept the parent query reachable for all 10,000 synthetic files, but
+added 21,280,409 counted bytes over originals alone and sampled RSS rose from
+57,760–57,840 to 89,520–91,232 KiB. Direct attachment measures parsing plus
+registration; the normal CLI uses an asynchronous enrichment queue. The
+separate PTY probe measures that arrival path. Neither test measures update
+peak or population search quality; P20 compares exact sharing of repeated
+prepared parent representations.
+
+For P20, keep the Q05 three-parent-representation executable and compare it
+with the interning executable in separate release processes. Run
+`parent_corpus -- parent-reading 10000` five times per executable in alternating
+order. Both prepare 30,000 parent representations and reach 10,000/10,000
+matching candidates. The shared run reports 30,000 representation references,
+three distinct prepared payloads, 29,997 intern hits, three misses, and zero
+evictions. Counted Engine payload is 51,194,436 B before sharing and
+35,896,533 B after; registration checkpoint RSS spans 89,472–89,712 KiB before
+and 76,384–76,592 KiB after. Registration spans 114.008–117.018 ms before
+and 97.935–100.148 ms after. Completed query time spans 9.248–10.967 ms
+before and 9.240–10.769 ms after, so this sample does not demonstrate a
+query-time improvement. The cache skips parent source names above 512 bytes
+and bounds retained source strings to 2 MiB. This probe uses one repeated
+parent on a synthetic corpus; it does not measure unique stem/name overhead,
+update peak RSS, or 100,000/1,000,000-candidate behavior.
+
+For Q06, `provider_cache on long-tail` and `off long-tail` analyze 100 distinct
+stems above 512 bytes, then replay each nine times. The workload exercises
+grapheme-aligned windows, suffix-token windows, the eight-stem-representation
+slot limit, and the 64-origin cap on full long-name paths. Five alternating
+release-process samples give cold-call p95 110.542–118.459 μs and warm-call
+p95 106.416–111.208 μs with cache on; with cache off they are
+251.875–297.042 μs and 254.917–262.875 μs. Both modes produce the same
+checksum, 800 selected representations, 1,500 origin spans, and 12,900
+derived-text bytes over 100 cold candidates. The on mode retains 102 parse
+entries with 79,251 B counted lower-bound payload; the off mode retains none.
+These are provider-call times, not input-to-display latency.
+
+The initial Q06 long-tail probe selected the same number of representations
+but held 97,900 origin spans and 114,100 derived-text bytes; skipping full
+paths above 64 origins reduced the final selected footprint. That pilot and
+the final probe use separate builds, and the final build also adds suffix-token
+windows, so do not compare their response times as a controlled speedup.
+The final fixed `provider_quality` 16-candidate, 13-task, four-route probe
+records no reachability, rank, Recall@20, or provider-representation change
+against Q05 for its 52 task rows. A real macOS filename above 512 bytes with
+170 Kanji characters followed by `消化器内科.txt` was visible in 3/3 dictionary-free
+PTY samples for `shoukakinaika.txt`, with 100 noise files and an immediate
+paste. Input-to-target bytes span 11.275–25.594 ms; the PTY stops on first
+visibility and does not certify that all reading tickets reached a terminal
+state or that the terminal finished a frame.

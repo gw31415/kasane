@@ -528,10 +528,15 @@ def one_sample(binary, root, file_count, query, target, dictionary, timeout, sam
                     if delta is None or delta <= 0:
                         raise RuntimeError(f"target {stage} did not follow the final input: {delta}")
                 diagnostic = result["cli_target_final_diagnostic"]
+                outcomes = result["cli_reading_outcome_counts"]
+                # The target diagnostic records its first visible match. Other
+                # tickets can still be pending then, and global readiness need
+                # not issue another diagnostic for the unchanged target item.
                 if (result["cli_final_snapshot_counts"].get("reading_pending") != 0
+                        or outcomes["reading_ticket_unresolved"] != 0
+                        or outcomes["reading_ticket_invalid_outcome"] != 0
                         or diagnostic is None
                         or diagnostic["representation_mask"] & 1 == 0
-                        or diagnostic["representation_state"] != "ready"
                         or result["cli_target_terminal_stage"] != "pty_visible"):
                     raise RuntimeError("target reading did not converge to a visible current result")
         return result

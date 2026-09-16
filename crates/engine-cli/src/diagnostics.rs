@@ -218,6 +218,8 @@ impl TargetObservation {
                 mask | match kind {
                     RepresentationKind::ReadingKana => 1,
                     RepresentationKind::ReadingRomaji => 2,
+                    RepresentationKind::ReadingMixed => 16,
+                    RepresentationKind::ReadingMixedRomaji => 32,
                     RepresentationKind::Alias => 4,
                     RepresentationKind::Typing => 8,
                     _ => 0,
@@ -258,6 +260,10 @@ impl TargetObservation {
                         CandidateSurface::Original => 1,
                         CandidateSurface::Representation(RepresentationKind::ReadingKana) => 2,
                         CandidateSurface::Representation(RepresentationKind::ReadingRomaji) => 3,
+                        CandidateSurface::Representation(RepresentationKind::ReadingMixed) => 6,
+                        CandidateSurface::Representation(
+                            RepresentationKind::ReadingMixedRomaji,
+                        ) => 7,
                         CandidateSurface::Representation(RepresentationKind::Alias) => 4,
                         CandidateSurface::Representation(RepresentationKind::Typing) => 5,
                         CandidateSurface::Representation(_) => 6,

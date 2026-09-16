@@ -283,6 +283,9 @@ where
         let reading_literal = if representation.kind == RepresentationKind::ReadingRomaji {
             literal_reading_match(term, &representation.text, profile.costs())
                 .map(ChoiceAlignment::ReadingLiteral)
+        } else if representation.kind == RepresentationKind::ReadingMixedRomaji {
+            literal_mixed_reading_match(term, &representation.text, profile.costs())
+                .map(ChoiceAlignment::ReadingLiteral)
         } else {
             match_cancellable(
                 scratch,
@@ -302,7 +305,11 @@ where
                 }
                 ChoiceAlignment::Typo { .. } => unreachable!("reading literal cannot be a typo"),
             };
-            let tier = if quality == AlignmentQuality::Exact {
+            let tier = if quality == AlignmentQuality::Exact
+                && !matches!(
+                    representation.kind,
+                    RepresentationKind::ReadingMixed | RepresentationKind::ReadingMixedRomaji
+                ) {
                 RankTier::READING_EXACT
             } else {
                 RankTier::GENERAL
@@ -391,6 +398,41 @@ fn literal_reading_match(
             .chars
             .iter()
             .all(|prepared| prepared.ch.is_ascii_alphabetic())
+        || query_len > candidate.chars.len()
+        || !term
+            .normalized
+            .chars()
+            .zip(candidate.chars.iter().map(|prepared| prepared.ch))
+            .all(|(query, candidate)| query == candidate)
+    {
+        return None;
+    }
+    let quality = if query_len == candidate.chars.len() {
+        AlignmentQuality::Exact
+    } else {
+        AlignmentQuality::Prefix
+    };
+    Some(AlignmentSummary {
+        cost: if quality == AlignmentQuality::Exact {
+            0
+        } else {
+            costs.prefix_interpretation
+        },
+        interpretation: InterpretationKind::Literal,
+        reason: TransformationReason::Literal,
+        quality,
+    })
+}
+
+/// A mixed IME path can contain an unknown Han character. Preserve every
+/// character in that span, and accept only an exact value or its prefix.
+fn literal_mixed_reading_match(
+    term: &TermProgram,
+    candidate: &PreparedText,
+    costs: AlignmentCosts,
+) -> Option<AlignmentSummary> {
+    let query_len = term.normalized.chars().count();
+    if query_len == 0
         || query_len > candidate.chars.len()
         || !term
             .normalized
@@ -660,7 +702,7 @@ fn trace_choice<C: Cancellation>(
                 field_id: field.id.clone(),
                 value_index,
                 interpretation: alignment.summary.interpretation,
-                quality: evidence_quality(choice.tier, alignment.summary.quality),
+                quality: evidence_quality(choice.tier, alignment.summary.quality, None),
                 reasons: vec![alignment.summary.reason],
                 ranges: highlight_ranges(value, &alignment.positions),
                 costs: FeatureCosts {
@@ -712,7 +754,11 @@ fn trace_choice<C: Cancellation>(
                     ];
                     (
                         alignment.summary.interpretation,
-                        evidence_quality(choice.tier, alignment.summary.quality),
+                        evidence_quality(
+                            choice.tier,
+                            alignment.summary.quality,
+                            Some(representation.kind),
+                        ),
                         reasons,
                         highlight_ranges(&representation.text, &alignment.positions),
                         alignment.summary.cost,
@@ -722,7 +768,11 @@ fn trace_choice<C: Cancellation>(
                 }
                 ChoiceAlignment::ReadingLiteral(expected) => {
                     let Some(summary) =
-                        literal_reading_match(term, &representation.text, profile.costs())
+                        (if representation.kind == RepresentationKind::ReadingMixedRomaji {
+                            literal_mixed_reading_match(term, &representation.text, profile.costs())
+                        } else {
+                            literal_reading_match(term, &representation.text, profile.costs())
+                        })
                     else {
                         return Err(RankError::InconsistentTrace);
                     };
@@ -732,7 +782,7 @@ fn trace_choice<C: Cancellation>(
                     let positions = (0..term.normalized.chars().count()).collect::<Vec<_>>();
                     (
                         InterpretationKind::Literal,
-                        evidence_quality(choice.tier, summary.quality),
+                        evidence_quality(choice.tier, summary.quality, Some(representation.kind)),
                         vec![
                             TransformationReason::Literal,
                             representation_reason(representation.kind),
@@ -838,12 +888,24 @@ fn map_representation_ranges(
     merged
 }
 
-fn evidence_quality(tier: RankTier, quality: AlignmentQuality) -> MatchQuality {
+fn evidence_quality(
+    tier: RankTier,
+    quality: AlignmentQuality,
+    representation: Option<RepresentationKind>,
+) -> MatchQuality {
     if tier == RankTier::ORIGINAL_EXACT {
         return MatchQuality::OriginalExact;
     }
     if tier == RankTier::READING_EXACT {
         return MatchQuality::ReadingExact;
+    }
+    if quality == AlignmentQuality::Exact
+        && matches!(
+            representation,
+            Some(RepresentationKind::ReadingMixed | RepresentationKind::ReadingMixedRomaji)
+        )
+    {
+        return MatchQuality::MixedReading;
     }
     match quality {
         AlignmentQuality::Exact => MatchQuality::NormalizedExact,
@@ -855,9 +917,10 @@ fn evidence_quality(tier: RankTier, quality: AlignmentQuality) -> MatchQuality {
 
 fn representation_reason(kind: RepresentationKind) -> TransformationReason {
     match kind {
-        RepresentationKind::ReadingKana | RepresentationKind::ReadingRomaji => {
-            TransformationReason::Reading
-        }
+        RepresentationKind::ReadingKana
+        | RepresentationKind::ReadingRomaji
+        | RepresentationKind::ReadingMixed
+        | RepresentationKind::ReadingMixedRomaji => TransformationReason::Reading,
         RepresentationKind::Alias => TransformationReason::Alias,
         RepresentationKind::Typing => TransformationReason::Typing,
     }

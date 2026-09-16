@@ -251,7 +251,7 @@ impl Item {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Normalization {
     pub case_sensitive: bool,
     pub kana_equivalent: bool,
@@ -399,6 +399,9 @@ impl Default for EngineConfig {
     }
 }
 
+/// Bound on stored and provider-generated representations for one item.
+pub(crate) const MAX_REPRESENTATIONS_PER_ITEM: usize = 16;
+
 /// Hard limits checked before searchable text is normalized or indexed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreLimits {
@@ -485,6 +488,7 @@ pub enum MatchQuality {
     OriginalExact,
     NormalizedExact,
     ReadingExact,
+    MixedReading,
     Prefix,
     Contiguous,
     Subsequence,
@@ -803,6 +807,11 @@ pub struct SearchDiagnostics {
 pub struct MemoryDiagnostics {
     pub corpus_items: usize,
     pub staged_items: usize,
+    pub prepared_representations_total: usize,
+    pub prepared_representations_distinct: usize,
+    pub parent_representation_intern_hits: usize,
+    pub parent_representation_intern_misses: usize,
+    pub parent_representation_intern_evictions: usize,
     pub item_key_payload_bytes: usize,
     pub original_text_capacity_bytes: usize,
     pub derived_text_capacity_bytes: usize,

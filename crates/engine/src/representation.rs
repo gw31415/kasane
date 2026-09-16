@@ -70,6 +70,12 @@ pub enum RepresentationKind {
     ReadingKana,
     /// A romaji reading or IME key sequence such as `shoukakinaika`.
     ReadingRomaji,
+    /// A partial kana reading with unknown spans kept verbatim, such as
+    /// `こんかい𪚥ないか`. It must not claim a complete pronunciation.
+    ReadingMixed,
+    /// An IME key path for the known parts of a mixed reading, with unknown
+    /// spans still literal, such as `konkai𪚥naika`.
+    ReadingMixedRomaji,
     /// A curated alternate name which is not a character-for-character reading.
     Alias,
     /// A provider-produced key sequence distinct from a conventional reading.
@@ -109,7 +115,7 @@ impl Confidence {
 /// particular kanji. All ranges are UTF-8 byte ranges and are validated before
 /// a representation is accepted. Source and representation ranges must also
 /// end on extended grapheme boundaries for safe original-text highlighting.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OriginSpan {
     field_id: FieldId,
     value_index: usize,
@@ -155,7 +161,7 @@ impl OriginSpan {
 }
 
 /// One derived candidate representation ready to be registered on an item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RepresentationInput {
     kind: RepresentationKind,
     text: String,

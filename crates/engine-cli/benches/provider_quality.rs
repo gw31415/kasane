@@ -125,6 +125,20 @@ const CASES: &[Case] = &[
         path: "fixture/𪚥𪚥.txt",
     },
     Case {
+        key: "known-around-unknown",
+        stem: "今回𪚥内科",
+        group: "mixed-unknown",
+        gold_readings: &[],
+        path: "fixture/今回𪚥内科.txt",
+    },
+    Case {
+        key: "different-unknown",
+        stem: "今回𪚢内科",
+        group: "mixed-unknown-decoy",
+        gold_readings: &[],
+        path: "fixture/今回𪚢内科.txt",
+    },
+    Case {
         key: "long-gap",
         stem: "memo",
         group: "decoy",
@@ -207,6 +221,11 @@ const TASKS: &[Task] = &[
         query: "toukyouCT",
         target: "mixed",
         group: "mixed",
+    },
+    Task {
+        query: "konkai𪚥naika",
+        target: "known-around-unknown",
+        group: "mixed-unknown",
     },
 ];
 

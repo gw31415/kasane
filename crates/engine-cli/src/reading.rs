@@ -4,8 +4,9 @@
 //! miss therefore leaves literal matching intact rather than inventing a
 //! pronunciation for an unknown name.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kasane_engine::{
@@ -17,14 +18,57 @@ use lindera::dictionary::load_dictionary;
 use lindera::mode::Mode;
 use lindera::segmenter::Segmenter;
 use lindera::worker::SegmentWorker;
+use unicode_segmentation::UnicodeSegmentation;
 
 const STEM_FIELD: &str = "stem";
+const NAME_FIELD: &str = "name";
+const PARENT_FIELD: &str = "parent";
 const MAX_STEM_BYTES: usize = 512;
+const LONG_NAME_WINDOW_STRIDE_BYTES: usize = MAX_STEM_BYTES - 64;
+const MAX_LONG_NAME_HAN_WINDOWS: usize = 28;
+const MAX_LONG_NAME_TAIL_TOKEN_WINDOWS: usize = 4;
+const MAX_LONG_REPRESENTATION_ORIGINS: usize = 64;
 const MAX_REPRESENTATIONS: usize = 8;
+const MAX_ADDITIONAL_FIELD_REPRESENTATIONS: usize = 3;
 const DICTIONARY_VERSION: &str = "ipadic-6.0.0";
-const READING_RULES_VERSION: &str = "kana-romaji-v2";
+const READING_RULES_VERSION: &str = "kana-romaji-fields-v7";
 const DEFAULT_CACHE_ENTRIES: usize = 4_096;
 const DEFAULT_CACHE_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_PARENT_CACHE_ENTRIES: usize = 256;
+const DEFAULT_PARENT_CACHE_PAYLOAD_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadingSelectionDiagnostics {
+    pub long_field_values: usize,
+    pub field_regions_limited: usize,
+    pub representations_omitted: usize,
+    pub han_windows_omitted: usize,
+    pub oversize_graphemes_omitted: usize,
+    pub span_heavy_paths_skipped: usize,
+}
+
+#[derive(Default)]
+struct ReadingSelectionCounters {
+    long_field_values: AtomicUsize,
+    field_regions_limited: AtomicUsize,
+    representations_omitted: AtomicUsize,
+    han_windows_omitted: AtomicUsize,
+    oversize_graphemes_omitted: AtomicUsize,
+    span_heavy_paths_skipped: AtomicUsize,
+}
+
+impl ReadingSelectionCounters {
+    fn snapshot(&self) -> ReadingSelectionDiagnostics {
+        ReadingSelectionDiagnostics {
+            long_field_values: self.long_field_values.load(Ordering::Relaxed),
+            field_regions_limited: self.field_regions_limited.load(Ordering::Relaxed),
+            representations_omitted: self.representations_omitted.load(Ordering::Relaxed),
+            han_windows_omitted: self.han_windows_omitted.load(Ordering::Relaxed),
+            oversize_graphemes_omitted: self.oversize_graphemes_omitted.load(Ordering::Relaxed),
+            span_heavy_paths_skipped: self.span_heavy_paths_skipped.load(Ordering::Relaxed),
+        }
+    }
+}
 
 struct StemPiece {
     source_range: Range<usize>,
@@ -32,16 +76,26 @@ struct StemPiece {
     has_han: bool,
 }
 
-enum StemPieces {
-    Owned(Vec<StemPiece>),
-    Cached(Arc<Vec<StemPiece>>),
+struct MixedRomanTemplate {
+    text: String,
+    representation_ranges: Vec<Range<usize>>,
 }
 
-impl StemPieces {
-    fn as_slice(&self) -> &[StemPiece] {
+struct StemAnalysis {
+    pieces: Vec<StemPiece>,
+    mixed_roman: Vec<MixedRomanTemplate>,
+}
+
+enum StemAnalysisView {
+    Owned(StemAnalysis),
+    Cached(Arc<StemAnalysis>),
+}
+
+impl StemAnalysisView {
+    fn as_ref(&self) -> &StemAnalysis {
         match self {
-            Self::Owned(pieces) => pieces,
-            Self::Cached(pieces) => pieces,
+            Self::Owned(analysis) => analysis,
+            Self::Cached(analysis) => analysis,
         }
     }
 }
@@ -58,7 +112,7 @@ pub struct StemCacheDiagnostics {
 struct StemCache {
     max_entries: usize,
     max_payload_bytes: usize,
-    entries: HashMap<Arc<str>, (Arc<Vec<StemPiece>>, usize)>,
+    entries: HashMap<Arc<str>, (Arc<StemAnalysis>, usize)>,
     insertion_order: VecDeque<Arc<str>>,
     diagnostics: StemCacheDiagnostics,
 }
@@ -78,13 +132,24 @@ impl StemCache {
         self.max_entries > 0 && self.max_payload_bytes > 0
     }
 
-    fn insert(&mut self, stem: &str, pieces: Arc<Vec<StemPiece>>) {
+    fn insert(&mut self, stem: &str, analysis: Arc<StemAnalysis>) {
         let payload_bytes = stem.len()
-            + pieces.capacity() * std::mem::size_of::<StemPiece>()
-            + pieces
+            + analysis.pieces.capacity() * std::mem::size_of::<StemPiece>()
+            + analysis
+                .pieces
                 .iter()
                 .filter_map(|piece| piece.reading.as_ref())
                 .map(String::capacity)
+                .sum::<usize>()
+            + analysis.mixed_roman.capacity() * std::mem::size_of::<MixedRomanTemplate>()
+            + analysis
+                .mixed_roman
+                .iter()
+                .map(|template| {
+                    template.text.capacity()
+                        + template.representation_ranges.capacity()
+                            * std::mem::size_of::<Range<usize>>()
+                })
                 .sum::<usize>();
         if payload_bytes > self.max_payload_bytes || self.entries.contains_key(stem) {
             return;
@@ -109,7 +174,7 @@ impl StemCache {
         }
         let key: Arc<str> = Arc::from(stem);
         self.insertion_order.push_back(Arc::clone(&key));
-        self.entries.insert(key, (pieces, payload_bytes));
+        self.entries.insert(key, (analysis, payload_bytes));
         self.diagnostics.entries = self.entries.len();
         self.diagnostics.retained_payload_bytes_lower_bound += payload_bytes;
     }
@@ -119,6 +184,8 @@ pub struct JapaneseReadingProvider {
     identity: ProviderIdentity,
     worker: Mutex<SegmentWorker>,
     cache: Mutex<StemCache>,
+    parent_cache: Mutex<StemCache>,
+    selection: ReadingSelectionCounters,
 }
 
 impl JapaneseReadingProvider {
@@ -134,7 +201,7 @@ impl JapaneseReadingProvider {
             .keep_whitespace(true)
             .max_grouping_len(Some(24));
         let identity = ProviderIdentity::new(
-            "lindera-ipadic-stem",
+            "lindera-ipadic-file-fields",
             format!(
                 "lindera-{}-{DICTIONARY_VERSION}-{READING_RULES_VERSION}",
                 lindera::get_version()
@@ -146,6 +213,19 @@ impl JapaneseReadingProvider {
             identity,
             worker: Mutex::new(segmenter.into_worker()),
             cache: Mutex::new(StemCache::new(max_entries, max_payload_bytes)),
+            parent_cache: Mutex::new(StemCache::new(
+                if max_entries == 0 || max_payload_bytes == 0 {
+                    0
+                } else {
+                    DEFAULT_PARENT_CACHE_ENTRIES
+                },
+                if max_entries == 0 || max_payload_bytes == 0 {
+                    0
+                } else {
+                    DEFAULT_PARENT_CACHE_PAYLOAD_BYTES
+                },
+            )),
+            selection: ReadingSelectionCounters::default(),
         })
     }
 
@@ -157,30 +237,46 @@ impl JapaneseReadingProvider {
             .map_err(|error| error.to_string())
     }
 
-    fn pieces(&self, stem: &str) -> Result<StemPieces, RepresentationError> {
-        let mut cache = self
-            .cache
+    #[allow(dead_code)] // Benchmarks inspect the parent-name parse cache separately.
+    pub fn parent_cache_diagnostics(&self) -> Result<StemCacheDiagnostics, String> {
+        self.parent_cache
             .lock()
-            .map_err(|error| provider_error(error.to_string()))?;
-        if !cache.enabled() {
-            drop(cache);
-            return self.parse_pieces(stem).map(StemPieces::Owned);
-        }
-        if let Some((pieces, _)) = cache.entries.get(stem).cloned() {
-            cache.diagnostics.hits += 1;
-            return Ok(StemPieces::Cached(pieces));
-        }
-        cache.diagnostics.misses += 1;
-        drop(cache);
-        let pieces = Arc::new(self.parse_pieces(stem)?);
-        self.cache
-            .lock()
-            .map_err(|error| provider_error(error.to_string()))?
-            .insert(stem, Arc::clone(&pieces));
-        Ok(StemPieces::Cached(pieces))
+            .map(|cache| cache.diagnostics)
+            .map_err(|error| error.to_string())
     }
 
-    fn parse_pieces(&self, stem: &str) -> Result<Vec<StemPiece>, RepresentationError> {
+    pub fn selection_diagnostics(&self) -> ReadingSelectionDiagnostics {
+        self.selection.snapshot()
+    }
+
+    fn analysis(&self, stem: &str, field: &str) -> Result<StemAnalysisView, RepresentationError> {
+        let cache = if field == PARENT_FIELD {
+            &self.parent_cache
+        } else {
+            &self.cache
+        };
+        let mut entries = cache
+            .lock()
+            .map_err(|error| provider_error(error.to_string()))?;
+        if !entries.enabled() {
+            drop(entries);
+            return self.parse_stem(stem).map(StemAnalysisView::Owned);
+        }
+        if let Some((analysis, _)) = entries.entries.get(stem).cloned() {
+            entries.diagnostics.hits += 1;
+            return Ok(StemAnalysisView::Cached(analysis));
+        }
+        entries.diagnostics.misses += 1;
+        drop(entries);
+        let analysis = Arc::new(self.parse_stem(stem)?);
+        cache
+            .lock()
+            .map_err(|error| provider_error(error.to_string()))?
+            .insert(stem, Arc::clone(&analysis));
+        Ok(StemAnalysisView::Cached(analysis))
+    }
+
+    fn parse_stem(&self, stem: &str) -> Result<StemAnalysis, RepresentationError> {
         let mut worker = self
             .worker
             .lock()
@@ -192,10 +288,16 @@ impl JapaneseReadingProvider {
         for token in &mut tokens {
             let source_range = token.byte_start..token.byte_end;
             let Some(surface) = stem.get(source_range.clone()) else {
-                return Ok(Vec::new());
+                return Ok(StemAnalysis {
+                    pieces: Vec::new(),
+                    mixed_roman: Vec::new(),
+                });
             };
             if surface != token.surface.as_ref() {
-                return Ok(Vec::new());
+                return Ok(StemAnalysis {
+                    pieces: Vec::new(),
+                    mixed_roman: Vec::new(),
+                });
             }
             let has_han = contains_han(surface);
             let reading = if has_han {
@@ -216,7 +318,21 @@ impl JapaneseReadingProvider {
                 has_han,
             });
         }
-        Ok(pieces)
+        let has_unknown_han = pieces
+            .iter()
+            .any(|piece| piece.has_han && piece.reading.is_none());
+        let has_known_han = pieces
+            .iter()
+            .any(|piece| piece.has_han && piece.reading.is_some());
+        let mixed_roman = if has_unknown_han && has_known_han {
+            build_mixed_roman_templates(stem, &pieces)
+        } else {
+            Vec::new()
+        };
+        Ok(StemAnalysis {
+            pieces,
+            mixed_roman,
+        })
     }
 }
 
@@ -230,91 +346,165 @@ impl RepresentationProvider for JapaneseReadingProvider {
         candidate: CandidateText<'_>,
     ) -> Result<Vec<RepresentationInput>, RepresentationError> {
         let stem = candidate.text();
-        if candidate.field_id().as_str() != STEM_FIELD
+        let field = candidate.field_id().as_str();
+        if !matches!(field, STEM_FIELD | NAME_FIELD | PARENT_FIELD)
             || stem.is_empty()
-            || stem.len() > MAX_STEM_BYTES
             || !contains_han(stem)
         {
             return Ok(Vec::new());
         }
+        if stem.len() > MAX_STEM_BYTES {
+            return self.representations_long(candidate);
+        }
+        self.representations_short(candidate, true, RepresentationLimits::default().max_origins)
+    }
+}
 
-        let cached_pieces = self.pieces(stem)?;
-        let pieces = cached_pieces.as_slice();
+impl JapaneseReadingProvider {
+    fn representations_short(
+        &self,
+        candidate: CandidateText<'_>,
+        select: bool,
+        max_full_origins: usize,
+    ) -> Result<Vec<RepresentationInput>, RepresentationError> {
+        let stem = candidate.text();
+        let field = candidate.field_id().as_str();
+
+        let analysis_view = self.analysis(stem, field)?;
+        let analysis = analysis_view.as_ref();
+        let pieces = &analysis.pieces;
 
         let mut result = Vec::new();
         let mut full_text = String::new();
         let mut full_origins = Vec::new();
         let mut covered = 0;
+        let mut all_covered = true;
         let mut all_readable = true;
+        let mut unknown_han = false;
         let mut known_han_tokens = 0;
+        let mut full_origin_limit_hit = false;
         for piece in pieces {
             let source_range = &piece.source_range;
-            let reading = &piece.reading;
-            let has_han = piece.has_han;
             if source_range.start != covered {
+                all_covered = false;
                 all_readable = false;
             }
             covered = source_range.end;
-            match reading {
+            let represented = match &piece.reading {
                 Some(reading) if !reading.is_empty() => {
-                    if has_han {
+                    if piece.has_han {
                         known_han_tokens += 1;
                     }
-                    let representation_range = full_text.len()..full_text.len() + reading.len();
-                    full_text.push_str(reading);
-                    full_origins.push(OriginSpan::new(
-                        candidate.field_id().clone(),
-                        candidate.value_index(),
-                        source_range.clone(),
-                        representation_range,
-                    ));
+                    reading.as_str()
                 }
-                _ => all_readable = false,
+                _ if piece.has_han => {
+                    all_readable = false;
+                    unknown_han = true;
+                    &stem[source_range.clone()]
+                }
+                _ => {
+                    all_readable = false;
+                    continue;
+                }
+            };
+            if full_origins.len() >= max_full_origins {
+                full_origin_limit_hit = true;
+                all_covered = false;
+                continue;
             }
+            let representation_range = full_text.len()..full_text.len() + represented.len();
+            full_text.push_str(represented);
+            full_origins.push(OriginSpan::new(
+                candidate.field_id().clone(),
+                candidate.value_index(),
+                source_range.clone(),
+                representation_range,
+            ));
         }
         if covered != stem.len() {
+            all_covered = false;
             all_readable = false;
         }
+        if full_origin_limit_hit {
+            self.selection
+                .span_heavy_paths_skipped
+                .fetch_add(1, Ordering::Relaxed);
+        }
 
-        if all_readable && known_han_tokens > 0 && full_text != stem {
-            let confidence = Confidence::from_percent(90)?;
+        let full_path = if all_readable {
+            Some((RepresentationKind::ReadingKana, 90, 180))
+        } else if unknown_han {
+            Some((RepresentationKind::ReadingMixed, 80, 320))
+        } else {
+            None
+        };
+        if all_covered
+            && known_han_tokens > 0
+            && full_text != stem
+            && let Some((kind, confidence, cost)) = full_path
+        {
             let full = RepresentationInput::new(
-                RepresentationKind::ReadingKana,
+                kind,
                 full_text.clone(),
                 full_origins.clone(),
                 self.identity.clone(),
-                confidence,
-                180,
+                Confidence::from_percent(confidence)?,
+                cost,
             );
             if full
                 .validate(candidate, RepresentationLimits::default())
                 .is_ok()
             {
                 result.push(full);
-                for spelling in romanize_standard_reading(&full_text) {
-                    let roman = RepresentationInput::new(
-                        RepresentationKind::ReadingRomaji,
-                        spelling.text(),
-                        roman_origins(&full_origins, spelling.spans()),
-                        self.identity.clone(),
-                        Confidence::from_percent(87)?,
-                        250,
-                    );
-                    if roman
-                        .validate(candidate, RepresentationLimits::default())
-                        .is_ok()
-                    {
-                        result.push(roman);
+                if all_readable {
+                    let spellings = romanize_standard_reading(&full_text);
+                    for spelling in &spellings {
+                        let roman = RepresentationInput::new(
+                            RepresentationKind::ReadingRomaji,
+                            spelling.text(),
+                            roman_origins(&full_origins, spelling.spans()),
+                            self.identity.clone(),
+                            Confidence::from_percent(87)?,
+                            250,
+                        );
+                        if roman
+                            .validate(candidate, RepresentationLimits::default())
+                            .is_ok()
+                        {
+                            result.push(roman);
+                        }
                     }
+                    if field != STEM_FIELD && spellings.is_empty() {
+                        let templates = build_mixed_roman_templates(stem, pieces);
+                        append_mixed_roman_templates(
+                            &mut result,
+                            candidate,
+                            pieces,
+                            &templates,
+                            &self.identity,
+                        )?;
+                    }
+                } else if unknown_han {
+                    append_mixed_roman_templates(
+                        &mut result,
+                        candidate,
+                        pieces,
+                        &analysis.mixed_roman,
+                        &self.identity,
+                    )?;
                 }
             }
         }
 
-        // A known component may still be useful when another kanji token has
-        // no credible reading. Keep the full reading and its two typing paths
-        // first; component readings use the remaining representation slots.
+        // Build all credible paths before selecting slots. Otherwise a useful
+        // reading at the end of a dense name is lost solely by token order.
+        let limit = if field == STEM_FIELD {
+            MAX_REPRESENTATIONS
+        } else {
+            MAX_ADDITIONAL_FIELD_REPRESENTATIONS
+        };
         for piece in pieces {
-            if result.len() >= MAX_REPRESENTATIONS || !piece.has_han {
+            if !piece.has_han {
                 continue;
             }
             let Some(reading) = &piece.reading else {
@@ -347,9 +537,450 @@ impl RepresentationProvider for JapaneseReadingProvider {
             {
                 result.push(token_representation);
             }
+            if full_origin_limit_hit {
+                for spelling in romanize_standard_reading(reading) {
+                    let roman = RepresentationInput::new(
+                        RepresentationKind::ReadingRomaji,
+                        spelling.text(),
+                        vec![OriginSpan::new(
+                            candidate.field_id().clone(),
+                            candidate.value_index(),
+                            source_range.clone(),
+                            0..spelling.text().len(),
+                        )],
+                        self.identity.clone(),
+                        Confidence::from_percent(84)?,
+                        270,
+                    );
+                    if roman
+                        .validate(candidate, RepresentationLimits::default())
+                        .is_ok()
+                        && !result.iter().any(|existing| {
+                            existing.text() == roman.text() && existing.origins() == roman.origins()
+                        })
+                    {
+                        result.push(roman);
+                    }
+                }
+            }
         }
-        Ok(result)
+        if !select {
+            return Ok(result);
+        }
+        let (selected, omitted) = select_representations(result, limit, None);
+        if omitted > 0 {
+            self.selection
+                .field_regions_limited
+                .fetch_add(1, Ordering::Relaxed);
+            self.selection
+                .representations_omitted
+                .fetch_add(omitted, Ordering::Relaxed);
+        }
+        Ok(selected)
     }
+
+    fn representations_long(
+        &self,
+        candidate: CandidateText<'_>,
+    ) -> Result<Vec<RepresentationInput>, RepresentationError> {
+        self.selection
+            .long_field_values
+            .fetch_add(1, Ordering::Relaxed);
+        let stem = candidate.text();
+        let windows = long_name_windows(stem);
+        if windows.han_windows_omitted > 0 {
+            self.selection
+                .han_windows_omitted
+                .fetch_add(windows.han_windows_omitted, Ordering::Relaxed);
+        }
+        if windows.oversize_graphemes_omitted > 0 {
+            self.selection
+                .oversize_graphemes_omitted
+                .fetch_add(windows.oversize_graphemes_omitted, Ordering::Relaxed);
+        }
+        let mut ranges = windows.ranges;
+        let token_tail = if let Some(last) = ranges.last() {
+            self.tail_token_windows(candidate, last.clone())?
+        } else {
+            Vec::new()
+        };
+        let required_tail_start = if token_tail.is_empty() {
+            (ranges.len() > 1).then(|| ranges.last().expect("at least two windows").start)
+        } else {
+            Some(token_tail[token_tail.len().saturating_sub(3)].start)
+        };
+        for range in token_tail {
+            if !ranges.iter().any(|known| known.start == range.start) {
+                ranges.push(range);
+            }
+        }
+        ranges.sort_by_key(|range| range.start);
+        let span_skips_before = self
+            .selection
+            .span_heavy_paths_skipped
+            .load(Ordering::Relaxed);
+        let mut representations = Vec::new();
+        for range in ranges {
+            let segment = &stem[range.clone()];
+            let local = CandidateText::new(candidate.field_id(), candidate.value_index(), segment);
+            for representation in
+                self.representations_short(local, false, MAX_LONG_REPRESENTATION_ORIGINS)?
+            {
+                let origins = representation
+                    .origins()
+                    .iter()
+                    .map(|origin| {
+                        let source = origin.source_byte_range();
+                        OriginSpan::new(
+                            candidate.field_id().clone(),
+                            candidate.value_index(),
+                            (range.start + source.start)..(range.start + source.end),
+                            origin.representation_byte_range().clone(),
+                        )
+                    })
+                    .collect();
+                let rebased = RepresentationInput::new(
+                    representation.kind(),
+                    representation.text(),
+                    origins,
+                    representation.provider().clone(),
+                    representation.confidence(),
+                    representation.cost(),
+                );
+                rebased.validate(candidate, RepresentationLimits::default())?;
+                representations.push(rebased);
+            }
+        }
+        let limit = if candidate.field_id().as_str() == STEM_FIELD {
+            MAX_REPRESENTATIONS
+        } else {
+            MAX_ADDITIONAL_FIELD_REPRESENTATIONS
+        };
+        let (selected, omitted) =
+            select_representations(representations, limit, required_tail_start);
+        if omitted > 0
+            || windows.han_windows_omitted > 0
+            || self
+                .selection
+                .span_heavy_paths_skipped
+                .load(Ordering::Relaxed)
+                > span_skips_before
+        {
+            self.selection
+                .field_regions_limited
+                .fetch_add(1, Ordering::Relaxed);
+            self.selection
+                .representations_omitted
+                .fetch_add(omitted, Ordering::Relaxed);
+        }
+        Ok(selected)
+    }
+
+    fn tail_token_windows(
+        &self,
+        candidate: CandidateText<'_>,
+        last: Range<usize>,
+    ) -> Result<Vec<Range<usize>>, RepresentationError> {
+        let segment = &candidate.text()[last.clone()];
+        let analysis = self.analysis(segment, candidate.field_id().as_str())?;
+        let mut token_starts = analysis
+            .as_ref()
+            .pieces
+            .iter()
+            .rev()
+            .filter(|piece| piece.has_han && piece.reading.is_some())
+            .filter_map(|piece| {
+                let start = piece.source_range.start;
+                segment
+                    .grapheme_indices(true)
+                    .any(|(boundary, _)| boundary == start)
+                    .then_some(last.start + start)
+            })
+            .take(MAX_LONG_NAME_TAIL_TOKEN_WINDOWS)
+            .collect::<Vec<_>>();
+        token_starts.reverse();
+        Ok(token_starts
+            .into_iter()
+            .map(|start| start..last.end)
+            .collect())
+    }
+}
+
+struct LongNameWindows {
+    ranges: Vec<Range<usize>>,
+    han_windows_omitted: usize,
+    oversize_graphemes_omitted: usize,
+}
+
+fn long_name_windows(stem: &str) -> LongNameWindows {
+    let graphemes = stem.grapheme_indices(true).collect::<Vec<_>>();
+    let mut boundaries = graphemes.iter().map(|(byte, _)| *byte).collect::<Vec<_>>();
+    boundaries.push(stem.len());
+    let mut anchors = BTreeSet::new();
+    anchors.insert(0);
+    let mut omitted_han_graphemes = 0;
+    let mut oversize_graphemes = 0;
+    let mut prior_han = false;
+    let mut last_han_anchor = 0;
+    for (index, (byte, grapheme)) in graphemes.iter().enumerate() {
+        let han = contains_han(grapheme);
+        if grapheme.len() > MAX_STEM_BYTES {
+            oversize_graphemes += 1;
+            if han {
+                omitted_han_graphemes += 1;
+            }
+            prior_han = false;
+            continue;
+        }
+        if han
+            && (!prior_han || byte.saturating_sub(last_han_anchor) >= LONG_NAME_WINDOW_STRIDE_BYTES)
+        {
+            anchors.insert(index);
+            last_han_anchor = *byte;
+        }
+        prior_han = han;
+    }
+    let mut anchor_indices = anchors.into_iter().collect::<Vec<_>>();
+    if anchor_indices.first() == Some(&0)
+        && window_range_at(&boundaries, 0).is_none_or(|range| !contains_han(&stem[range]))
+    {
+        anchor_indices.remove(0);
+    }
+    let omitted = anchor_indices
+        .len()
+        .saturating_sub(MAX_LONG_NAME_HAN_WINDOWS);
+    if omitted > 0 {
+        let last = anchor_indices.len() - 1;
+        anchor_indices = (0..MAX_LONG_NAME_HAN_WINDOWS)
+            .map(|slot| anchor_indices[slot * last / (MAX_LONG_NAME_HAN_WINDOWS - 1)])
+            .collect();
+    }
+    let ranges = anchor_indices
+        .into_iter()
+        .filter_map(|index| window_range_at(&boundaries, index))
+        .collect();
+    LongNameWindows {
+        ranges,
+        han_windows_omitted: omitted + omitted_han_graphemes,
+        oversize_graphemes_omitted: oversize_graphemes,
+    }
+}
+
+fn window_range_at(boundaries: &[usize], index: usize) -> Option<Range<usize>> {
+    let start = *boundaries.get(index)?;
+    let end_index = boundaries.partition_point(|byte| *byte <= start + MAX_STEM_BYTES) - 1;
+    (end_index > index).then(|| start..boundaries[end_index])
+}
+
+fn select_representations(
+    representations: Vec<RepresentationInput>,
+    limit: usize,
+    required_tail_start: Option<usize>,
+) -> (Vec<RepresentationInput>, usize) {
+    let mut unique = Vec::with_capacity(representations.len());
+    for representation in representations {
+        if !unique.contains(&representation) {
+            unique.push(representation);
+        }
+    }
+    if unique.len() <= limit {
+        return (unique, 0);
+    }
+    let ranges = unique
+        .iter()
+        .map(|representation| {
+            merged_source_ranges(
+                representation
+                    .origins()
+                    .iter()
+                    .map(|origin| origin.source_byte_range().clone())
+                    .collect(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut selected = BTreeSet::new();
+    let mut covered = Vec::new();
+    if let Some(tail_start) = required_tail_start
+        && let Some(tail_index) = (0..unique.len())
+            .filter(|index| {
+                ranges[*index]
+                    .first()
+                    .is_some_and(|range| range.start >= tail_start)
+            })
+            .max_by_key(|index| {
+                let source = &ranges[*index];
+                (
+                    search_value(unique[*index].kind()),
+                    source.iter().map(Range::len).sum::<usize>(),
+                    unique[*index].confidence().basis_points(),
+                    source.last().map_or(0, |range| range.end),
+                    std::cmp::Reverse(unique[*index].cost()),
+                )
+            })
+    {
+        selected.insert(tail_index);
+        covered.extend(ranges[tail_index].iter().cloned());
+        covered = merged_source_ranges(covered);
+    }
+    for _ in selected.len()..limit {
+        let next = (0..unique.len())
+            .filter(|index| !selected.contains(index))
+            .max_by_key(|index| {
+                let source = &ranges[*index];
+                let newly_covered = source
+                    .iter()
+                    .map(|range| {
+                        range.len()
+                            - covered
+                                .iter()
+                                .map(|prior: &Range<usize>| {
+                                    range
+                                        .end
+                                        .min(prior.end)
+                                        .saturating_sub(range.start.max(prior.start))
+                                })
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>();
+                let total_coverage = source.iter().map(Range::len).sum::<usize>();
+                let source_end = source.last().map_or(0, |range| range.end);
+                (
+                    newly_covered,
+                    search_value(unique[*index].kind()),
+                    total_coverage,
+                    unique[*index].confidence().basis_points(),
+                    source_end,
+                    std::cmp::Reverse(unique[*index].cost()),
+                    std::cmp::Reverse(*index),
+                )
+            });
+        let Some(next) = next else {
+            break;
+        };
+        selected.insert(next);
+        covered.extend(ranges[next].iter().cloned());
+        covered = merged_source_ranges(covered);
+    }
+    let omitted = unique.len() - selected.len();
+    (
+        unique
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, representation)| {
+                selected.contains(&index).then_some(representation)
+            })
+            .collect(),
+        omitted,
+    )
+}
+
+fn merged_source_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+            continue;
+        }
+        merged.push(range);
+    }
+    merged
+}
+
+fn search_value(kind: RepresentationKind) -> u8 {
+    match kind {
+        RepresentationKind::ReadingRomaji => 4,
+        RepresentationKind::ReadingMixedRomaji => 3,
+        RepresentationKind::ReadingKana => 2,
+        RepresentationKind::ReadingMixed => 1,
+        _ => 0,
+    }
+}
+
+fn append_mixed_roman_templates(
+    result: &mut Vec<RepresentationInput>,
+    candidate: CandidateText<'_>,
+    pieces: &[StemPiece],
+    templates: &[MixedRomanTemplate],
+    identity: &ProviderIdentity,
+) -> Result<(), RepresentationError> {
+    for template in templates {
+        let origins = pieces
+            .iter()
+            .zip(&template.representation_ranges)
+            .map(|(piece, range)| {
+                OriginSpan::new(
+                    candidate.field_id().clone(),
+                    candidate.value_index(),
+                    piece.source_range.clone(),
+                    range.clone(),
+                )
+            })
+            .collect();
+        let roman = RepresentationInput::new(
+            RepresentationKind::ReadingMixedRomaji,
+            template.text.clone(),
+            origins,
+            identity.clone(),
+            Confidence::from_percent(76)?,
+            340,
+        );
+        if roman
+            .validate(candidate, RepresentationLimits::default())
+            .is_ok()
+        {
+            result.push(roman);
+        }
+    }
+    Ok(())
+}
+
+fn build_mixed_roman_templates(stem: &str, pieces: &[StemPiece]) -> Vec<MixedRomanTemplate> {
+    let roman_by_piece = pieces
+        .iter()
+        .map(|piece| {
+            piece
+                .reading
+                .as_deref()
+                .map(romanize_standard_reading)
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>();
+    let mut result = Vec::with_capacity(2);
+    for style in 0..2 {
+        let mut text = String::new();
+        let mut representation_ranges = Vec::with_capacity(pieces.len());
+        let mut romanized_han = false;
+        for (piece, spellings) in pieces.iter().zip(&roman_by_piece) {
+            let source_range = piece.source_range.clone();
+            let raw = piece
+                .reading
+                .as_deref()
+                .unwrap_or(&stem[source_range.clone()]);
+            let spelling = spellings.get(style).or_else(|| spellings.first());
+            let represented = spelling.map_or(raw, |spelling| {
+                romanized_han |= piece.has_han;
+                spelling.text()
+            });
+            let range = text.len()..text.len() + represented.len();
+            text.push_str(represented);
+            representation_ranges.push(range);
+        }
+        if !romanized_han
+            || result
+                .iter()
+                .any(|known: &MixedRomanTemplate| known.text == text)
+        {
+            continue;
+        }
+        result.push(MixedRomanTemplate {
+            text,
+            representation_ranges,
+        });
+    }
+    result
 }
 
 fn roman_origins(
@@ -383,7 +1014,7 @@ fn roman_origins(
 
 fn provider_error(message: String) -> RepresentationError {
     RepresentationError::ProviderFailure {
-        provider: "lindera-ipadic-stem".to_owned(),
+        provider: "lindera-ipadic-file-fields".to_owned(),
         message,
     }
 }
@@ -429,6 +1060,129 @@ mod tests {
         provider
             .representations(CandidateText::new(&field, 0, stem))
             .expect("reading analysis")
+    }
+
+    #[test]
+    fn long_name_keeps_a_readable_word_across_the_old_512_byte_boundary() {
+        let provider = JapaneseReadingProvider::new().expect("IPADIC provider");
+        let field = FieldId::new(STEM_FIELD);
+        let stem = format!("{}今回", "x".repeat(510));
+        assert!(stem.len() > MAX_STEM_BYTES);
+        let candidate = CandidateText::new(&field, 0, &stem);
+        let representations = provider.representations(candidate).expect("long reading");
+        assert!(representations.iter().any(|representation| {
+            representation.text().contains("こんかい")
+                && representation
+                    .origins()
+                    .iter()
+                    .any(|origin| origin.source_byte_range() == &(510..stem.len()))
+        }));
+        for representation in &representations {
+            representation
+                .validate(candidate, RepresentationLimits::default())
+                .expect("original byte ranges");
+        }
+        assert_eq!(provider.selection_diagnostics().long_field_values, 1);
+    }
+
+    #[test]
+    fn long_name_selection_preserves_a_tail_reading_under_three_name_slots() {
+        let provider = JapaneseReadingProvider::new().expect("IPADIC provider");
+        let field = FieldId::new(NAME_FIELD);
+        let name = format!("今回{}消化器内科.txt", "x".repeat(520));
+        let candidate = CandidateText::new(&field, 0, &name);
+        let representations = provider
+            .representations(candidate)
+            .expect("long name reading");
+        assert!(representations.len() <= MAX_ADDITIONAL_FIELD_REPRESENTATIONS);
+        assert!(representations.iter().any(|representation| {
+            representation.text().contains("konkai")
+                && representation.origins().iter().any(|origin| {
+                    origin.source_byte_range().start == 0
+                        && origin.source_byte_range().end >= "今回".len()
+                })
+        }));
+        let tail_start = "今回".len() + 520;
+        assert!(representations.iter().any(|representation| {
+            representation.text().contains("shoukakinaika")
+                && representation.origins().iter().any(|origin| {
+                    origin.source_byte_range().start <= tail_start
+                        && origin.source_byte_range().end > tail_start
+                })
+        }));
+        let diagnostics = provider.selection_diagnostics();
+        assert_eq!(diagnostics.long_field_values, 1);
+        assert!(diagnostics.field_regions_limited >= 1);
+        assert!(diagnostics.representations_omitted >= 1);
+    }
+
+    #[test]
+    fn many_han_regions_keep_the_last_window_and_report_the_window_budget() {
+        let provider = JapaneseReadingProvider::new().expect("IPADIC provider");
+        let field = FieldId::new(NAME_FIELD);
+        let name = format!("今回{}消化器内科.txt", "今xxxxxxxxxxxxxxxxxxxx".repeat(40));
+        let windows = long_name_windows(&name);
+        assert_eq!(windows.ranges.len(), MAX_LONG_NAME_HAN_WINDOWS);
+        assert!(windows.han_windows_omitted > 0);
+        assert_eq!(
+            windows.ranges.last().expect("last window").start,
+            name.len() - "消化器内科.txt".len()
+        );
+
+        let candidate = CandidateText::new(&field, 0, &name);
+        let representations = provider
+            .representations(candidate)
+            .expect("bounded reading");
+        assert!(representations.iter().any(|representation| {
+            representation.text() == "shoukakinaika.txt"
+                && representation.origins().iter().any(|origin| {
+                    origin.source_byte_range().start >= name.len() - "消化器内科.txt".len()
+                })
+        }));
+        let diagnostics = provider.selection_diagnostics();
+        assert!(diagnostics.han_windows_omitted > 0);
+        assert!(diagnostics.field_regions_limited > 0);
+    }
+
+    #[test]
+    fn oversized_grapheme_is_not_split_and_later_readings_remain_searchable() {
+        let provider = JapaneseReadingProvider::new().expect("IPADIC provider");
+        let field = FieldId::new(STEM_FIELD);
+        let stem = format!("今{}今回", "\u{0301}".repeat(300));
+        let windows = long_name_windows(&stem);
+        assert_eq!(windows.oversize_graphemes_omitted, 1);
+        assert_eq!(windows.han_windows_omitted, 1);
+        assert_eq!(windows.ranges.len(), 1);
+        assert_eq!(windows.ranges[0].start, stem.len() - "今回".len());
+
+        let candidate = CandidateText::new(&field, 0, &stem);
+        let representations = provider.representations(candidate).expect("later reading");
+        assert!(representations.iter().any(|representation| {
+            representation.text() == "konkai"
+                && representation.origins().iter().any(|origin| {
+                    origin.source_byte_range() == &(stem.len() - "今回".len()..stem.len())
+                })
+        }));
+        assert_eq!(
+            provider.selection_diagnostics().oversize_graphemes_omitted,
+            1
+        );
+    }
+
+    #[test]
+    fn continuous_kanji_name_keeps_a_compound_suffix_and_extension() {
+        let provider = JapaneseReadingProvider::new().expect("IPADIC provider");
+        let field = FieldId::new(NAME_FIELD);
+        let name = format!("{}消化器内科.txt", "記".repeat(170));
+        assert!(name.len() > MAX_STEM_BYTES);
+        let representations = provider
+            .representations(CandidateText::new(&field, 0, &name))
+            .expect("long continuous name reading");
+        assert!(
+            representations
+                .iter()
+                .any(|representation| representation.text() == "shoukakinaika.txt")
+        );
     }
 
     #[test]
@@ -668,5 +1422,126 @@ mod tests {
                 .is_empty()
         );
         assert!(readings("konkai").is_empty());
+    }
+
+    #[test]
+    fn unknown_han_between_known_words_keeps_a_searchable_ordered_mixed_path() {
+        let stem = "今回𪚥内科";
+        let representations = readings(stem);
+        let mixed = representations
+            .iter()
+            .find(|representation| representation.kind() == RepresentationKind::ReadingMixed)
+            .expect("known words around unknown han need an ordered path");
+        assert_eq!(mixed.text(), "こんかい𪚥ないか");
+        assert_eq!(mixed.origins().len(), 3);
+        assert_eq!(mixed.origins()[0].source_byte_range(), &(0.."今回".len()));
+        assert_eq!(
+            mixed.origins()[1].source_byte_range(),
+            &("今回".len().."今回𪚥".len())
+        );
+        assert_eq!(
+            mixed.origins()[2].source_byte_range(),
+            &("今回𪚥".len()..stem.len())
+        );
+        assert!(!representations.iter().any(|representation| {
+            representation.kind() == RepresentationKind::ReadingKana
+                && representation.text() == "こんかいないか"
+        }));
+        let mixed_key = representations
+            .iter()
+            .find(|representation| {
+                representation.kind() == RepresentationKind::ReadingMixedRomaji
+                    && representation.text() == "konkai𪚥naika"
+            })
+            .expect("IME key path must retain the unknown original span");
+        assert_eq!(mixed_key.origins().len(), 3);
+        assert_eq!(
+            mixed_key.origins()[1].source_byte_range(),
+            &("今回".len().."今回𪚥".len())
+        );
+
+        let field = FieldId::new(STEM_FIELD);
+        let cached = JapaneseReadingProvider::with_cache_limits(2, 16_384)
+            .expect("cached embedded dictionary");
+        cached
+            .representations(CandidateText::new(&field, 0, stem))
+            .expect("populate mixed template cache");
+        let reused = cached
+            .representations(CandidateText::new(&field, 1, stem))
+            .expect("reuse mixed template with a new value index");
+        let uncached = JapaneseReadingProvider::with_cache_limits(0, 0)
+            .expect("uncached embedded dictionary")
+            .representations(CandidateText::new(&field, 1, stem))
+            .expect("uncached mixed path");
+        let paths = |items: &[RepresentationInput]| {
+            items
+                .iter()
+                .filter(|item| item.kind() == RepresentationKind::ReadingMixedRomaji)
+                .map(|item| {
+                    (
+                        item.text().to_owned(),
+                        item.origins()
+                            .iter()
+                            .map(|origin| {
+                                assert_eq!(origin.value_index(), 1);
+                                (
+                                    origin.source_byte_range().clone(),
+                                    origin.representation_byte_range().clone(),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&reused), paths(&uncached));
+    }
+
+    #[test]
+    fn file_name_keeps_extension_literal_and_parent_analysis_is_shared() {
+        let provider = JapaneseReadingProvider::new().expect("embedded dictionary");
+        let name_field = FieldId::new(NAME_FIELD);
+        let name = "今回.txt";
+        let name_paths = provider
+            .representations(CandidateText::new(&name_field, 0, name))
+            .expect("file name reading");
+        let keyed = name_paths
+            .iter()
+            .find(|path| {
+                path.kind() == RepresentationKind::ReadingMixedRomaji && path.text() == "konkai.txt"
+            })
+            .expect("known reading must retain the exact extension");
+        assert_eq!(keyed.origins()[0].source_byte_range(), &(0.."今回".len()));
+        assert_eq!(
+            keyed.origins().last().unwrap().source_byte_range().end,
+            name.len()
+        );
+        assert!(keyed.origins().windows(2).all(|pair| {
+            pair[0].source_byte_range().end == pair[1].source_byte_range().start
+                && pair[0].representation_byte_range().end
+                    == pair[1].representation_byte_range().start
+        }));
+        assert!(!name_paths.iter().any(|path| path.text() == "konkai.md"));
+
+        let parent_field = FieldId::new(PARENT_FIELD);
+        let parent = "消化器内科";
+        let first = provider
+            .representations(CandidateText::new(&parent_field, 0, parent))
+            .expect("first parent reading");
+        let second = provider
+            .representations(CandidateText::new(&parent_field, 1, parent))
+            .expect("shared parent reading");
+        let stats = provider
+            .parent_cache_diagnostics()
+            .expect("parent cache stats");
+        assert_eq!((stats.misses, stats.hits, stats.entries), (1, 1, 1));
+        assert!(first.iter().any(|path| path.text() == "shoukakinaika"));
+        assert!(second.iter().all(|path| {
+            path.origins()
+                .iter()
+                .all(|origin| origin.value_index() == 1)
+        }));
+        assert!(first.len() <= MAX_ADDITIONAL_FIELD_REPRESENTATIONS);
+        assert!(second.len() <= MAX_ADDITIONAL_FIELD_REPRESENTATIONS);
     }
 }

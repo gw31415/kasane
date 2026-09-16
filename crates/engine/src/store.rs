@@ -1,13 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
-use std::sync::Arc;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, Weak};
 
 use thiserror::Error;
 
 use crate::model::{
-    Batch, FieldId, Item, ItemId, ItemRevision, MemoryDiagnostics, Mutation, Normalization,
-    ProducerEpoch, ReplaceMode, RepresentationState, SourceId, SourceState, StoreLimits,
-    StoreRevision,
+    Batch, FieldId, Item, ItemId, ItemRevision, MAX_REPRESENTATIONS_PER_ITEM, MemoryDiagnostics,
+    Mutation, Normalization, ProducerEpoch, ReplaceMode, RepresentationState, SourceId,
+    SourceState, StoreLimits, StoreRevision,
 };
 use crate::normalize::{PreparedChar, PreparedText, prepare};
 use crate::representation::{
@@ -19,7 +20,7 @@ pub(crate) struct PreparedItem {
     pub id: ItemId,
     pub revision: ItemRevision,
     pub fields: Vec<PreparedField>,
-    pub representations: Vec<PreparedRepresentation>,
+    pub representations: Vec<Arc<PreparedRepresentation>>,
     pub rank_hint: i64,
 }
 
@@ -39,6 +40,123 @@ pub(crate) struct PreparedRepresentation {
     pub cost: u32,
 }
 
+const MAX_PARENT_INTERN_KEYS: usize = 4_096;
+const MAX_PARENT_INTERN_COLLISIONS: usize = 4;
+const MAX_PARENT_INTERN_SOURCE_BYTES: usize = 512;
+const MAX_PARENT_INTERN_RETAINED_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug)]
+struct ParentInternEntry {
+    original_parent: Arc<str>,
+    representation: Weak<PreparedRepresentation>,
+}
+
+#[derive(Debug, Default)]
+struct ParentRepresentationInterner {
+    hash_builder: RandomState,
+    entries: HashMap<u64, Vec<ParentInternEntry>>,
+    insertion_order: VecDeque<u64>,
+    retained_source_bytes: usize,
+    hits: usize,
+    misses: usize,
+    evictions: usize,
+}
+
+impl ParentRepresentationInterner {
+    fn get_or_prepare(
+        &mut self,
+        input: crate::representation::RepresentationInput,
+        original_parent: &str,
+        normalization: Normalization,
+    ) -> Arc<PreparedRepresentation> {
+        if original_parent.len() > MAX_PARENT_INTERN_SOURCE_BYTES {
+            self.misses += 1;
+            return Arc::new(PreparedRepresentation::from_input(input, normalization));
+        }
+        let key = self
+            .hash_builder
+            .hash_one((normalization, original_parent, &input));
+        if let Some(entries) = self.entries.get_mut(&key) {
+            let prior_source_bytes = entries
+                .iter()
+                .map(|entry| entry.original_parent.len())
+                .sum::<usize>();
+            entries.retain(|entry| entry.representation.strong_count() > 0);
+            self.retained_source_bytes -= prior_source_bytes
+                - entries
+                    .iter()
+                    .map(|entry| entry.original_parent.len())
+                    .sum::<usize>();
+            for entry in entries {
+                if entry.original_parent.as_ref() == original_parent
+                    && let Some(shared) = entry.representation.upgrade()
+                    && shared.kind == input.kind()
+                    && shared.text.original == input.text()
+                    && shared.origins == input.origins()
+                    && shared.provider == *input.provider()
+                    && shared.confidence == input.confidence()
+                    && shared.cost == input.cost()
+                {
+                    self.hits += 1;
+                    return shared;
+                }
+            }
+        }
+        self.misses += 1;
+        let prepared = Arc::new(PreparedRepresentation::from_input(input, normalization));
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|entries| entries.len() >= MAX_PARENT_INTERN_COLLISIONS)
+        {
+            return prepared;
+        }
+        while (!self.entries.contains_key(&key) && self.entries.len() >= MAX_PARENT_INTERN_KEYS)
+            || self.retained_source_bytes + original_parent.len()
+                > MAX_PARENT_INTERN_RETAINED_SOURCE_BYTES
+        {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            if let Some(entries) = self.entries.remove(&oldest) {
+                self.retained_source_bytes -= entries
+                    .iter()
+                    .map(|entry| entry.original_parent.len())
+                    .sum::<usize>();
+                self.evictions += 1;
+            }
+        }
+        if !self.entries.contains_key(&key) {
+            self.insertion_order.push_back(key);
+        }
+        self.retained_source_bytes += original_parent.len();
+        self.entries
+            .entry(key)
+            .or_default()
+            .push(ParentInternEntry {
+                original_parent: Arc::from(original_parent),
+                representation: Arc::downgrade(&prepared),
+            });
+        prepared
+    }
+
+    fn retained_payload_lower_bound(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<(u64, Vec<ParentInternEntry>)>()
+            + self.insertion_order.capacity() * std::mem::size_of::<u64>()
+            + self
+                .entries
+                .values()
+                .map(|entries| {
+                    entries.capacity() * std::mem::size_of::<ParentInternEntry>()
+                        + entries
+                            .iter()
+                            .map(|entry| entry.original_parent.len())
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+}
+
 impl PreparedItem {
     fn from_input(
         source: &SourceId,
@@ -47,6 +165,7 @@ impl PreparedItem {
         normalization: Normalization,
         active_provider: Option<&ProviderIdentity>,
         ever_had_provider: bool,
+        parent_interner: &mut ParentRepresentationInterner,
     ) -> Self {
         let (key, fields, mut representations, rank_hint) = item.into_parts();
         if ever_had_provider {
@@ -54,7 +173,7 @@ impl PreparedItem {
                 active_provider.is_some_and(|provider| entry.provider() == provider)
             });
         }
-        let fields = fields
+        let fields: Vec<PreparedField> = fields
             .into_iter()
             .map(|field| {
                 let (id, values) = field.into_parts();
@@ -67,17 +186,25 @@ impl PreparedItem {
                 }
             })
             .collect();
+        let parent_value = fields
+            .iter()
+            .find(|field: &&PreparedField| field.id.as_str() == "parent")
+            .and_then(|field| field.values.first())
+            .map(|value| value.original.as_str());
         let representations = representations
             .into_iter()
             .map(|representation| {
-                let (kind, text, origins, provider, confidence, cost) = representation.into_parts();
-                PreparedRepresentation {
-                    kind,
-                    text: prepare(text, normalization),
-                    origins,
-                    provider,
-                    confidence,
-                    cost,
+                if let Some(parent_value) = parent_value
+                    && representation.origins().iter().all(|origin| {
+                        origin.field_id().as_str() == "parent" && origin.value_index() == 0
+                    })
+                {
+                    parent_interner.get_or_prepare(representation, parent_value, normalization)
+                } else {
+                    Arc::new(PreparedRepresentation::from_input(
+                        representation,
+                        normalization,
+                    ))
                 }
             })
             .collect();
@@ -87,6 +214,23 @@ impl PreparedItem {
             fields,
             representations,
             rank_hint,
+        }
+    }
+}
+
+impl PreparedRepresentation {
+    fn from_input(
+        representation: crate::representation::RepresentationInput,
+        normalization: Normalization,
+    ) -> Self {
+        let (kind, text, origins, provider, confidence, cost) = representation.into_parts();
+        Self {
+            kind,
+            text: prepare(text, normalization),
+            origins,
+            provider,
+            confidence,
+            cost,
         }
     }
 }
@@ -157,11 +301,11 @@ fn validate_input(item: &Item, limits: StoreLimits) -> Result<(), StoreError> {
             }
         }
     }
-    if item.representations().len() > 8 {
+    if item.representations().len() > MAX_REPRESENTATIONS_PER_ITEM {
         return Err(StoreError::TooManyRepresentations {
             key: key_display(),
             actual: item.representations().len(),
-            limit: 8,
+            limit: MAX_REPRESENTATIONS_PER_ITEM,
         });
     }
     for representation in item.representations() {
@@ -437,6 +581,7 @@ pub(crate) struct Store {
     items: BTreeMap<ItemId, Arc<PreparedItem>>,
     item_chunks: Arc<ItemChunks>,
     last_item_chunks_pair_payload_bytes: usize,
+    parent_representation_interner: ParentRepresentationInterner,
     store_revision: u64,
     item_revision: u64,
     replacement_id: u64,
@@ -542,6 +687,7 @@ impl Store {
                             normalization,
                             active_provider.as_ref(),
                             ever_had_provider,
+                            &mut self.parent_representation_interner,
                         ),
                     )));
                 }
@@ -990,10 +1136,18 @@ impl Store {
         memory.candidate_order_payload_bytes = self.item_chunks.payload_bytes();
         memory.candidate_order_last_update_pair_payload_bytes =
             self.last_item_chunks_pair_payload_bytes;
+        memory.cache_entry_payload_bytes += self
+            .parent_representation_interner
+            .retained_payload_lower_bound();
+        memory.parent_representation_intern_hits = self.parent_representation_interner.hits;
+        memory.parent_representation_intern_misses = self.parent_representation_interner.misses;
+        memory.parent_representation_intern_evictions =
+            self.parent_representation_interner.evictions;
         let mut counted = BTreeSet::<usize>::new();
+        let mut counted_representations = HashSet::<usize>::new();
         for item in self.items.values() {
             if counted.insert(Arc::as_ptr(item) as usize) {
-                add_prepared_item_memory(item, &mut memory);
+                add_prepared_item_memory(item, &mut memory, &mut counted_representations);
             }
         }
         for (id, source) in &self.sources {
@@ -1014,7 +1168,7 @@ impl Store {
                     replacement.staging.len() * std::mem::size_of::<(ItemId, Arc<PreparedItem>)>();
                 for item in replacement.staging.values() {
                     if counted.insert(Arc::as_ptr(item) as usize) {
-                        add_prepared_item_memory(item, &mut memory);
+                        add_prepared_item_memory(item, &mut memory, &mut counted_representations);
                     }
                 }
             }
@@ -1172,11 +1326,15 @@ impl Store {
     }
 }
 
-fn add_prepared_item_memory(item: &PreparedItem, memory: &mut MemoryDiagnostics) {
+fn add_prepared_item_memory(
+    item: &PreparedItem,
+    memory: &mut MemoryDiagnostics,
+    counted_representations: &mut HashSet<usize>,
+) {
     memory.item_key_payload_bytes += item.id.key().as_encoded_bytes().len();
     memory.corpus_header_payload_bytes += std::mem::size_of::<PreparedItem>()
         + item.fields.capacity() * std::mem::size_of::<PreparedField>()
-        + item.representations.capacity() * std::mem::size_of::<PreparedRepresentation>();
+        + item.representations.capacity() * std::mem::size_of::<Arc<PreparedRepresentation>>();
     for field in &item.fields {
         memory.corpus_header_payload_bytes +=
             field.id.as_str().len() + field.values.capacity() * std::mem::size_of::<PreparedText>();
@@ -1187,6 +1345,13 @@ fn add_prepared_item_memory(item: &PreparedItem, memory: &mut MemoryDiagnostics)
         }
     }
     for representation in &item.representations {
+        memory.prepared_representations_total += 1;
+        if !counted_representations.insert(Arc::as_ptr(representation) as usize) {
+            continue;
+        }
+        memory.prepared_representations_distinct += 1;
+        memory.corpus_header_payload_bytes +=
+            std::mem::size_of::<PreparedRepresentation>() + 2 * std::mem::size_of::<usize>();
         memory.derived_text_capacity_bytes += representation.text.original.capacity();
         memory.prepared_char_capacity_bytes +=
             representation.text.chars.capacity() * std::mem::size_of::<PreparedChar>();
@@ -1229,6 +1394,242 @@ mod tests {
             Confidence::CERTAIN,
             4,
         ))
+    }
+
+    #[test]
+    fn stored_representation_limit_accepts_sixteen_and_rejects_seventeen() {
+        let provider = ProviderIdentity::new("fixture", "v1", 1).expect("provider identity");
+        let mut item = item("limit", "x");
+        for _ in 0..MAX_REPRESENTATIONS_PER_ITEM {
+            item = item.representation(RepresentationInput::new(
+                RepresentationKind::Alias,
+                "x",
+                vec![OriginSpan::new(FieldId::new("title"), 0, 0..1, 0..1)],
+                provider.clone(),
+                Confidence::CERTAIN,
+                0,
+            ));
+        }
+        validate_input(&item, StoreLimits::default()).expect("16 representations fit");
+        item = item.representation(RepresentationInput::new(
+            RepresentationKind::Alias,
+            "x",
+            vec![OriginSpan::new(FieldId::new("title"), 0, 0..1, 0..1)],
+            provider,
+            Confidence::CERTAIN,
+            0,
+        ));
+        assert!(matches!(
+            validate_input(&item, StoreLimits::default()),
+            Err(StoreError::TooManyRepresentations {
+                actual: 17,
+                limit: 16,
+                ..
+            })
+        ));
+    }
+
+    fn item_with_parent_reading(key: &str, parent: &str, provider: &ProviderIdentity) -> Item {
+        let reading = "shoukakinaika";
+        Item::new(key)
+            .field("parent", parent)
+            .field("path", format!("{parent}/{key}"))
+            .representation(RepresentationInput::new(
+                RepresentationKind::ReadingRomaji,
+                reading,
+                vec![OriginSpan::new(
+                    FieldId::new("parent"),
+                    0,
+                    0..parent.len(),
+                    0..reading.len(),
+                )],
+                provider.clone(),
+                Confidence::CERTAIN,
+                4,
+            ))
+    }
+
+    #[test]
+    fn identical_parent_representation_shares_payload_without_mixing_updates_or_versions() {
+        let mut store = Store::default();
+        let source = SourceId::new("files");
+        let epoch = store.create_source(source.clone()).expect("source");
+        let v1 = ProviderIdentity::new("parent-fixture", "v1", 1).expect("provider v1");
+        let v2 = ProviderIdentity::new("parent-fixture", "v2", 2).expect("provider v2");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new()
+                    .upsert(item_with_parent_reading("a", "消化器内科", &v1))
+                    .upsert(item_with_parent_reading("b", "消化器内科", &v1)),
+                Normalization::default(),
+            )
+            .expect("two parents");
+        let a = ItemId::new(source.clone(), "a");
+        let b = ItemId::new(source.clone(), "b");
+        assert!(Arc::ptr_eq(
+            &store.get(&a).expect("a").representations[0],
+            &store.get(&b).expect("b").representations[0]
+        ));
+        let memory = store.memory_diagnostics();
+        assert_eq!(
+            (
+                memory.prepared_representations_total,
+                memory.prepared_representations_distinct
+            ),
+            (2, 1)
+        );
+        assert_eq!(memory.parent_representation_intern_hits, 1);
+
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(item_with_parent_reading("b", "消火器内科", &v1)),
+                Normalization::default(),
+            )
+            .expect("different original parent");
+        assert!(!Arc::ptr_eq(
+            &store.get(&a).expect("a").representations[0],
+            &store.get(&b).expect("b").representations[0]
+        ));
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(item_with_parent_reading("b", "消化器内科", &v2)),
+                Normalization::default(),
+            )
+            .expect("new provider version");
+        assert!(!Arc::ptr_eq(
+            &store.get(&a).expect("a").representations[0],
+            &store.get(&b).expect("b").representations[0]
+        ));
+
+        let weak = Arc::downgrade(&store.get(&a).expect("a").representations[0]);
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().remove("a").remove("b"),
+                Normalization::default(),
+            )
+            .expect("delete both");
+        assert!(
+            weak.upgrade().is_none(),
+            "interner must not retain deleted text"
+        );
+        assert_eq!(store.memory_diagnostics().prepared_representations_total, 0);
+    }
+
+    #[test]
+    fn parent_interner_checks_full_equality_even_when_hashes_collide_and_rules_change() {
+        let mut interner = ParentRepresentationInterner::default();
+        let provider = ProviderIdentity::new("fixture", "v1", 1).expect("provider");
+        let parent = "消化器内科";
+        let input = RepresentationInput::new(
+            RepresentationKind::ReadingRomaji,
+            "shoukakinaika",
+            vec![OriginSpan::new(
+                FieldId::new("parent"),
+                0,
+                0..parent.len(),
+                0.."shoukakinaika".len(),
+            )],
+            provider.clone(),
+            Confidence::CERTAIN,
+            4,
+        );
+        let normalization = Normalization::default();
+        let key = interner
+            .hash_builder
+            .hash_one((normalization, parent, &input));
+        let wrong = Arc::new(PreparedRepresentation::from_input(
+            RepresentationInput::new(
+                RepresentationKind::ReadingRomaji,
+                "wrong",
+                vec![OriginSpan::new(
+                    FieldId::new("parent"),
+                    0,
+                    0..parent.len(),
+                    0.."wrong".len(),
+                )],
+                provider,
+                Confidence::CERTAIN,
+                4,
+            ),
+            normalization,
+        ));
+        interner.entries.insert(
+            key,
+            vec![ParentInternEntry {
+                original_parent: Arc::from(parent),
+                representation: Arc::downgrade(&wrong),
+            }],
+        );
+        interner.insertion_order.push_back(key);
+        interner.retained_source_bytes = parent.len();
+        let prepared = interner.get_or_prepare(input.clone(), parent, normalization);
+        assert!(!Arc::ptr_eq(&prepared, &wrong));
+        assert_eq!(prepared.text.original, input.text());
+        let same = interner.get_or_prepare(input.clone(), parent, normalization);
+        assert!(Arc::ptr_eq(&prepared, &same));
+        let changed_normalization = Normalization {
+            kana_equivalent: false,
+            ..normalization
+        };
+        let changed = interner.get_or_prepare(input, parent, changed_normalization);
+        assert!(!Arc::ptr_eq(&prepared, &changed));
+    }
+
+    #[test]
+    fn parent_interner_skips_long_names_and_bounds_retained_source_text() {
+        let mut interner = ParentRepresentationInterner::default();
+        let provider = ProviderIdentity::new("fixture", "v1", 1).expect("provider");
+        let input_for = |parent: &str| {
+            RepresentationInput::new(
+                RepresentationKind::ReadingRomaji,
+                "shoukakinaika",
+                vec![OriginSpan::new(
+                    FieldId::new("parent"),
+                    0,
+                    0..parent.len(),
+                    0.."shoukakinaika".len(),
+                )],
+                provider.clone(),
+                Confidence::CERTAIN,
+                4,
+            )
+        };
+        let long_parent = "x".repeat(MAX_PARENT_INTERN_SOURCE_BYTES + 1);
+        let first = interner.get_or_prepare(
+            input_for(&long_parent),
+            &long_parent,
+            Normalization::default(),
+        );
+        let second = interner.get_or_prepare(
+            input_for(&long_parent),
+            &long_parent,
+            Normalization::default(),
+        );
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(first.text.original, "shoukakinaika");
+        assert_eq!(interner.retained_source_bytes, 0);
+        assert!(interner.entries.is_empty());
+
+        for number in 0..(MAX_PARENT_INTERN_KEYS + 1) {
+            let parent = format!("{number:04}-{}", "x".repeat(507));
+            assert_eq!(parent.len(), MAX_PARENT_INTERN_SOURCE_BYTES);
+            interner.get_or_prepare(input_for(&parent), &parent, Normalization::default());
+        }
+        assert_eq!(interner.entries.len(), MAX_PARENT_INTERN_KEYS);
+        assert!(interner.evictions >= 1);
+        assert!(interner.retained_source_bytes <= MAX_PARENT_INTERN_RETAINED_SOURCE_BYTES);
     }
 
     #[test]

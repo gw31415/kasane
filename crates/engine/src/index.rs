@@ -176,7 +176,7 @@ impl CandidateIndex {
                 && term
                     .normalized
                     .bytes()
-                    .all(|byte| byte.is_ascii_alphabetic())
+                    .any(|byte| byte.is_ascii_alphabetic())
                 && let Some(ids) = self.reading_romaji.get(term.normalized.as_ref())
             {
                 append(
@@ -215,11 +215,11 @@ impl CandidateIndex {
             );
         }
         for term in program.terms() {
-            if term.normalized.len() >= 2
+            if term.normalized.chars().count() >= 2
                 && term
                     .normalized
                     .bytes()
-                    .all(|byte| byte.is_ascii_alphabetic())
+                    .any(|byte| byte.is_ascii_alphabetic())
             {
                 append_prefix(
                     &self.reading_romaji,
@@ -433,7 +433,10 @@ impl CandidateIndex {
             );
             if matches!(
                 representation.kind,
-                RepresentationKind::ReadingKana | RepresentationKind::ReadingRomaji
+                RepresentationKind::ReadingKana
+                    | RepresentationKind::ReadingRomaji
+                    | RepresentationKind::ReadingMixed
+                    | RepresentationKind::ReadingMixedRomaji
             ) {
                 let text: String = representation
                     .text
@@ -441,7 +444,10 @@ impl CandidateIndex {
                     .iter()
                     .map(|prepared| prepared.ch)
                     .collect();
-                if representation.kind == RepresentationKind::ReadingKana {
+                if matches!(
+                    representation.kind,
+                    RepresentationKind::ReadingKana | RepresentationKind::ReadingMixed
+                ) {
                     entry.reading_kana.insert(text);
                 } else {
                     if entry.consonant_signatures.len() < MAX_CONSONANT_SIGNATURES_PER_ITEM

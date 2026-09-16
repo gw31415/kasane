@@ -13,6 +13,7 @@ kasane-engine = { path = "../engine" }
 crossbeam-channel = "0.5.15"
 rustyline = { version = "17.0.2", default-features = false, features = ["custom-bindings"] }
 lindera = { version = "=6.0.0", default-features = false, features = ["embed-ipadic"] }
+unicode-segmentation = "1.12.0"
 
 [lints]
 workspace = true
@@ -34,6 +35,10 @@ harness = false
 
 [[bench]]
 name = "provider_cache"
+harness = false
+
+[[bench]]
+name = "parent_corpus"
 harness = false
 
 [[bench]]

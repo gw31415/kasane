@@ -41,6 +41,7 @@ const MIN_MIGEMO_TERM_SCALARS: usize = 3;
 const SOURCE_ID: &str = "files";
 const STEM_FIELD: &str = "stem";
 const NAME_FIELD: &str = "name";
+const PARENT_FIELD: &str = "parent";
 const PATH_FIELD: &str = "path";
 const PENDING_QUERY_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const READING_TICKET_BATCH_INTERVAL: Duration = Duration::from_millis(8);
@@ -144,6 +145,7 @@ fn cli_engine_config() -> EngineConfig {
         profile: SearchProfile::default()
             .field_cost(STEM_FIELD, 0)
             .field_cost(NAME_FIELD, 2)
+            .field_cost(PARENT_FIELD, 6)
             .field_cost(PATH_FIELD, 8)
             .protect_original_exact(STEM_FIELD)
             .romaji_typo(TypoConfig::default())
@@ -216,6 +218,7 @@ fn run_editor(engine: &Engine, root: PathBuf) -> Result<RunOutcome, String> {
                 reading_rx,
                 reading_repaint,
                 reading::JapaneseReadingProvider::new,
+                reading::JapaneseReadingProvider::selection_diagnostics,
             )
         }) {
         Ok(worker) => worker,
@@ -612,6 +615,21 @@ struct TimedProvider<P> {
     trace: Arc<CliTrace>,
 }
 
+struct SharedProvider<P>(Arc<P>);
+
+impl<P: RepresentationProvider> RepresentationProvider for SharedProvider<P> {
+    fn identity(&self) -> &ProviderIdentity {
+        self.0.identity()
+    }
+
+    fn representations(
+        &self,
+        candidate: CandidateText<'_>,
+    ) -> Result<Vec<RepresentationInput>, RepresentationError> {
+        self.0.representations(candidate)
+    }
+}
+
 impl<P: RepresentationProvider> RepresentationProvider for TimedProvider<P> {
     fn identity(&self) -> &ProviderIdentity {
         self.inner.identity()
@@ -694,10 +712,11 @@ fn run_reading_tickets<P: RepresentationProvider>(
     receiver: Receiver<Vec<ReadingTicket>>,
     repaint: SyncSender<()>,
     initialize: impl FnOnce() -> Result<P, String>,
+    selection_report: impl Fn(&P) -> reading::ReadingSelectionDiagnostics,
 ) {
     let provider_started = Instant::now();
     let provider = match initialize() {
-        Ok(provider) => provider,
+        Ok(provider) => Arc::new(provider),
         Err(error) => {
             shared.record(Phase::ReadingProviderInit, 0, provider_started.elapsed(), 0);
             reading_failed(
@@ -722,7 +741,7 @@ fn run_reading_tickets<P: RepresentationProvider>(
         EnrichmentQueue::new_with_observers(
             source.clone(),
             TimedProvider {
-                inner: provider,
+                inner: SharedProvider(Arc::clone(&provider)),
                 trace: Arc::clone(trace),
             },
             move |writer_wait, items| {
@@ -736,7 +755,7 @@ fn run_reading_tickets<P: RepresentationProvider>(
         let outcome_shared = Arc::clone(&shared);
         EnrichmentQueue::new_with_outcome_observer(
             source.clone(),
-            provider,
+            SharedProvider(Arc::clone(&provider)),
             move |id, revision, _, outcome| {
                 outcome_shared.publish_reading_outcome(id, revision, outcome, None)
             },
@@ -904,6 +923,7 @@ fn run_reading_tickets<P: RepresentationProvider>(
     if let Some(error) = admission_error {
         reading_failed(&source, &shared, &repaint, error, generation);
     } else {
+        shared.publish_reading_selection(selection_report(&provider));
         match shutdown {
             Err(error) => reading_failed(
                 &source,
@@ -1036,7 +1056,7 @@ fn apply_discovery_batch(
         target_registered |= is_target;
         let needs_reading = !matches!(&sink, ReadingSink::None)
             && item.fields().iter().any(|field| {
-                field.id().as_str() == STEM_FIELD
+                matches!(field.id().as_str(), STEM_FIELD | NAME_FIELD | PARENT_FIELD)
                     && field
                         .values()
                         .first()
@@ -1234,10 +1254,19 @@ fn file_item(path: PathBuf) -> Item {
         .to_string_lossy()
         .into_owned();
     let display = path.to_string_lossy().into_owned();
-    Item::new(path.into_os_string())
+    let parent = candidate
+        .parent()
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty());
+    let mut item = Item::new(path.into_os_string())
         .field(STEM_FIELD, stem)
         .field(NAME_FIELD, name)
-        .field(PATH_FIELD, display)
+        .field(PATH_FIELD, display);
+    if let Some(parent) = parent {
+        item = item.field(PARENT_FIELD, parent);
+    }
+    item
 }
 
 fn fail_discovery(source: &Source, shared: &Shared, error: String) -> Result<(), String> {
@@ -1452,6 +1481,13 @@ fn project_highlights(result: &SearchResult, display_path: &str) -> Vec<Range<us
         .rfind(std::path::MAIN_SEPARATOR)
         .map_or(0, |offset| offset + std::path::MAIN_SEPARATOR.len_utf8());
     let file_name = &display_path[file_start..];
+    let parent_end = file_start.checked_sub(std::path::MAIN_SEPARATOR.len_utf8());
+    let parent_range = parent_end.map(|end| {
+        let start = display_path[..end]
+            .rfind(std::path::MAIN_SEPARATOR)
+            .map_or(0, |offset| offset + std::path::MAIN_SEPARATOR.len_utf8());
+        start..end
+    });
     let mut ranges = Vec::new();
 
     for highlight in result.highlights() {
@@ -1465,6 +1501,14 @@ fn project_highlights(result: &SearchResult, display_path: &str) -> Vec<Range<us
         let offset = match field {
             PATH_FIELD if source == display_path => Some(0),
             NAME_FIELD if source == file_name => Some(file_start),
+            PARENT_FIELD
+                if parent_range
+                    .as_ref()
+                    .and_then(|range| display_path.get(range.clone()))
+                    == Some(source) =>
+            {
+                parent_range.as_ref().map(|range| range.start)
+            }
             STEM_FIELD
                 if source == file_name
                     || file_name
@@ -1585,6 +1629,7 @@ struct ReadingView {
     active_tickets: HashMap<ItemRevision, ReadingTicketStage>,
     peak_active_tickets: usize,
     outcomes: ReadingOutcomeCounts,
+    selection: reading::ReadingSelectionDiagnostics,
     status: ReadingStatus,
 }
 
@@ -1691,6 +1736,7 @@ impl Shared {
                     active_tickets: HashMap::new(),
                     peak_active_tickets: 0,
                     outcomes: ReadingOutcomeCounts::default(),
+                    selection: reading::ReadingSelectionDiagnostics::default(),
                     status: ReadingStatus::Initializing,
                 },
                 reading_cancellation: None,
@@ -2184,6 +2230,12 @@ impl Shared {
         self.wake.notify_all();
     }
 
+    fn publish_reading_selection(&self, selection: reading::ReadingSelectionDiagnostics) {
+        let mut state = self.lock();
+        state.reading.selection = selection;
+        self.wake.notify_all();
+    }
+
     fn publish_reading_ready(&self) -> Result<(), String> {
         let mut state = self.lock();
         if let ReadingStatus::Failed(error) = &state.reading.status {
@@ -2303,6 +2355,22 @@ impl Shared {
                 output.push_str(&format!(" · reading error: {}", escape_display_text(error)));
             }
             ReadingStatus::Active | ReadingStatus::Ready => {}
+        }
+        let selection = state.reading.selection;
+        if matches!(&state.reading.status, ReadingStatus::Ready)
+            && (selection.field_regions_limited > 0
+                || selection.han_windows_omitted > 0
+                || selection.oversize_graphemes_omitted > 0
+                || selection.span_heavy_paths_skipped > 0)
+        {
+            output.push_str(&format!(
+                " · readings limited: {} regions, {} paths omitted, {} windows skipped, {} oversized graphemes, {} dense paths skipped",
+                selection.field_regions_limited,
+                selection.representations_omitted,
+                selection.han_windows_omitted,
+                selection.oversize_graphemes_omitted,
+                selection.span_heavy_paths_skipped,
+            ));
         }
         match &state.discovery.status {
             DiscoveryStatus::Scanning => output.push_str(" · scanning…"),
@@ -3308,6 +3376,7 @@ mod tests {
                         .map_err(|error| format!("fixture initialization gate: {error}"))?;
                     reading::JapaneseReadingProvider::new()
                 },
+                |_| reading::ReadingSelectionDiagnostics::default(),
             );
         });
         let discovery_source = source.clone();
@@ -3377,6 +3446,7 @@ mod tests {
                 ticket_rx,
                 repaint_tx,
                 || Err::<reading::JapaneseReadingProvider, _>("injected failure".to_owned()),
+                |_| reading::ReadingSelectionDiagnostics::default(),
             );
         });
         reading_worker.join().expect("reading task");
@@ -3446,6 +3516,7 @@ mod tests {
                         .map_err(|error| format!("fixture gate: {error}"))?;
                     Ok(provider)
                 },
+                |_| reading::ReadingSelectionDiagnostics::default(),
             );
         });
         apply_discovery_batch(
@@ -3493,6 +3564,7 @@ mod tests {
                 ticket_rx,
                 repaint_tx,
                 || Ok(provider),
+                |_| reading::ReadingSelectionDiagnostics::default(),
             );
         });
         apply_discovery_batch(
@@ -3534,6 +3606,7 @@ mod tests {
                 ticket_rx,
                 repaint_tx,
                 || Ok(provider),
+                |_| reading::ReadingSelectionDiagnostics::default(),
             );
         });
         let mut paths = vec![PathBuf::from("今回.txt")];
@@ -3604,6 +3677,7 @@ mod tests {
                 ticket_rx,
                 repaint_tx,
                 || Ok(provider),
+                |_| reading::ReadingSelectionDiagnostics::default(),
             );
         });
         let discovery_source = source.clone();
@@ -3706,6 +3780,7 @@ mod tests {
                 ticket_rx,
                 repaint_tx,
                 || Ok(provider),
+                |_| reading::ReadingSelectionDiagnostics::default(),
             );
         });
         let mut paths = (0..FILE_COUNT)
@@ -3769,6 +3844,7 @@ mod tests {
                 ticket_rx,
                 repaint_tx,
                 || Ok(provider),
+                |_| reading::ReadingSelectionDiagnostics::default(),
             );
         });
         let mut paths = (0..FILE_COUNT)
@@ -3893,6 +3969,507 @@ mod tests {
             Some("今回")
         );
 
+        queue.shutdown().expect("reading worker shutdown");
+        engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
+    fn dictionary_free_queries_find_parent_readings_and_extension_bound_name_readings() {
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let provider = reading::JapaneseReadingProvider::new().expect("IPADIC");
+        let queue = EnrichmentQueue::new(source.clone(), provider).expect("reading worker");
+        let mut paths = vec![
+            PathBuf::from("消化器内科/notes.txt"),
+            PathBuf::from("消化器内科/other.txt"),
+            PathBuf::from("消化器外科/notes.txt"),
+            PathBuf::from("fixture/今回.txt"),
+            PathBuf::from("fixture/今回.md"),
+            PathBuf::from("fixture/タミッチ.jpg"),
+            PathBuf::from("fixture/たみっち.png"),
+        ];
+        apply_discovery_batch(&source, &mut paths, ReadingSink::Queue(&queue), None)
+            .expect("originals and reading tickets");
+        assert!(queue.flush(Duration::from_secs(2)).expect("reading flush"));
+        source
+            .set_state(SourceState::Ready)
+            .expect("discovery ready");
+
+        let parent_revision = engine
+            .set_query("shoukakinaika")
+            .expect("dictionary-free parent query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == parent_revision
+                    && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("parent snapshot");
+        let parent_target = snapshot
+            .results()
+            .iter()
+            .find(|result| result.item_id().key() == OsStr::new("消化器内科/notes.txt"))
+            .expect("parent reading target");
+        assert_eq!(
+            parent_target.field_value(PARENT_FIELD, 0),
+            Some("消化器内科")
+        );
+        assert!(
+            parent_target
+                .evidence()
+                .iter()
+                .any(|evidence| evidence.field_id().as_str() == PARENT_FIELD)
+        );
+        assert!(
+            parent_target
+                .highlights()
+                .iter()
+                .any(|highlight| highlight.field_id().as_str() == PARENT_FIELD)
+        );
+        let projected = Candidate::from_result(parent_target).expect("path projection");
+        assert_eq!(projected.highlight_ranges, vec![0.."消化器内科".len()]);
+        assert!(
+            !snapshot
+                .results()
+                .iter()
+                .any(|result| result.item_id().key() == OsStr::new("消化器外科/notes.txt"))
+        );
+
+        let suffix_revision = engine.set_query("naika").expect("parent suffix query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == suffix_revision
+                    && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        assert!(
+            engine
+                .latest_snapshot()
+                .expect("parent suffix snapshot")
+                .results()
+                .iter()
+                .any(|result| result.item_id().key() == OsStr::new("消化器内科/notes.txt"))
+        );
+        assert!(
+            engine
+                .memory_diagnostics()
+                .expect("shared parent memory")
+                .parent_representation_intern_hits
+                >= 3
+        );
+        let removed = source
+            .remove("消化器内科/notes.txt")
+            .expect("remove one shared-parent file");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == suffix_revision
+                    && snapshot.store_revision() >= removed.store_revision
+                    && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let after_remove = engine.latest_snapshot().expect("post-removal snapshot");
+        assert!(
+            after_remove
+                .results()
+                .iter()
+                .any(|result| result.item_id().key() == OsStr::new("消化器内科/other.txt"))
+        );
+        assert!(
+            !after_remove
+                .results()
+                .iter()
+                .any(|result| result.item_id().key() == OsStr::new("消化器内科/notes.txt"))
+        );
+
+        let name_revision = engine.set_query("konkai.txt").expect("full name query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == name_revision
+                    && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("name snapshot");
+        let name_target = snapshot
+            .results()
+            .iter()
+            .find(|result| result.item_id().key() == OsStr::new("fixture/今回.txt"))
+            .expect("name reading target");
+        assert!(name_target.evidence().iter().any(|evidence| {
+            evidence.field_id().as_str() == NAME_FIELD
+                && evidence.representation_kind()
+                    == Some(kasane_engine::RepresentationKind::ReadingMixedRomaji)
+        }));
+        assert!(
+            !snapshot
+                .results()
+                .iter()
+                .any(|result| result.item_id().key() == OsStr::new("fixture/今回.md"))
+        );
+
+        let kana_revision = engine
+            .set_query("たみっち.jpg")
+            .expect("kana-kind full name query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == kana_revision
+                    && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("kana snapshot");
+        assert!(
+            snapshot
+                .results()
+                .iter()
+                .any(|result| result.item_id().key() == OsStr::new("fixture/タミッチ.jpg"))
+        );
+        assert!(
+            !snapshot
+                .results()
+                .iter()
+                .any(|result| result.item_id().key() == OsStr::new("fixture/たみっち.png"))
+        );
+
+        queue.shutdown().expect("reading worker shutdown");
+        engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
+    fn dictionary_free_search_finds_the_tail_of_a_long_name_with_original_highlights() {
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let provider = reading::JapaneseReadingProvider::new().expect("IPADIC");
+        let queue = EnrichmentQueue::new(source.clone(), provider).expect("reading worker");
+        let target_name = format!("今回{}消化器内科.txt", "x".repeat(520));
+        let other_name = format!("今回{}消化器外科.txt", "x".repeat(520));
+        let continuous_name = format!("{}消化器内科.txt", "記".repeat(170));
+        let continuous_other = format!("{}消化器外科.txt", "記".repeat(170));
+        let mut paths = vec![
+            PathBuf::from(&target_name),
+            PathBuf::from(&other_name),
+            PathBuf::from(&continuous_name),
+            PathBuf::from(&continuous_other),
+        ];
+        apply_discovery_batch(&source, &mut paths, ReadingSink::Queue(&queue), None)
+            .expect("originals and tickets");
+        assert!(queue.flush(Duration::from_secs(2)).expect("reading flush"));
+        source
+            .set_state(SourceState::Ready)
+            .expect("discovery ready");
+
+        let revision = engine
+            .set_query("shoukakinaika.txt")
+            .expect("tail name query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        let target = snapshot
+            .results()
+            .iter()
+            .find(|result| result.item_id().key() == OsStr::new(&target_name))
+            .expect("long target found through reading");
+        assert!(
+            target
+                .evidence()
+                .iter()
+                .any(|evidence| evidence.field_id().as_str() == NAME_FIELD)
+        );
+        let tail_start = "今回".len() + 520;
+        assert!(target.highlights().iter().any(|highlight| {
+            highlight.field_id().as_str() == NAME_FIELD
+                && highlight.byte_range().start >= tail_start
+        }));
+        assert!(
+            !snapshot
+                .results()
+                .iter()
+                .any(|result| result.item_id().key() == OsStr::new(&other_name))
+        );
+        let continuous = snapshot
+            .results()
+            .iter()
+            .find(|result| result.item_id().key() == OsStr::new(&continuous_name))
+            .expect("continuous-kanji suffix reached");
+        assert!(continuous.highlights().iter().any(|highlight| {
+            highlight.field_id().as_str() == NAME_FIELD
+                && highlight.byte_range().start >= "記".repeat(170).len()
+        }));
+        assert!(
+            !snapshot
+                .results()
+                .iter()
+                .any(|result| result.item_id().key() == OsStr::new(&continuous_other))
+        );
+
+        queue.shutdown().expect("reading worker shutdown");
+        engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
+    fn dictionary_free_search_finds_the_tail_of_a_long_parent() {
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let provider = reading::JapaneseReadingProvider::new().expect("IPADIC");
+        let queue = EnrichmentQueue::new(source.clone(), provider).expect("reading worker");
+        let parent = format!("今回{}消化器内科", "x".repeat(520));
+        let other = format!("今回{}消化器外科", "x".repeat(520));
+        let target_path = format!("{parent}/notes.txt");
+        let other_path = format!("{other}/notes.txt");
+        let mut paths = vec![PathBuf::from(&target_path), PathBuf::from(&other_path)];
+        apply_discovery_batch(&source, &mut paths, ReadingSink::Queue(&queue), None)
+            .expect("originals and tickets");
+        assert!(queue.flush(Duration::from_secs(2)).expect("reading flush"));
+        source
+            .set_state(SourceState::Ready)
+            .expect("discovery ready");
+
+        let revision = engine.set_query("shoukakinaika").expect("parent query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        let target = snapshot
+            .results()
+            .iter()
+            .find(|result| result.item_id().key() == OsStr::new(&target_path))
+            .expect("long parent found");
+        assert!(
+            target
+                .evidence()
+                .iter()
+                .any(|evidence| evidence.field_id().as_str() == PARENT_FIELD)
+        );
+        let tail_start = "今回".len() + 520;
+        assert!(target.highlights().iter().any(|highlight| {
+            highlight.field_id().as_str() == PARENT_FIELD
+                && highlight.byte_range().start >= tail_start
+        }));
+        let projected = Candidate::from_result(target).expect("path projection");
+        assert!(
+            projected
+                .highlight_ranges
+                .iter()
+                .any(|range| range.start >= tail_start)
+        );
+        assert!(
+            !snapshot
+                .results()
+                .iter()
+                .any(|result| result.item_id().key() == OsStr::new(&other_path))
+        );
+
+        queue.shutdown().expect("reading worker shutdown");
+        engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
+    fn reading_ticket_completion_reports_long_name_selection_limits() {
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let shared = Arc::new(Shared::new());
+        let (ticket_tx, ticket_rx) = mpsc::channel();
+        let (repaint_tx, _repaint_rx) = mpsc::sync_channel(1);
+        let reading_source = source.clone();
+        let reading_shared = Arc::clone(&shared);
+        let worker = thread::spawn(move || {
+            run_reading_tickets(
+                reading_source,
+                reading_shared,
+                ticket_rx,
+                repaint_tx,
+                reading::JapaneseReadingProvider::new,
+                reading::JapaneseReadingProvider::selection_diagnostics,
+            );
+        });
+        let name = format!("今回{}消化器内科.txt", "x".repeat(520));
+        apply_discovery_batch(
+            &source,
+            &mut vec![PathBuf::from(name)],
+            ReadingSink::Tickets(&ticket_tx, &shared),
+            None,
+        )
+        .expect("register long name");
+        drop(ticket_tx);
+        worker.join().expect("reading worker");
+
+        let state = shared.lock();
+        let reading = &state.reading;
+        assert_eq!(reading.status, ReadingStatus::Ready);
+        assert_eq!(reading.selection.long_field_values, 2);
+        assert!(reading.selection.field_regions_limited > 0);
+        assert!(reading.selection.representations_omitted > 0);
+        drop(state);
+        assert!(shared.render("").contains("readings limited:"));
+        engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
+    fn a_dense_stem_keeps_its_readings_when_name_and_parent_are_enriched() {
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let provider = reading::JapaneseReadingProvider::new().expect("IPADIC");
+        let queue = EnrichmentQueue::new(source.clone(), provider).expect("reading worker");
+        let path = "消化器内科/消化器内科東京都庁山田太郎心不全桜町.txt";
+        let mut paths = vec![PathBuf::from(path)];
+        apply_discovery_batch(&source, &mut paths, ReadingSink::Queue(&queue), None)
+            .expect("original and reading ticket");
+        assert!(queue.flush(Duration::from_secs(2)).expect("reading flush"));
+        assert!(matches!(
+            queue.shutdown_report().expect("reading completion"),
+            RepresentationState::Ready { .. }
+        ));
+        source
+            .set_state(SourceState::Ready)
+            .expect("discovery ready");
+
+        let revision = engine.set_query("zzzz").expect("diagnostic query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let id = ItemId::new(source.id().clone(), path);
+        let diagnostic = engine
+            .diagnose_candidate(&id, revision)
+            .expect("enriched candidate diagnostic");
+        assert_eq!(diagnostic.representation_kinds.len(), 14);
+        engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
+    fn mixed_reading_matches_known_words_around_unknown_han_without_claiming_full_reading() {
+        let engine = Engine::new_indexed(cli_engine_config(), RomanKanaExpander::standard())
+            .expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let provider = reading::JapaneseReadingProvider::new().expect("IPADIC");
+        let queue = EnrichmentQueue::new(source.clone(), provider).expect("reading worker");
+        let mut paths = vec![
+            PathBuf::from("今回𪚥内科.txt"),
+            PathBuf::from("今回𪚢内科.txt"),
+        ];
+        apply_discovery_batch(&source, &mut paths, ReadingSink::Queue(&queue), None)
+            .expect("original and ticket");
+        assert!(queue.flush(Duration::from_secs(2)).expect("reading flush"));
+        source
+            .set_state(SourceState::Ready)
+            .expect("discovery ready");
+
+        let revision = engine
+            .set_query("konkai𪚥naika")
+            .expect("mixed romaji query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        assert!(
+            snapshot
+                .results()
+                .iter()
+                .all(|result| { result.item_id().key() != OsStr::new("今回𪚢内科.txt") })
+        );
+        let target_id = ItemId::new(source.id().clone(), "今回𪚥内科.txt");
+        assert_eq!(
+            engine
+                .diagnose_candidate(&target_id, revision)
+                .expect("indexed target diagnostic")
+                .priority_at_query_start,
+            Some(true)
+        );
+        let target = snapshot
+            .results()
+            .iter()
+            .find(|result| result.item_id().key() == OsStr::new("今回𪚥内科.txt"))
+            .unwrap_or_else(|| {
+                let id = ItemId::new(source.id().clone(), "今回𪚥内科.txt");
+                panic!(
+                    "mixed reading target: {:?}",
+                    engine
+                        .diagnose_candidate(&id, revision)
+                        .expect("target diagnostic")
+                )
+            });
+        assert!(
+            target.evidence().iter().any(|evidence| {
+                matches!(
+                    evidence.representation_kind(),
+                    Some(
+                        kasane_engine::RepresentationKind::ReadingMixed
+                            | kasane_engine::RepresentationKind::ReadingMixedRomaji
+                    )
+                ) && evidence.quality() == kasane_engine::MatchQuality::MixedReading
+                    && evidence.original_ranges().len() == 1
+                    && evidence.original_ranges()[0] == (0.."今回𪚥内科".len())
+            }),
+            "mixed match evidence: {:?}",
+            target.evidence()
+        );
+
+        let kana_revision = engine
+            .set_query("こんかい𪚥ないか")
+            .expect("mixed kana query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == kana_revision
+                    && snapshot.coverage() == Coverage::Complete
+                    && snapshot
+                        .results()
+                        .iter()
+                        .any(|result| result.item_id().key() == OsStr::new("今回𪚥内科.txt"))
+            })
+        });
+        let kana_snapshot = engine.latest_snapshot().expect("kana snapshot");
+        assert!(kana_snapshot.results().iter().any(|result| {
+            result.evidence().iter().any(|evidence| {
+                evidence.representation_kind()
+                    == Some(kasane_engine::RepresentationKind::ReadingMixed)
+                    && evidence.quality() == kasane_engine::MatchQuality::MixedReading
+            })
+        }));
+
+        let wrong_revision = engine
+            .set_query("konkai別naika")
+            .expect("different unknown span");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == wrong_revision
+                    && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        assert!(
+            engine
+                .latest_snapshot()
+                .expect("snapshot")
+                .results()
+                .is_empty()
+        );
+        source.remove("今回𪚥内科.txt").expect("remove target");
+        let deleted_revision = engine
+            .set_query("konkai𪚥naika")
+            .expect("query after deletion");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == deleted_revision
+                    && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        assert!(
+            engine
+                .latest_snapshot()
+                .expect("after deletion")
+                .results()
+                .is_empty()
+        );
         queue.shutdown().expect("reading worker shutdown");
         engine.shutdown().expect("engine shutdown");
     }

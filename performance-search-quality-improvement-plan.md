@@ -10,10 +10,10 @@
 
 | 領域 | 現行の事実 | 根拠 |
 |---|---|---|
-| CLI の検索起動 | 常に Engine::new_indexed。辞書なしは LiteralOnly、辞書ありは RustMigemo と入力側 TypoExpanding。読み付与も辞書指定時だけ起動する | [main.rs](crates/engine-cli/src/main.rs) の run、load_expander、discover_files |
-| CLI の読み | Lindera/IPADIC は漢字を含む stem を対象とし、長さ512 byte以下、派生表現8件以下。生成する種類は ReadingKana。未知の漢字読みは推測しない | [reading.rs](crates/engine-cli/src/reading.rs) |
-| 入力側誤りと候補側誤り | 辞書モードの TypoExpanding は動く。候補側 ReadingRomaji 専用の有界 OSA はエンジンにあるが、CLI の provider は ReadingRomaji を出さず、CLI profile に romaji_typo が設定されていない | [input_typo.rs](crates/engine/src/input_typo.rs)、[rank.rs](crates/engine/src/rank.rs)、[main.rs](crates/engine-cli/src/main.rs) |
-| 発見・読み付与 | ファイルは FIFO ディレクトリキューから幅優先で列挙し、256件ずつ原表記を登録。読みキューは容量1024・worker 1件で、満杯になると発見スレッドの blocking enqueue が待つ | [main.rs](crates/engine-cli/src/main.rs)、[enrich.rs](crates/engine/src/enrich.rs) |
+| CLI の検索起動 | 常に Engine::new_indexed。辞書なしは標準ローマ字→かな変換、辞書ありは RustMigemo と入力側 TypoExpanding。候補読みはどちらでも非同期登録する | [main.rs](crates/engine-cli/src/main.rs) の run、load_expander、discover_files |
+| CLI の読み | Lindera/IPADIC は漢字を含むstem/name/直近parentを対象にし、512 byte超の値は書記素境界で最大32の区間窓へ分ける。stem最大8件、name/parent各最大3件、Item全体最大16件。ReadingKana/ReadingRomaji/未知漢字保持の混在経路を作り、未知の正読は推測しない。省いた区間や経路は画面で報告する | [reading.rs](crates/engine-cli/src/reading.rs)、[store.rs](crates/engine/src/store.rs) |
+| 入力側誤りと候補側誤り | 辞書モードの TypoExpanding と、候補側ReadingRomaji専用の有界OSAが動く。CLI profileにも romaji_typo を設定し、短い入力と数字・記号を保護する | [input_typo.rs](crates/engine/src/input_typo.rs)、[rank.rs](crates/engine/src/rank.rs)、[main.rs](crates/engine-cli/src/main.rs) |
+| 発見・読み付与 | ファイルは幅優先で列挙し、256件ずつ原表記を登録。読みticketは独立送出taskから容量1024のqueueへ渡す。満杯でも原表記探索を止めず、結果は短いbatchで公開する | [main.rs](crates/engine-cli/src/main.rs)、[enrich.rs](crates/engine/src/enrich.rs) |
 | 検索中の更新 | 同じ query generation の Snapshot に原表記と遅れて到着した読みを反映。Coverage と SourceState と RepresentationState は別の状態 | [runtime.rs](crates/engine/src/runtime.rs)、[search-quality-plan.md](search-quality-plan.md) |
 | 優先索引 | 原文・正規化 stem、接頭辞、境界略称、読みローマ字子音、文字、2/3-gramを使い、上位最大512件程度を先行評価。漏れは全走査で補う。可変 BTreeMap/BTreeSet posting であり、圧縮基底ではない | [index.rs](crates/engine/src/index.rs) |
 | 結果公開 | 各 query の評価キャッシュを消去し、Store の候補 Arc 配列を再作成。公開ごとに評価済みキャッシュを走査し、結果上限50件の Top-K を選び、表示対象を再照合して根拠とハイライトを作る。CLI 表示は10件、検索ループは活動中8 ms間隔で起床 | [store.rs](crates/engine/src/store.rs)、[runtime.rs](crates/engine/src/runtime.rs)、[main.rs](crates/engine-cli/src/main.rs) |
@@ -72,8 +72,8 @@
 | Q02 P0 | Migemoの compact 辞書指定は残し、候補側IPADIC読みと入力の標準ローマ字→かな変換を独立させる。引数なしでも辞書語の漢字展開をせずに konkai→こんかい→今回へ到達できる方式を比較する。RomajiTable を migemo feature 配下から外し、辞書なしの標準変換を汎用化する | 辞書なしでも literal を残し、短い英単語を勝手にかな化しない。辞書あり/なしの起動費用・短入力の誤提示と no-default-features の契約を測る |
 | Q03 P1 | Linderaの一つの解析だけに依存せず、明示別名・ユーザー辞書・複数解析を同じ RepresentationProvider で比較する。辞書固有名詞・医学語・連濁・熟字訓・複数読みは語単位で管理する | 既知読み/未知読み/辞書外群の到達率、候補当たり表現数、登録p95。辞書・assetの版とライセンスを確認 |
 | Q04 P1 | 未知漢字が一語あると全文読みを作れないので、既知読み＋未知区間の原表記＋既知読みを順序付き混在表現にする。未知漢字の正読を捏造しない | 消化器X内科、固有名を挟む例、原文範囲、負例を確認。混在経路の順位は「推定読み完全一致」と表示しない |
-| Q05 P1 | 読み対象をstemから必要なname、親ディレクトリへ広げ、かなだけの名前にはかな種検索用表現を付ける。親ディレクトリはファイルごとに解析せず共有する | basename/stem/parent/extension別の到達率、登録時間、メモリ。検索フィールドと原文範囲を混同しない |
-| Q06 P1 | 512 byte超のstemと8表現上限で漏れを生まないよう、長い名前は原文範囲付き区間に分け、表現は先着順でなく被覆率・信頼度・検索価値で選ぶ | 上限に触れた件数と、末尾側の語でのRecall。切り捨ては limitations または読み状態へ理由を残す |
+| Q05 P1 | 読み対象をstemから必要なname、直近の親ディレクトリへ広げる。親名の解析結果を共有する。基本的なひらがな・カタカナ差は既定の検索正規化で吸収されるため、同じ内容の派生表現は重ねない | basename/stem/parent/extension別の到達率、登録時間、メモリ。検索フィールドと原文範囲を混同しない |
+| Q06 P1 | 512 byte超のstem/name/parentとstem8件・追加フィールド3件・Item全体16件の表現上限による漏れを減らすため、長い名前は原文範囲付き区間に分け、表現は先着順でなく被覆率・信頼度・検索価値で選ぶ | 上限に触れた件数と、末尾側の語でのRecall。切り捨ては limitations または読み状態へ理由を残す |
 | Q07 P1 | 表記・かな・打鍵列を異なる層として保持し、複数ローマ字経路の共同照合を小さく試作する。原literalとIME正規規則を残し、1-best変換で失う経路を復活させる | R1の適用仮説として1-best/N-best/共有グラフを比較。品質増分に対するクエリ構築・照合時間・状態数を測る |
 | Q08 P1 | 長音省略 ou/oo/ei/ee、促音、小書きかな、撥音 n/nn/n' と未完 n を別の重み付き変換として追加・校正する | syokakiとshoukakiを救い、ビル/ビールや kani/kan'i を安易に同値化しない |
 | Q09 P1 | 既存の「ちょうど二語・左右二文字以上・読み七文字以上」の入力側辞書分割を、辞書trieと分割ラティスの遅延探索と比較する。三語以上や短い構成語も必要箇所から扱う | 全完成文字列の直積列挙はしない。分割別Recallと状態数、短入力の爆発、逆順への誤一致を測る |
@@ -115,6 +115,7 @@ Q01とQ02は接続不足の解消として先に試す。Q07・Q09の大きな�
 | P07 P1 | blocking待機と終了時のキュー全件処理が遅くなり得る。キャンセル可能なticket待機、未開始ジョブ破棄、起動中ジョブの協調停止を導入する | 古いqueryの検索結果は公開せず、読みjobはItem/epoch条件を守る。入力を終了した時のjoin時間を測る |
 | P08 P2 | 起動ごとにファイル探索と読み解析をやり直す。原OS名とファイルメタデータ、辞書/規則版に基づく永続cacheを比較する | 更新/削除/名前変更/権限変更で旧候補を出さない。cold/warmの初回正解とcache検証費用を測る |
 | P09 P2 | 探索後に新しいファイルを監視しない。notifyで変更を検知し、イベント欠落時は範囲再走査で再同期する | このCLIを常時実行する用途に価値があるか先に測る。イベントだけを完全な台帳と扱わない |
+| P20 P1 | Q05で親名の形態素解析は共有できたが、同じ親読みの正規化文字列・原文span・PreparedCharが各ファイルに重複する。完全に同じフィールド値・provider版・表現種別・由来・コストを有界に共有する方式を比較する | 更新・削除・辞書変更後に旧表現を再利用しない。Item IDや表示名は共有しない。payload集計は共有Arcを一度だけ数え、10万件のRSS・登録時間・照合時間を対案と比較する |
 
 P02のticket方式では、workerが必要な原文を引き取る際にItem revisionとSource epochを再確認する。Storeの rehydrate API は元フィールドの再構成に使えるが、読み付与に必要な原文範囲・provider版の保持量も測る。[store.rs](crates/engine/src/store.rs)、[enrich.rs](crates/engine/src/enrich.rs)
 
@@ -396,3 +397,49 @@ P19の終了測定をCLI全体へ広げるため、[bench_cli_pty.py](scripts/be
 修正後release CLI SHA-256 `47b70bb913cb1efd355859583a3bc84aa86414b6824345b8562f079c4cd7db5b` を同条件で40標本ずつ二組測った。対象80/80、通常trace破棄0、未完了・invalid読みoutcome 0。終了観測p50/p95/p99は4.954/5.579/5.902 ms、最大5.902 msで、各標本のCancelledは169–297件だった。対象PTY byteのp95は基準23.969 ms、修正版24.290 ms、修正版p99は46.159 msで、初回表示tailの改善までは確認できない。観測器はPTY readと `wait4` のloopで時刻を取るので、値は実際の終了syscall時刻ではない。この80標本で145 ms級が出なかったことは無制限の終了上界の証明ではなく、provider内部の協調キャンセルや10万・100万ticket時のjoin分布、frame完了と入力受信の課題は残る。
 
 この差分は `cargo test --workspace`、`cargo test --workspace --no-default-features`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo build --release -p kasane-cli`、`cargo fmt --all` を通し、実PTY80標本を完走した。計画全体の未実施比較は保持する。
+
+## 19. Q04未知漢字を挟む順序付き混在読み（2026-09-16）
+
+直前版は `今回𪚥内科` を発見・登録しても、IPADICが読める `今回` と `内科` の個別読みだけを付け、`konkai𪚥naika` という入力に対応する全文経路を持たなかった。Q04ではstem内の既知語をかな／標準打鍵列、未知漢字を元表記のまま並べた `ReadingMixed` と `ReadingMixedRomaji` を追加した。語ごとの原文範囲を保持し、全未知の名前には派生読みを付けない。混在打鍵列は値全体の一致または接頭辞だけで評価し、未知漢字を飛ばす打鍵列を「完全読み」として扱わない。混在経路のexactは一般順位区分の `MixedReading` 品質で、完全に読めた `ReadingExact` とは区別する。stemごとの混在打鍵列templateをcacheし、別候補・別value indexに使う時は原文範囲を張り直す。
+
+同じ16候補・13課題・4構成、実IPADIC・同一Migemo辞書・同一スコア器の固定Snapshot比較では、直前版の `konkai𪚥naika` 課題はA/B/C/Dすべて到達不能だった。変更後は候補読みを使うB/Cと辞書なしDで対象が順位0、入力側辞書だけのAは引き続き到達不能だった。他の49構成×課題の到達・順位・Recall@20はこのfixtureで不変だった。対象の派生表現は2件・text合計21 B・原文span 2件から、4件・61 B・8件へ増えた。異なる未知漢字を持つdecoyと、入力側の未知漢字を変えた負例は一致しない。索引は混在打鍵列を登録し、固定候補のDではpriority-at-query-startがfalseからtrueへ変わった。この小さい合成fixtureの順位0を一般的なRecall保証とは呼ばない。
+
+費用は直前コミットを別worktree・別Cargo targetでビルドし、同じprovider-cache課題をプロセス交互順に各4標本測った。100種類の混在stemを9回再利用する課題のwarm-call p95は直前版3.084–3.834 μs、新版6.416–6.708 μs。混在打鍵列templateをcacheする前の新版9.625–9.833 μsより下がったが、直前版より重い。900種類のcold-only課題のcold-call p95は直前版5.500–5.708 μs、新版11.708–12.500 μs。保持payloadの算術的下限は100種類で50,900→98,900 B、900種類で458,100→890,100 B。900種類の試験後process RSS checkpointは直前版4,432–4,512 KiB、新版5,024–5,088 KiBで、peak値ではない。正解への新経路に追加の解析・表現・索引費用があるため、P05/P06とQ05以降の候補配置比較でこの費用を再評価する。
+
+release CLIの実PTYでは、100雑音＋対象、即時paste、辞書なし／実Migemo辞書あり各5標本で対象5/5ずつ表示された。入力→対象byteは辞書なし4.011–7.943 ms、辞書あり5.006–5.165 ms。直前版を別release binaryで実行した完了後の辞書なし3標本は対象0/3だった。さらに対象を下位ディレクトリに置き、1,000雑音、実辞書、即時pasteで発見・登録・ticket送信・読み追加のすべてを入力後に起こす3標本は、対象3/3表示、入力→対象byte 24.642–25.233 ms、読み未処理0・ticket未解決0・trace破棄0で収束した。これはPTY byteの観測でありframe完了ではない。初回対象診断は他候補の読みが進行中なら `building` のままでよく、[bench_cli_pty.py](scripts/bench_cli_pty.py) の収束判定を最終Snapshotのpending数とticket outcomeで検査するよう修正した。
+
+Q04の受入fixture、workspace test、no-default-features test、Clippy、fmt、release buildを通した。未知漢字の実際の読み、混在かな経路の広い部分列一致による誤提示率、10万/100万候補の登録・cache・索引費用は未検証である。Q05のフィールド別読みと共有親ディレクトリ、Q06のstem長・表現上限へ続ける。
+
+## 20. Q05ファイル名・直近parentの候補読み（2026-09-16）
+
+CLIはstem・ファイル名・相対パスに加え、直近parentの表示名を独立フィールドとして登録し、漢字を含むstem/name/parentを同じIPADIC providerで解析する。拡張子付きnameの全体かな経路と、読める部分だけを打鍵列へ変換して拡張子を元表記のまま残す厳密な混在経路を付ける。parent名は専用の有界cacheで辞書解析結果を共有し、各候補に登録する時だけ原文範囲・field/valueを張り直す。name/parentの派生表現は各3件に抑え、stemの8件を先に保持する。Store・enrichment・counterfactualのItem全体上限は同じ16件へ統一した。providerのname/versionを更新し、旧辞書・読み規則版の表現と混用しない。
+
+辞書なしの実Engine fixtureでは、`shoukakinaika`→`消化器内科/notes.txt` はparent読みで到達し、`消化器外科/notes.txt` は外れる。`naika` でも全parentかな経路から対象を拾えるため、3件制限で語単位componentを落としてもこの部分検索は保たれる。`konkai.txt`→`fixture/今回.txt` はnameの混在打鍵列で到達し、`.md` は外れる。読みの元範囲を親segmentへ投影し、表示パス上の `消化器内科` だけをハイライトする。`たみっち.jpg`→`タミッチ.jpg` は既定のかな種正規化で到達し、別拡張子の `.png` は外れるため、同じ内容の追加派生表現は作らなかった。stem8件・name3件・parent3件を持つ境界fixtureは14件を失わずReadyで公開した。
+
+共有cacheの単体費用比較は、同じparent名を900候補へ付けるrelease providerベンチをcache on/off交互に各5標本で行った。onはmiss1/hit899・保持payload下限199 B、offはcache記録0で、出力checksumは一致した。per-call p95はon 3.334–7.041 μs、off 4.167–8.916 μsで双方に外れ値があり、短い標本から大きな速度改善を主張しない。親名の解析は共有できるが、表現の組立てと原文範囲の張り直しは候補ごとに残る。
+
+別プロセスの [parent_corpus.rs](crates/engine-cli/benches/parent_corpus.rs) は、同じ親名を持つ10,000候補の原表記フィールドを固定し、候補側parent表現だけを有効/無効にして各3標本を交互に測った。原表記だけなら `shoukakinaika` のMatcher到達0/10,000、読みありなら10,000/10,000で、読みありの専用cacheはmiss1/hit9,999だった。parent4表現の初期案は40,000表現、Engine計上payload 54,714,496 B。3表現案は30,000表現、51,194,436 Bで3,520,060 B減り、到達と上記fixtureを保った。原表記だけの計上payloadは29,914,027 Bなので、3表現案でも追加21,280,409 Bが残る。登録後のprocess RSS checkpointは原表記57,760–57,840 KiB、3表現89,520–91,232 KiB。provider解析合計20.834–32.926 ms、Store登録71.142–73.046 msから114.135–130.464 msへ増えた。これは固定合成corpus・release・同一機上の少数標本で、process peakや実データのp95ではない。親表現の正規化文字列・PreparedChar・origin spanをファイルごとに重複保持しており、P20で構造的共有を比較する。
+
+実release CLIのPTYは辞書なし、100雑音、即時pasteで、parent読み `shoukakinaika`→`消化器内科/notes.txt` とname読み `konkai.txt`→`今回.txt` が各5/5表示された。入力→対象byteは前者4.106–9.990 ms、後者3.741–5.920 ms。実Migemo辞書あり・1,000雑音・入力後の発見/登録/queue/読み追加を要求したparentの別3標本も3/3表示、最終pending/ticket未解決/trace破棄は各0だった。この辞書あり課題の初回表示は入力側辞書がparent漢字を直接拾えるため、読みが初回表示を生んだ根拠にはせず、辞書なしの課題でそれを確認した。PTY byteはframe完了ではない。
+
+Q05の差分は `cargo test --workspace`、`cargo test --workspace --no-default-features`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`、`cargo build --release -p kasane-cli`、Python構文検査、`git diff --check` を通した。既存の16候補×13課題×4構成のprovider品質fixtureではQ04後の52課題中、到達・順位・Recall@20の変更が0件だった。Q05の機能fixtureと登録・cache費用は確認できたが、同じ親が多数のファイルに付くとRAMが増える。P20の完全同値なparent派生表現共有、10万/100万候補の更新中peak、未知名と長いフィールドのQ06を引き続き比較する。
+
+## 21. P20直近parentのPrepared表現共有（2026-09-16）
+
+Storeはparentフィールドの値0にのみ由来する派生表現を、元の親名・正規化設定・表現種別・派生文字列・原文span・provider identity・confidence・costが完全に等しい場合だけ共有する。hashは照会キーであり、衝突時にも全内容を比較する。Item ID、親フィールドの原文、相対パス、revision、索引postingは候補ごとに保持する。共有表現には `Arc`、Storeのinternerには `Weak` を使い、削除後の表現をcacheだけで延命しない。親名512 byte超は共有せず通常の検索表現として登録する。internerは最大4,096 hash key、key当たり4候補、保持する元親名文字列の合計2 MiBでFIFO evictionする。上限はcacheの保持量を制御するもので、現在のSnapshotや索引を含むprocess peak RAMの保証ではない。
+
+Q05のparent3表現版を保存した実行ファイルと、共有版の [parent_corpus.rs](crates/engine-cli/benches/parent_corpus.rs) を別process・交互順に各5標本測った。いずれも同じ親名を持つ10,000候補へ30,000件の派生表現を付け、`shoukakinaika` は10,000/10,000へ到達した。共有版のPrepared表現は参照30,000件、実体3件で、intern hit29,997・miss3・eviction0だった。Engine計上payloadは51,194,436→35,896,533 B（15,297,903 B減）、登録後RSS checkpointは89,472–89,712→76,384–76,592 KiB、登録は114.008–117.018→97.935–100.148 ms。complete queryは9.248–10.967→9.240–10.769 msで、明確な検索時間改善は確認できない。これは固定合成corpusの少数標本で、process peak、一般的な名前分布、10万/100万件のp95を表さない。
+
+同じ親を持つ2候補の更新・provider版変更・削除、hash衝突、正規化設定変更、512 byteを超える親名、cache上限のテストを追加した。Engineのmemory diagnosticsは共有 `Arc` のPrepared実体を一度だけ計上し、総参照数・異なる実体数・cache hit/miss/evictionを分ける。非parentの派生表現も `Arc` になったため、ユニークなstem/nameが多いcorpusでは追加のallocation/間接参照があり得る。次の規模比較ではその費用と、候補更新中のSnapshot共存・RSS peakを測り、Q06の長いフィールドと読み表現数の制御に進む。
+
+## 22. Q06長い名前の区間読みと選択予算（2026-09-16）
+
+従来のCLI providerはstem/name/parentが512 byteを超えると、そのフィールドの読み付与を丸ごと省いていた。長い値は原文を保持したまま書記素境界で最大512 byteの区間へ分ける。フィールド先頭、漢字列の始点、連続漢字列中の448 byte間隔を基礎窓とし、最後の窓でLinderaが認識した漢字語の始点から末尾への窓を最大4件加える。基礎窓最大28件、追加4件で解析窓の合計を32件に抑える。各派生表現の原文spanは元フィールドのbyte位置へ戻して再検証する。複合語の最後の数語に対する経路を少なくとも一つ選び、残りのstem8件・name/parent各3件は新たに被覆する原文範囲、ローマ字経路の検索価値、被覆長、confidence、原文位置とcostで選ぶ。表現は元フィールド値内だけで照合し、別フィールドや別候補へ跨がない。
+
+512 byte窓内でも、長い英字列をLinderaが多数のtokenへ割ると、全文読みのorigin spanが数百個になる。長名専用経路では全文表現のspanが64件を超えた時点でその全文構築を止め、認識できた漢字tokenには短いかな・ローマ字経路を残す。切り捨ては、長いフィールド値の解析試行数、表現上限に触れた区間数、捨てた表現数、32窓予算から外れた漢字窓数、512 byte超の単一書記素数、spanが重すぎて省いた全文経路数として計上する。これらはファイルの重複排除後の件数ではなくprovider呼出し回数に基づく。読みworker終了後のCLI状態へ `readings limited` と理由別件数を表示し、元表記の検索は維持する。provider identityの読み規則版はv7へ更新した。
+
+実providerとEngineのfixtureでは、旧512 byte境界をまたぐ「今回」、長い英字を挟んだnameとparentの末尾「消化器内科」、連続漢字170字の後の「消化器内科.txt」を到達させ、原文末尾だけをハイライトした。「消化器外科」は同じクエリで外れた。漢字窓が32件を超える試験では最後の窓を残して打切り件数を記録し、512 byte超の単一書記素は途中で切らず、後続の「今回」を拾った。実macOS上でも170字＋「消化器内科.txt」（計512 byte超）のファイルを作り、辞書なし・100雑音・即時pasteのPTYで `shoukakinaika.txt` が3/3表示された。入力から対象byteまで11.275–25.594 ms、対象の読み解析到着は入力後7.858–15.334 ms、trace破棄は0だった。PTYは最初の表示で停止するため、全読みticketの終端・frame完了・全候補の最終順位はこの数字から主張しない。別の固定16候補×13課題×4構成では、Q05時点の52 taskとの到達・順位・Recall@20・provider表現数の差が0件だった。
+
+[provider_cache.rs](crates/engine-cli/benches/provider_cache.rs) の `long-tail` は100種類の長名stemをcold1回＋warm9回照合する。最終v7版の別process交互順5標本ではcache offのcold-call p95が251.875–297.042 μs、warm-call p95が254.917–262.875 μs、onのcold-call p95が110.542–118.459 μs、warm-call p95が106.416–111.208 μsだった。onは解析区間cache102件・保持payload下限79,251 B、offはcache0で、選択表現の内容は同じだった。100候補のcold登録で表現800件・origin span1,500件・派生文字列12,900 B。初期Q06試作では同じ合成入力から表現800件・origin span97,900件・派生文字列114,100 Bを記録しており、span64件の全文抑制で保持対象が大幅に減った。ただし試作との比較は少数の別buildで、最終版は末尾token窓も追加しているため、その前後の応答時間や実データRecallの直接比較とは扱わない。
+
+有限のItem16件・フィールド別スロットと32窓予算では、長名中のすべての正当な読みを保持する保証はない。省いた窓、未知漢字、64 spanを超える複合経路については読み状態の件数を根拠に診断する。長い名前が多い実corpusの末尾Recallと誤一致、parent共有の512 byte閾値、登録キュー中のRAM peak、10万/100万件の登録時間は未測定であり、次のQ07以降の共通比較データへ加える。

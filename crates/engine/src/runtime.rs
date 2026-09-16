@@ -17,9 +17,9 @@ use crate::index::CandidateIndex;
 use crate::japanese::JapaneseExpander;
 use crate::model::{
     ApplyAck, Batch, Coverage, EngineConfig, InterpretationKind, Item, ItemId, ItemRevision,
-    Limitation, MemoryDiagnostics, ProducerEpoch, QueryRevision, ReplaceMode, RepresentationState,
-    Score, SearchDiagnostics, SearchProfile, SearchResult, SessionId, Snapshot, SnapshotData,
-    SnapshotSequence, SourceId, SourceState, StoreRevision,
+    Limitation, MAX_REPRESENTATIONS_PER_ITEM, MemoryDiagnostics, ProducerEpoch, QueryRevision,
+    ReplaceMode, RepresentationState, Score, SearchDiagnostics, SearchProfile, SearchResult,
+    SessionId, Snapshot, SnapshotData, SnapshotSequence, SourceId, SourceState, StoreRevision,
 };
 use crate::normalize::prepare;
 use crate::query::{CompileError, QueryCompiler, QueryProgram, TermMatch};
@@ -2123,7 +2123,7 @@ impl Coordinator {
             request: active.request,
         };
         let proposed_item = if let Some(representation) = hypothesis.proposed_representation {
-            if item.representations.len() >= 8 {
+            if item.representations.len() >= MAX_REPRESENTATIONS_PER_ITEM {
                 return Err(EngineError::CounterfactualRepresentationLimit);
             }
             let origin = representation
@@ -2150,14 +2150,16 @@ impl Coordinator {
             )?;
             let (kind, text, origins, provider, confidence, cost) = representation.into_parts();
             let mut proposed = item.as_ref().clone();
-            proposed.representations.push(PreparedRepresentation {
-                kind,
-                text: prepare(text, self.config.normalization),
-                origins,
-                provider,
-                confidence,
-                cost,
-            });
+            proposed
+                .representations
+                .push(Arc::new(PreparedRepresentation {
+                    kind,
+                    text: prepare(text, self.config.normalization),
+                    origins,
+                    provider,
+                    confidence,
+                    cost,
+                }));
             Some(proposed)
         } else {
             None

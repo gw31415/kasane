@@ -540,6 +540,7 @@ dependencies = [
  "lindera",
  "rustyline",
  "serde_json",
+ "unicode-segmentation",
 ]
 
 [[package]]

@@ -41,11 +41,15 @@ mise exec -- cargo run -p kasane-cli -- \
   --dictionary /path/to/migemo-compact-dict
 ```
 
-どちらの起動方法でも、漢字を含むファイルの stem に Lindera/IPADIC で読みを付け、
+どちらの起動方法でも、漢字を含むファイルの stem・拡張子付きファイル名・直近の親ディレクトリ名に Lindera/IPADIC で読みを付け、
 別のworkerで検索へ反映します。読みproviderの準備やqueue待ちの間も元のファイル名を
 探索・検索でき、読みの登録後には現在の入力の結果も更新されます。読みの初期化や解析が失敗した
 場合は画面にreading errorを表示し、元のファイル名の検索は続けます。解析器が読みを取得
-できない未知の名前については、その読みを推測して登録しません。
+できない未知の名前については、その読みを推測して登録しません。たとえば引数なしでも
+`shoukakinaika` で「消化器内科」フォルダ内のファイルを、`konkai.txt` で「今回.txt」を探せます。
+拡張子はそのまま照合し、ひらがな・カタカナの基本的な差は検索用正規化で吸収します。
+長い名前は区間ごとに読みを付けます。解析予算や表現上限で一部を省いた場合は、
+画面に `readings limited` と省いた区間・経路の件数を表示します。
 
 入力編集には rustyline の Emacs モードを使います。上下キーまたは `Ctrl-P` / `Ctrl-N`
 で候補を移動し、Enter で選択した相対パスを出力します。候補の一致位置は表示する
@@ -76,8 +80,8 @@ KASANE_CLI_TRACE_TARGET_PATH='sub/目的.txt' \
 通常の速度測定には使いません。合成ファイルを使うPTY再生は
 `scripts/bench_cli_pty.py --target-trace` で肯定例、`--expect-absent` を加えて
 不一致例を調べられます。PTYのsampleには `cli_target_terminal_stage` と最終入力世代の
-診断を載せます。raw traceの `representation_mask` のbit 1/2/4/8は
-ReadingKana/ReadingRomaji/Alias/Typing、`query_term_masks` の同じbitは
+診断を載せます。raw traceの `representation_mask` のbit 1/2/4/8/16/32は
+ReadingKana/ReadingRomaji/Alias/Typing/ReadingMixed/ReadingMixedRomaji、`query_term_masks` のbit 1/2/4/8は
 literal/kana/辞書完全一致/辞書前方一致です。
 節ごとの再照合は raw trace の `term_modes`（0 fuzzy、1 連続）、
 `term_outcomes`（0 不一致、1 元表記、2 読みかな、3 読みローマ字、4 別名、
@@ -91,7 +95,7 @@ Coordinatorが評価を受け取った `evaluation_received_us`、最初に結�
 `engine_queue_kind` と二つの区間時間へ展開します。CLIの `hint_rendered` は描画用文字列への
 包含であり、画面装置の描画完了時刻ではありません。
 
-各ファイルは stem、ファイル名、相対パスを別の検索フィールドとして登録します。短い
+各ファイルは stem、ファイル名、直近の親ディレクトリ名、相対パスを別の検索フィールドとして登録します。短い
 stem 上の密な一致を優先し、親ディレクトリをまたぐ広い部分列一致には追加コストを付けます。
 Migemo モードでは、辞書に複合語全体がない場合にも、左右がそれぞれ二文字以上の二語へ
 順序付きで分割します。例えば辞書に `しょうかき -> 消化器` と `ないか -> 内科` があれば、

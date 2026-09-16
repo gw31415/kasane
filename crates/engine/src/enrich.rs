@@ -16,7 +16,10 @@ use crossbeam_channel::{
 };
 use thiserror::Error;
 
-use crate::model::{ApplyAck, Item, ItemId, ItemRevision, ProducerEpoch, RepresentationState};
+use crate::model::{
+    ApplyAck, Item, ItemId, ItemRevision, MAX_REPRESENTATIONS_PER_ITEM, ProducerEpoch,
+    RepresentationState,
+};
 use crate::representation::{
     CandidateText, ProviderIdentity, RepresentationError, RepresentationInput,
     RepresentationLimits, RepresentationProvider,
@@ -26,7 +29,6 @@ use crate::runtime::{EngineError, EnrichmentUpdate, Source};
 /// Provider jobs wait in a bounded queue separate from engine writer and search work.
 pub const ENRICHMENT_QUEUE_CAPACITY: usize = 1_024;
 
-const MAX_REPRESENTATIONS_PER_ITEM: usize = 8;
 const ADMISSION_FAILURE_DETAIL: &str =
     "representation queue rejected at least one item; completeness cannot be verified";
 const CANCELLED_DETAIL: &str = "representation jobs were cancelled before completion";
