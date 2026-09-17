@@ -234,7 +234,7 @@ where
     for (field_index, field) in item.fields.iter().enumerate() {
         let field_cost = profile.cost_for(&field.id);
         for (value_index, value) in field.values.iter().enumerate() {
-            let Some(alignment) = match_cancellable(
+            let alignment = match_cancellable(
                 scratch,
                 &term.graph,
                 value,
@@ -242,30 +242,67 @@ where
                 program.limits().max_dp_cells,
                 term.match_kind,
                 cancellation,
-            )?
-            else {
+            )?;
+            if let Some(alignment) = alignment {
+                let combined = alignment
+                    .cost
+                    .checked_add(field_cost)
+                    .ok_or(RankError::ScoreOverflow)?;
+                let tier = rank_tier(
+                    term,
+                    value,
+                    &field.id,
+                    profile,
+                    allow_protected_tier,
+                    alignment,
+                );
+                let choice = FieldChoice {
+                    target: ChoiceTarget::Original {
+                        field_index,
+                        value_index,
+                    },
+                    alignment: ChoiceAlignment::Graph(alignment),
+                    tier,
+                };
+                consider_choice(&mut best, combined, choice, &field.id, value_index);
+            }
+
+            let Some(config) = profile.identifier_typo_config(&field.id) else {
                 continue;
             };
-            let combined = alignment
-                .cost
-                .checked_add(field_cost)
-                .ok_or(RankError::ScoreOverflow)?;
-            let tier = rank_tier(
-                term,
-                value,
-                &field.id,
-                profile,
-                allow_protected_tier,
-                alignment,
-            );
+            if !eligible_identifier_typo(term, value, config) {
+                continue;
+            }
+            let corrected =
+                match_romaji_typo_cancellable(&term.original, &value.original, config, || {
+                    cancellation.is_cancelled()
+                });
+            let Some(corrected) = (match corrected {
+                Err(TypoError::Cancelled) => return Err(AlignError::Cancelled.into()),
+                Err(other) => return Err(other.into()),
+                Ok(result) => result,
+            }) else {
+                continue;
+            };
+            // Exact and case-folded exact values already have stronger graph
+            // tiers. The identifier route exists only to explain real edits.
+            if corrected.edits() == 0 {
+                continue;
+            }
             let choice = FieldChoice {
                 target: ChoiceTarget::Original {
                     field_index,
                     value_index,
                 },
-                alignment: ChoiceAlignment::Graph(alignment),
-                tier,
+                alignment: ChoiceAlignment::Typo {
+                    cost: corrected.cost(),
+                    edits: corrected.edits(),
+                },
+                tier: RankTier::GENERAL,
             };
+            let combined = field_cost
+                .checked_add(corrected.cost())
+                .ok_or(RankError::ScoreOverflow)?;
             consider_choice(&mut best, combined, choice, &field.id, value_index);
         }
     }
@@ -632,18 +669,80 @@ fn eligible_typo(
     representation: &PreparedRepresentation,
     config: TypoConfig,
 ) -> bool {
-    let query = term.original.as_bytes();
-    let candidate = representation.text.original.as_bytes();
-    query.len() >= config.limits.min_query_chars
-        && query.len() <= config.limits.max_query_chars
-        && candidate.len() <= config.limits.max_candidate_chars
-        && query.iter().all(u8::is_ascii_alphabetic)
-        && candidate.iter().all(u8::is_ascii_alphabetic)
-        && query
+    eligible_ascii_typo_pair(
+        term.original.as_bytes(),
+        representation.text.original.as_bytes(),
+        config,
+        false,
+    )
+}
+
+fn eligible_identifier_typo(
+    term: &TermProgram,
+    candidate: &PreparedText,
+    config: TypoConfig,
+) -> bool {
+    term.match_kind == TermMatch::Fuzzy
+        && eligible_ascii_typo_pair(
+            term.original.as_bytes(),
+            candidate.original.as_bytes(),
+            config,
+            true,
+        )
+}
+
+fn eligible_ascii_typo_pair(
+    query: &[u8],
+    candidate: &[u8],
+    config: TypoConfig,
+    require_candidate_minimum: bool,
+) -> bool {
+    if query.len() < config.limits.min_query_chars
+        || (require_candidate_minimum && candidate.len() < config.limits.min_query_chars)
+        || query.len() > config.limits.max_query_chars
+        || candidate.len() > config.limits.max_candidate_chars
+        || !query.iter().all(u8::is_ascii_alphabetic)
+        || !candidate.iter().all(u8::is_ascii_alphabetic)
+        || query
             .len()
             .saturating_add(1)
             .saturating_mul(candidate.len().saturating_add(1))
-            <= config.limits.max_dp_cells
+            > config.limits.max_dp_cells
+    {
+        return false;
+    }
+
+    // Every ordinary operation changes length by at most one. The optional
+    // romaji vowel-run operation may remove up to max_omitted_vowels in one
+    // edit, so this remains a necessary bound for both profile routes.
+    let max_length_per_edit = config.limits.max_omitted_vowels.max(1);
+    if query.len().abs_diff(candidate.len())
+        > usize::from(config.limits.max_edits).saturating_mul(max_length_per_edit)
+    {
+        return false;
+    }
+
+    // One insertion/deletion changes the letter histogram by one, a
+    // substitution by two, and a transposition by zero. A vowel-run omission
+    // changes at most max_omitted_vowels counts. Rejecting a larger L1
+    // distance is therefore safe before allocating the OSA matrix.
+    let max_histogram_delta = usize::from(config.limits.max_edits)
+        .saturating_mul(config.limits.max_omitted_vowels.max(2));
+    ascii_histogram_delta(query, candidate) <= max_histogram_delta
+}
+
+fn ascii_histogram_delta(left: &[u8], right: &[u8]) -> usize {
+    let mut counts = [0i16; 26];
+    for byte in left {
+        counts[usize::from(byte.to_ascii_lowercase() - b'a')] += 1;
+    }
+    for byte in right {
+        counts[usize::from(byte.to_ascii_lowercase() - b'a')] -= 1;
+    }
+    counts
+        .into_iter()
+        .map(|count| usize::from(count.unsigned_abs()))
+        .sum()
 }
 
 fn rank_tier(
@@ -747,6 +846,8 @@ pub(crate) fn trace_result_cancellable<C: Cancellation>(
         );
         if let Some((kind, provider, steps)) = traced.representation {
             match_evidence = match_evidence.with_representation(kind, provider, steps);
+        } else if !traced.typo_steps.is_empty() {
+            match_evidence = match_evidence.with_typo_steps(traced.typo_steps);
         }
         evidence.push(match_evidence);
     }
@@ -794,6 +895,7 @@ struct ChoiceTrace {
         crate::representation::ProviderIdentity,
         Vec<crate::typo::TypoStep>,
     )>,
+    typo_steps: Vec<crate::typo::TypoStep>,
 }
 
 fn trace_choice<C: Cancellation>(
@@ -811,41 +913,94 @@ fn trace_choice<C: Cancellation>(
         } => {
             let field = &item.fields[field_index];
             let value = &field.values[value_index];
-            let ChoiceAlignment::Graph(expected) = choice.alignment else {
-                return Err(RankError::InconsistentTrace);
-            };
-            let Some(alignment) = trace_cancellable(
-                &term.graph,
-                value,
-                profile.costs(),
-                program.limits().max_dp_cells,
-                term.match_kind,
-                cancellation,
-            )?
-            else {
-                return Err(RankError::InconsistentTrace);
-            };
-            if alignment.summary != expected {
-                return Err(RankError::InconsistentTrace);
-            }
+            let (interpretation, quality, reasons, ranges, costs, typo_steps) =
+                match choice.alignment {
+                    ChoiceAlignment::Graph(expected) => {
+                        let Some(alignment) = trace_cancellable(
+                            &term.graph,
+                            value,
+                            profile.costs(),
+                            program.limits().max_dp_cells,
+                            term.match_kind,
+                            cancellation,
+                        )?
+                        else {
+                            return Err(RankError::InconsistentTrace);
+                        };
+                        if alignment.summary != expected {
+                            return Err(RankError::InconsistentTrace);
+                        }
+                        (
+                            alignment.summary.interpretation,
+                            evidence_quality(
+                                choice.tier,
+                                alignment.summary.quality,
+                                alignment.summary.interpretation,
+                                None,
+                            ),
+                            vec![alignment.summary.reason],
+                            highlight_ranges(value, &alignment.positions),
+                            FeatureCosts {
+                                alignment: alignment.summary.cost,
+                                field: profile.cost_for(&field.id),
+                                ..FeatureCosts::default()
+                            },
+                            Vec::new(),
+                        )
+                    }
+                    ChoiceAlignment::Typo { cost, edits } => {
+                        let Some(config) = profile.identifier_typo_config(&field.id) else {
+                            return Err(RankError::InconsistentTrace);
+                        };
+                        if !eligible_identifier_typo(term, value, config) {
+                            return Err(RankError::InconsistentTrace);
+                        }
+                        let Some(corrected) = match_romaji_typo_cancellable(
+                            &term.original,
+                            &value.original,
+                            config,
+                            || cancellation.is_cancelled(),
+                        )?
+                        else {
+                            return Err(RankError::InconsistentTrace);
+                        };
+                        if corrected.cost() != cost
+                            || corrected.edits() != edits
+                            || corrected.edits() == 0
+                        {
+                            return Err(RankError::InconsistentTrace);
+                        }
+                        let ranges = typo_ranges(&corrected);
+                        if ranges.is_empty() {
+                            return Err(RankError::InconsistentTrace);
+                        }
+                        (
+                            InterpretationKind::Literal,
+                            MatchQuality::Corrected,
+                            vec![TransformationReason::Literal, TransformationReason::Typo],
+                            ranges,
+                            FeatureCosts {
+                                field: profile.cost_for(&field.id),
+                                typing: corrected.cost(),
+                                ..FeatureCosts::default()
+                            },
+                            corrected.steps().to_vec(),
+                        )
+                    }
+                    ChoiceAlignment::Joint(_) | ChoiceAlignment::ReadingLiteral(_) => {
+                        return Err(RankError::InconsistentTrace);
+                    }
+                };
             Ok(ChoiceTrace {
                 field_id: field.id.clone(),
                 value_index,
-                interpretation: alignment.summary.interpretation,
-                quality: evidence_quality(
-                    choice.tier,
-                    alignment.summary.quality,
-                    alignment.summary.interpretation,
-                    None,
-                ),
-                reasons: vec![alignment.summary.reason],
-                ranges: highlight_ranges(value, &alignment.positions),
-                costs: FeatureCosts {
-                    alignment: alignment.summary.cost,
-                    field: profile.cost_for(&field.id),
-                    ..FeatureCosts::default()
-                },
+                interpretation,
+                quality,
+                reasons,
+                ranges,
+                costs,
                 representation: None,
+                typo_steps,
             })
         }
         ChoiceTarget::Representation {
@@ -1044,6 +1199,7 @@ fn trace_choice<C: Cancellation>(
                     typing: typing_cost,
                 },
                 representation: Some((representation.kind, representation.provider.clone(), steps)),
+                typo_steps: Vec::new(),
             })
         }
     }
@@ -1139,7 +1295,7 @@ mod tests {
         Confidence, OriginSpan, ProviderIdentity, RepresentationInput, RepresentationKind,
     };
     use crate::store::Store;
-    use crate::typo::{TypoConfig, TypoOperation};
+    use crate::typo::{TypoConfig, TypoOperation, match_romaji_typo};
 
     use super::*;
 
@@ -1428,6 +1584,172 @@ mod tests {
                 .iter()
                 .any(|step| { step.operation == TypoOperation::InternalVowelRunOmission })
         );
+    }
+
+    #[test]
+    fn identifier_typo_is_field_scoped_bounded_and_traced_on_the_original() {
+        let program = QueryCompiler::literal_only()
+            .compile_single("docuemnt")
+            .expect("compile");
+        let source = SourceId::new("fixture");
+        let mut store = Store::default();
+        let epoch = store.create_source(source.clone()).expect("source");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new()
+                    .upsert(Item::new("corrected").field("stem", "document"))
+                    .upsert(Item::new("exact").field("stem", "docuemnt"))
+                    .upsert(Item::new("wrong-field").field("path", "document")),
+                Normalization::default(),
+            )
+            .expect("upsert");
+        let mut config = TypoConfig::default();
+        config.limits.max_edits = 1;
+        config.limits.max_cost = 5;
+        config.limits.max_omitted_vowels = 0;
+        let profile = SearchProfile::default()
+            .protect_original_exact("stem")
+            .identifier_typo_field("stem", config);
+        let mut scratch = ScoreScratch::default();
+        let corrected = store
+            .get(&crate::model::ItemId::new(source.clone(), "corrected"))
+            .expect("corrected");
+        let corrected_score = score_item(&mut scratch, &program, corrected, &profile)
+            .expect("score")
+            .expect("corrected match");
+        let exact_score = score_item(
+            &mut scratch,
+            &program,
+            store
+                .get(&crate::model::ItemId::new(source.clone(), "exact"))
+                .expect("exact"),
+            &profile,
+        )
+        .expect("score")
+        .expect("exact match");
+        assert_eq!(exact_score.tier(), RankTier::ORIGINAL_EXACT);
+        assert_eq!(corrected_score.tier(), RankTier::GENERAL);
+        assert!(exact_score < corrected_score);
+        assert!(
+            score_item(
+                &mut scratch,
+                &program,
+                store
+                    .get(&crate::model::ItemId::new(source.clone(), "wrong-field"))
+                    .expect("wrong field"),
+                &profile,
+            )
+            .expect("score")
+            .is_none()
+        );
+
+        let traced = trace_result(&program, corrected, corrected_score, &profile).expect("trace");
+        assert_eq!(traced.highlights[0].byte_range(), &(0.."document".len()));
+        assert_eq!(traced.evidence[0].quality(), MatchQuality::Corrected);
+        assert_eq!(traced.evidence[0].provider(), None);
+        assert_eq!(traced.evidence[0].representation_kind(), None);
+        assert_eq!(traced.evidence[0].costs().typing, 3);
+        assert!(
+            traced.evidence[0]
+                .reasons()
+                .contains(&TransformationReason::Typo)
+        );
+        assert!(
+            traced.evidence[0]
+                .typo_steps()
+                .iter()
+                .any(|step| step.operation == TypoOperation::AdjacentTransposition)
+        );
+
+        for (query, candidate) in [
+            ("readne", "readme"),
+            ("readmee", "readme"),
+            ("v1.3", "v1.2"),
+        ] {
+            let guarded = QueryCompiler::literal_only()
+                .compile_single(query)
+                .expect("guarded compile");
+            let mut guarded_store = Store::default();
+            let guarded_source = SourceId::new(format!("guarded-{query}"));
+            let guarded_epoch = guarded_store
+                .create_source(guarded_source.clone())
+                .expect("guarded source");
+            guarded_store
+                .apply_batch(
+                    &guarded_source,
+                    guarded_epoch,
+                    None,
+                    Batch::new().upsert(Item::new("candidate").field("stem", candidate)),
+                    Normalization::default(),
+                )
+                .expect("guarded upsert");
+            assert!(
+                score_item(
+                    &mut scratch,
+                    &guarded,
+                    guarded_store
+                        .get(&crate::model::ItemId::new(guarded_source, "candidate"))
+                        .expect("guarded candidate"),
+                    &profile,
+                )
+                .expect("guarded score")
+                .is_none(),
+                "{query:?} must not correct to {candidate:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ascii_typo_prefilter_never_rejects_an_accepted_small_alignment() {
+        fn words(alphabet: &[u8], max_len: usize) -> Vec<String> {
+            fn extend(output: &mut Vec<String>, prefix: &mut String, alphabet: &[u8], left: usize) {
+                if !prefix.is_empty() {
+                    output.push(prefix.clone());
+                }
+                if left == 0 {
+                    return;
+                }
+                for byte in alphabet {
+                    prefix.push(char::from(*byte));
+                    extend(output, prefix, alphabet, left - 1);
+                    prefix.pop();
+                }
+            }
+            let mut output = Vec::new();
+            extend(&mut output, &mut String::new(), alphabet, max_len);
+            output
+        }
+
+        let mut config = TypoConfig::default();
+        config.limits.min_query_chars = 1;
+        config.limits.max_query_chars = 4;
+        config.limits.max_candidate_chars = 4;
+        config.limits.max_edits = 2;
+        config.limits.max_cost = 12;
+        config.limits.max_dp_cells = 25;
+        config.limits.max_omitted_vowels = 2;
+        let words = words(b"abe", 4);
+        for query in &words {
+            for candidate in &words {
+                if match_romaji_typo(query, candidate, config)
+                    .expect("small alignment")
+                    .is_some()
+                {
+                    assert!(
+                        eligible_ascii_typo_pair(
+                            query.as_bytes(),
+                            candidate.as_bytes(),
+                            config,
+                            false,
+                        ),
+                        "prefilter rejected {query:?} -> {candidate:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

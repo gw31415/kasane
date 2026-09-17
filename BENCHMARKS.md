@@ -825,3 +825,66 @@ finishes. It can increase complete time because the early Snapshot and index
 work are additional; broad character and n-gram hints remain ahead of the full
 scan but do not hold this publication barrier. The benchmark excludes terminal
 rendering, filesystem discovery, and representation-enrichment delay.
+
+## Bounded ASCII identifier typos
+
+`crates/engine/benches/identifier_typo.rs` compares disabled matching, the
+CLI's conservative one-edit configuration, and the existing two-edit romaji
+configuration when applied to an original ASCII identifier field. The fixture
+contains exact spellings, all five supported ordinary edit types, short names,
+numeric and symbolic protected terms, two-edit no-answer queries, and unrelated
+ASCII noise.
+
+Run modes in separate processes; alternate their order when collecting timing
+ranges:
+
+```sh
+KASANE_IDENTIFIER_TYPO_SAMPLES=50 \
+KASANE_IDENTIFIER_TYPO_NOISE=2000 \
+KASANE_IDENTIFIER_TYPO_MODES=disabled \
+  cargo bench -p kasane-engine --bench identifier_typo
+KASANE_IDENTIFIER_TYPO_SAMPLES=50 \
+KASANE_IDENTIFIER_TYPO_NOISE=2000 \
+KASANE_IDENTIFIER_TYPO_MODES=conservative \
+  cargo bench -p kasane-engine --bench identifier_typo
+KASANE_IDENTIFIER_TYPO_SAMPLES=50 \
+KASANE_IDENTIFIER_TYPO_NOISE=2000 \
+KASANE_IDENTIFIER_TYPO_MODES=permissive \
+  cargo bench -p kasane-engine --bench identifier_typo
+```
+
+The 2026-09-17 local release comparison used 2,029 candidates and five
+separate runs per mode, reversing mode order on alternating runs. Every run had
+the same quality outcome:
+
+| mode | exact rank 0 | one-edit target visible | short/protected violations | no-answer queries with results |
+| --- | ---: | ---: | ---: | ---: |
+| disabled | 3/3 | 1/5 | 0/5 | 0/3 |
+| conservative | 3/3 | 5/5 | 0/5 | 0/3 |
+| permissive | 3/3 | 5/5 | 0/5 | 2/3 |
+
+The disabled matcher already reaches a missing-input-character case through
+its candidate-side subsequence alignment. Conservative matching additionally
+recovers extra input, substitution, adjacent transposition, and duplicate
+input. It requires the query and whole candidate value to contain only ASCII
+letters, requires both to be at least seven letters, permits one edit with cost
+at most five, and disables the romaji vowel-run operation. The CLI opts only
+the `stem` field into this configuration. Its exact, short, numeric, and symbol
+contracts are regression tested together with original highlighting and typo
+steps.
+
+Across the five runs, complete-Snapshot p50/p95 ranges in microseconds were:
+
+| task | disabled | conservative | permissive |
+| --- | ---: | ---: | ---: |
+| exact `document` | 1,971–1,984 / 2,013–2,053 | 1,959–1,983 / 1,982–2,043 | 1,965–1,984 / 1,994–2,064 |
+| substitution | 1,900–1,922 / 1,971–1,991 | 1,944–1,974 / 1,974–2,050 | 1,952–1,965 / 1,987–2,002 |
+| two-edit no answer | 1,929–1,943 / 1,965–2,013 | 1,912–1,939 / 1,949–2,039 | 1,987–2,006 / 2,012–2,043 |
+
+Exact and no-answer ranges overlap across modes; the corrected substitution
+adds a small amount of work in this fixture. Before OSA allocation, length and
+ASCII-letter-histogram lower bounds reject impossible pairs. An exhaustive
+small-alphabet test checks that these bounds do not reject any alignment the
+configured matcher accepts. These measurements cover a synthetic warm corpus,
+one worker, and coordinator completion. They do not estimate population typo
+intent, filesystem discovery, terminal rendering, or million-candidate p99.

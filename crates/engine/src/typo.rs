@@ -1,4 +1,4 @@
-//! Bounded typo matching for ASCII romanized Japanese input.
+//! Bounded typo matching for ASCII alphabetic input.
 //!
 //! The matcher implements optimal string alignment (OSA), rather than unrestricted
 //! Damerau-Levenshtein distance. In particular, a substring that participates in a
@@ -6,8 +6,9 @@
 //! differ for inputs such as `CA` and `ABC`.
 //!
 //! ASCII alone cannot distinguish romanized Japanese from an English identifier.
-//! Callers must therefore invoke this module only for representations already tagged
-//! as romanized readings; the lexical guard here is an additional safety boundary.
+//! Callers must therefore select the domain explicitly: tagged romanized readings,
+//! or explicitly configured whole-value identifier fields. The lexical guard here
+//! is an additional safety boundary.
 
 use std::ops::Range;
 
@@ -80,6 +81,35 @@ impl Default for TypoCosts {
 pub struct TypoConfig {
     pub limits: TypoLimits,
     pub costs: TypoCosts,
+}
+
+impl TypoConfig {
+    /// Conservative whole-value correction for explicitly selected ASCII
+    /// identifier fields. It accepts one ordinary edit on values of at least
+    /// seven letters and disables the romaji-specific vowel-run operation.
+    #[must_use]
+    pub const fn for_ascii_identifier() -> Self {
+        Self {
+            limits: TypoLimits {
+                min_query_chars: 7,
+                max_query_chars: 64,
+                max_candidate_chars: 64,
+                max_edits: 1,
+                max_cost: 5,
+                max_dp_cells: 4_225,
+                max_omitted_vowels: 0,
+            },
+            costs: TypoCosts {
+                insertion: 4,
+                deletion: 4,
+                substitution: 5,
+                adjacent_transposition: 3,
+                duplicate_input: 1,
+                internal_vowel_omission: 2,
+                additional_omitted_vowel: 1,
+            },
+        }
+    }
 }
 
 /// The operation represented by one trace step.

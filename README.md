@@ -43,6 +43,13 @@ mise exec -- cargo run -p kasane-cli
 広い候補と残りの全候補もその後に評価するため、最終順位を判断するときは同じquery revisionの
 `Coverage::Complete`を待ってください。
 
+拡張子を除いたstemがASCII英字だけで、入力と候補がともに7文字以上の場合は、
+余分な一文字、欠けた一文字、置換、隣接転置、重複入力のうち一操作だけを補正します。
+補正はstem全体に対して行い、原文完全一致は常に上位の順位区分へ残します。6文字以下、
+二操作以上、数字・記号を含む名前、引用した連続literal、name・parent・pathには適用しません。
+たとえば `docuemnt` から `document` は探せますが、`v1.3` を `v1.2` と同一視しません。
+ライブラリ利用時は `SearchProfile::identifier_typo_field` で対象フィールドを明示します。
+
 かなから漢字への Migemo 辞書展開も使う場合は compact 辞書を指定します。
 
 ```sh

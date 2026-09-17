@@ -148,6 +148,7 @@ fn cli_engine_config() -> EngineConfig {
             .field_cost(PARENT_FIELD, 6)
             .field_cost(PATH_FIELD, 8)
             .protect_original_exact(STEM_FIELD)
+            .identifier_typo_field(STEM_FIELD, TypoConfig::for_ascii_identifier())
             .romaji_typo(TypoConfig::default())
             .default_field_cost(8),
         ..EngineConfig::default()
@@ -2941,6 +2942,76 @@ mod tests {
         );
         assert_eq!(target.field_value(NAME_FIELD, 0), Some("たみっち.jpg"));
         assert_eq!(target.field_value(STEM_FIELD, 0), Some("たみっち"));
+
+        engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
+    fn english_identifier_typos_are_bounded_to_long_plain_stems() {
+        let engine = Engine::new_indexed(cli_engine_config(), LiteralOnly).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        source
+            .apply_batch(
+                Batch::new()
+                    .upsert(Item::new("document").field(STEM_FIELD, "document"))
+                    .upsert(Item::new("typed-exact").field(STEM_FIELD, "docuemnt"))
+                    .upsert(Item::new("short").field(STEM_FIELD, "readme"))
+                    .upsert(Item::new("version").field(STEM_FIELD, "v1.2"))
+                    .upsert(Item::new("dose").field(STEM_FIELD, "20mg"))
+                    .upsert(Item::new("language").field(STEM_FIELD, "C++")),
+            )
+            .expect("fixed corpus");
+        source.set_state(SourceState::Ready).expect("ready corpus");
+
+        let complete = |query: &str| {
+            let revision = engine.set_query(query).expect("query");
+            wait_until(|| {
+                engine.latest_snapshot().is_ok_and(|snapshot| {
+                    snapshot.query_revision() == revision
+                        && snapshot.coverage() == Coverage::Complete
+                })
+            });
+            engine.latest_snapshot().expect("complete snapshot")
+        };
+        let target = |snapshot: &Snapshot, key: &str| {
+            snapshot
+                .results()
+                .iter()
+                .position(|result| result.item_id().key_utf8() == Some(key))
+        };
+
+        for (query, operation) in [
+            ("documment", TypoOperation::DuplicateInput),
+            ("docment", TypoOperation::Deletion),
+            ("docunent", TypoOperation::Substitution),
+            ("docuemnt", TypoOperation::AdjacentTransposition),
+            ("documentx", TypoOperation::Insertion),
+        ] {
+            let snapshot = complete(query);
+            let position = target(&snapshot, "document").expect("corrected document");
+            if query == "docuemnt" {
+                assert_eq!(target(&snapshot, "typed-exact"), Some(0));
+                assert!(position > 0);
+            }
+            let result = &snapshot.results()[position];
+            assert_eq!(result.evidence()[0].quality(), MatchQuality::Corrected);
+            assert_eq!(result.evidence()[0].provider(), None);
+            assert_eq!(result.evidence()[0].representation_kind(), None);
+            assert!(
+                result.evidence()[0]
+                    .typo_steps()
+                    .iter()
+                    .any(|step| step.operation == operation),
+                "{query}"
+            );
+            assert_eq!(result.highlights()[0].byte_range(), &(0.."document".len()));
+        }
+
+        let exact = complete("document");
+        assert_eq!(target(&exact, "document"), Some(0));
+        for query in ["readne", "readmee", "v1.3", "2mg", "C#", "documantx"] {
+            assert!(complete(query).results().is_empty(), "{query}");
+        }
 
         engine.shutdown().expect("engine shutdown");
     }

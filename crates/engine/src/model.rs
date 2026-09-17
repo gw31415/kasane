@@ -297,6 +297,7 @@ impl Default for AlignmentCosts {
 pub struct SearchProfile {
     field_costs: Vec<(FieldId, u32)>,
     protected_original_exact_fields: Vec<FieldId>,
+    identifier_typo_fields: Vec<(FieldId, crate::typo::TypoConfig)>,
     default_field_cost: u32,
     costs: AlignmentCosts,
     romaji_typo: Option<crate::typo::TypoConfig>,
@@ -347,8 +348,41 @@ impl SearchProfile {
         self
     }
 
+    /// Enables bounded whole-value ASCII typo correction for one original field.
+    ///
+    /// The ranker still rejects protected terms, non-letter values, and values
+    /// shorter than the configured minimum. Callers must opt each field in so
+    /// path, extension, and metadata values do not silently become correctable.
+    #[must_use]
+    pub fn identifier_typo_field(
+        mut self,
+        field: impl Into<Arc<str>>,
+        config: crate::typo::TypoConfig,
+    ) -> Self {
+        let id = FieldId::new(field);
+        if let Some((_, current)) = self
+            .identifier_typo_fields
+            .iter_mut()
+            .find(|(known, _)| known == &id)
+        {
+            *current = config;
+        } else {
+            self.identifier_typo_fields.push((id, config));
+        }
+        self
+    }
+
     pub(crate) const fn romaji_typo_config(&self) -> Option<crate::typo::TypoConfig> {
         self.romaji_typo
+    }
+
+    pub(crate) fn identifier_typo_config(
+        &self,
+        field: &FieldId,
+    ) -> Option<crate::typo::TypoConfig> {
+        self.identifier_typo_fields
+            .iter()
+            .find_map(|(known, config)| (known == field).then_some(*config))
     }
 
     pub(crate) fn cost_for(&self, field: &FieldId) -> u32 {
@@ -573,6 +607,11 @@ impl MatchEvidence {
     ) -> Self {
         self.representation_kind = Some(kind);
         self.provider = Some(provider);
+        self.typo_steps = typo_steps;
+        self
+    }
+
+    pub(crate) fn with_typo_steps(mut self, typo_steps: Vec<crate::typo::TypoStep>) -> Self {
         self.typo_steps = typo_steps;
         self
     }
