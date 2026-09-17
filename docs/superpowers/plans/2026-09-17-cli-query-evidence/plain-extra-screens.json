@@ -1,0 +1,62 @@
+[
+  {
+    "query": "shoukakinaikagakkaisenmon'i",
+    "first_terminal_status_ms": 3.21,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n  消化器内科学会専門医試験.pdf [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]\n  消化器内科学会専門医試験問題集.pdf [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "shoukakinaikagakkaisenmon'ishiken",
+    "first_terminal_status_ms": 3.0,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 消化器内科学会専門医試験.pdf [match: stem=reading exact/kana,reading via lindera-ipadic-file-fields 90%]\n  消化器内科学会専門医試験問題集.pdf [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "shoukakinaikagakkaisenmon'ishikenmondaishuu",
+    "first_terminal_status_ms": 4.9,
+    "screen": "1 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n  消化器内科学会専門医試験問題集.pdf [match: stem=reading exact/kana,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "shoukakinaikagakkaisenmonni",
+    "first_terminal_status_ms": 3.36,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n  消化器内科学会専門医試験.pdf [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]\n  消化器内科学会専門医試験問題集.pdf [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "shoukakinaikagakkaisenmonni shiken",
+    "first_terminal_status_ms": 3.64,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 消化器内科学会専門医試験.pdf [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%; stem=reading exact/kana,reading via lindera-ipadic-file-fields 88%]\n  消化器内科学会専門医試験問題集.pdf [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%; stem=reading exact/kana,reading via lindera-ipadic-file-fields 88%]",
+    "timeout": false
+  },
+  {
+    "query": "kensaku shisutemu sekkeisho kaiteiban",
+    "first_terminal_status_ms": 2.94,
+    "screen": "1 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n  検索システム設計書改訂版.md [match: stem=reading exact/kana,reading via lindera-ipadic-file-fields 88%; stem=contiguous/kana; stem=contiguous/kana,reading via lindera-ipadic-file-fields 90%; stem=contiguous/kana,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "toukyoutochoutenboushitsuriyouannai",
+    "first_terminal_status_ms": 3.31,
+    "screen": "1 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n  東京都庁展望室利用案内.pdf [match: stem=corrected/reading,typo via lindera-ipadic-file-fields 87%]",
+    "timeout": false
+  },
+  {
+    "query": "検索システム設計書改訂版",
+    "first_terminal_status_ms": 3.11,
+    "screen": "1 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n  検索システム設計書改訂版.md [match: stem=original exact/literal]",
+    "timeout": false
+  },
+  {
+    "query": "検索しすてむせっけいしょ",
+    "first_terminal_status_ms": 3.31,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n  検索システム設計書.md [match: stem=mixed reading/reading via lindera-ipadic-file-fields 90%]\n> 検索システム設計書改訂版.md [match: stem=mixed reading/reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "kensakushisutemu",
+    "first_terminal_status_ms": 4.02,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n  検索システム設計書.md [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]\n> 検索システム設計書改訂版.md [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  }
+]

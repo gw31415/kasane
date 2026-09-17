@@ -21,8 +21,8 @@ use kasane_engine::{
     ItemId, ItemRevision, JapaneseExpander, MatchQuality, PendingQuery, ProducerEpoch,
     ProviderIdentity, QueryRevision, RepresentationError, RepresentationInput, RepresentationKind,
     RepresentationProvider, RepresentationState, RomanKanaExpander, RustMigemo, SearchProfile,
-    SearchResult, Snapshot, Source, SourceId, SourceState, TransformationReason, TypoConfig,
-    TypoExpanding,
+    SearchResult, SharedExpansion, Snapshot, Source, SourceId, SourceState, TransformationReason,
+    TypoConfig, TypoExpanding,
 };
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
@@ -1402,6 +1402,35 @@ impl JapaneseExpander for CliExpander {
                 expander.shared_mixed_kana_segments(term)
             }
             Self::Migemo(_) => None,
+        }
+    }
+
+    fn expand_for_query(
+        &self,
+        term: &str,
+        emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+        emit_shared: &mut dyn FnMut(SharedExpansion) -> bool,
+    ) -> Result<(), ExpansionError> {
+        match self {
+            Self::RomanKana(expander) => expander.expand_for_query(term, emit, emit_shared),
+            Self::Migemo(expander) if should_expand_migemo(term) => {
+                expander.expand_for_query(term, emit, emit_shared)
+            }
+            Self::Migemo(_) => Ok(()),
+        }
+    }
+
+    fn shared_expansions_for_query(
+        &self,
+        term: &str,
+        emit_shared: &mut dyn FnMut(SharedExpansion) -> bool,
+    ) -> Result<(), ExpansionError> {
+        match self {
+            Self::RomanKana(expander) => expander.shared_expansions_for_query(term, emit_shared),
+            Self::Migemo(expander) if should_expand_migemo(term) => {
+                expander.shared_expansions_for_query(term, emit_shared)
+            }
+            Self::Migemo(_) => Ok(()),
         }
     }
 

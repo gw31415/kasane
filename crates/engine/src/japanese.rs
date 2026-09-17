@@ -1126,7 +1126,7 @@ pub struct ReadingVariants {
 
 impl ReadingVariants {
     const DEFAULT_MAX_GENERATED_SPELLINGS: usize = 256;
-    const OMITTED_LONG_VOWEL_COST: u32 = 5;
+    pub(crate) const OMITTED_LONG_VOWEL_COST: u32 = 5;
     const KANA_LONG_MARK_COST: u32 = 2;
     const OMITTED_SOKUON_COST: u32 = 4;
     const SMALL_YOON_COST: u32 = 4;
@@ -1388,7 +1388,7 @@ fn visit_long_vowel_variants<E>(
     Ok(flow)
 }
 
-fn omitted_long_vowel_extensions(
+pub(crate) fn omitted_long_vowel_extensions(
     input: &str,
     position: usize,
     next_position: usize,
@@ -1434,6 +1434,147 @@ fn marked_long_vowel_spellings(vowel: char) -> Option<&'static [&'static str]> {
         'ō' | 'ô' => Some(&["ou", "oo"]),
         _ => None,
     }
+}
+
+/// Keep omitted-long-vowel spellings as a shared query DAG. The first layer
+/// follows the input exactly; after the first omitted vowel is restored, all
+/// later choices stay in the variant layer. This represents every spelling
+/// without making their Cartesian product, and charges the spelling style
+/// once rather than treating every omitted long vowel as a separate typo.
+#[cfg(feature = "migemo")]
+fn shared_omitted_long_vowel_spellings(
+    term: &str,
+    variants: ReadingVariants,
+) -> Option<SharedExpansion> {
+    if !variants.omitted_long_vowels
+        || !term
+            .char_indices()
+            .all(|(position, ch)| ch.is_ascii() && ime_romaji_byte_at(term.as_bytes(), position))
+    {
+        return None;
+    }
+
+    let characters = term.char_indices().collect::<Vec<_>>();
+    let character_count = characters.len();
+    let exact_state = |position: usize| position;
+    let variant_state = |position: usize| character_count + position;
+    let mut states = (0..=character_count.saturating_mul(2))
+        .map(|_| SharedExpansionState {
+            edges: Vec::new(),
+            accepting: None,
+        })
+        .collect::<Vec<_>>();
+    let mut has_variant = false;
+
+    for (index, &(position, ch)) in characters.iter().enumerate() {
+        let next_position = characters
+            .get(index + 1)
+            .map_or(term.len(), |(next, _)| *next);
+        let mut unchanged = String::new();
+        unchanged.push(ch);
+        states[exact_state(index)].edges.push(SharedExpansionEdge {
+            text: unchanged.clone(),
+            to: exact_state(index + 1),
+        });
+        if index > 0 {
+            states[variant_state(index)]
+                .edges
+                .push(SharedExpansionEdge {
+                    text: unchanged.clone(),
+                    to: variant_state(index + 1),
+                });
+        }
+
+        for &extension in omitted_long_vowel_extensions(term, position, next_position, ch) {
+            has_variant = true;
+            let mut restored = unchanged.clone();
+            restored.push(extension);
+            states[exact_state(index)].edges.push(SharedExpansionEdge {
+                text: restored.clone(),
+                to: variant_state(index + 1),
+            });
+            if index > 0 {
+                states[variant_state(index)]
+                    .edges
+                    .push(SharedExpansionEdge {
+                        text: restored,
+                        to: variant_state(index + 1),
+                    });
+            }
+        }
+    }
+
+    if !has_variant {
+        return None;
+    }
+    states[exact_state(character_count)].accepting = Some(SharedExpansionAcceptance {
+        kind: InterpretationKind::Kana,
+        cost: 0,
+        reason: Some(TransformationReason::Kana),
+    });
+    states[variant_state(character_count)].accepting = Some(SharedExpansionAcceptance {
+        kind: InterpretationKind::Kana,
+        cost: ReadingVariants::OMITTED_LONG_VOWEL_COST,
+        reason: Some(TransformationReason::LongVowel),
+    });
+
+    let mut reachable = vec![false; states.len()];
+    let mut pending = vec![0usize];
+    reachable[0] = true;
+    while let Some(state) = pending.pop() {
+        for edge in &states[state].edges {
+            if !reachable[edge.to] {
+                reachable[edge.to] = true;
+                pending.push(edge.to);
+            }
+        }
+    }
+    let mut remap = vec![usize::MAX; states.len()];
+    let mut retained = Vec::with_capacity(reachable.iter().filter(|&&value| value).count());
+    for (old, state) in states.into_iter().enumerate() {
+        if reachable[old] {
+            remap[old] = retained.len();
+            retained.push(state);
+        }
+    }
+    for state in &mut retained {
+        state.edges.retain(|edge| reachable[edge.to]);
+        for edge in &mut state.edges {
+            edge.to = remap[edge.to];
+        }
+    }
+    Some(SharedExpansion { states: retained })
+}
+
+#[cfg(feature = "migemo")]
+fn should_share_omitted_long_vowel_spellings(term: &str, variants: ReadingVariants) -> bool {
+    if !variants.omitted_long_vowels {
+        return false;
+    }
+    let character_count = term.chars().count();
+    let max_omitted = variants.max_omitted_long_vowels.min(character_count);
+    let limit = variants.max_generated_spellings.saturating_add(2);
+    let mut counts = vec![0usize; max_omitted + 1];
+    counts[0] = 1;
+    for (position, ch) in term.char_indices() {
+        let end = position + ch.len_utf8();
+        let choices = omitted_long_vowel_extensions(term, position, end, ch).len();
+        if choices == 0 {
+            continue;
+        }
+        for omitted in (0..max_omitted).rev() {
+            counts[omitted + 1] = counts[omitted + 1]
+                .saturating_add(counts[omitted].saturating_mul(choices))
+                .min(limit);
+        }
+    }
+    counts
+        .into_iter()
+        .fold(0usize, |total, count| {
+            total.saturating_add(count).min(limit)
+        })
+        .saturating_sub(1)
+        > variants.max_generated_spellings
 }
 
 #[cfg(feature = "migemo")]
@@ -1736,6 +1877,7 @@ mod migemo {
             emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
             segmentation_emission: &mut SegmentationEmission<'_>,
             include_mixed_input: bool,
+            share_omitted_long_vowels: bool,
         ) -> Result<(), ExpansionError> {
             let lower = lowercase_nfc(term);
             let lower = lower.as_ref();
@@ -1747,6 +1889,11 @@ mod migemo {
                 dictionary_segmentation,
                 ..
             } = &self.inner;
+            let reading_variants = if share_omitted_long_vowels {
+                reading_variants.omitted_long_vowels(false)
+            } else {
+                *reading_variants
+            };
             if include_mixed_input && !visit_mixed_roman_kana(romaji, lower, emit)? {
                 return Ok(());
             }
@@ -1755,7 +1902,7 @@ mod migemo {
             let mut dictionary_word = String::new();
             let mut katakana = String::with_capacity(lower.len());
             let mut spelling = String::with_capacity(lower.len());
-            let spelling_bound = spelling_variant_bound(lower, *reading_variants).max(1);
+            let spelling_bound = spelling_variant_bound(lower, reading_variants).max(1);
             let kana_mora_budget = MAX_KANA_MORA_VARIANTS.min(
                 reading_variants
                     .max_generated_spellings
@@ -1829,7 +1976,7 @@ mod migemo {
                             let continued = visit_kana_mora_variants(
                                 reading,
                                 cost,
-                                *reading_variants,
+                                reading_variants,
                                 spelling_variant,
                                 &mut kana_mora_scratch,
                                 &mut |mora_reading, mora_cost, mora_reason| match process_reading(
@@ -1857,7 +2004,7 @@ mod migemo {
                 SpellingFlow::Continue => {}
                 SpellingFlow::VisitorStopped => return Ok(()),
                 SpellingFlow::LimitReached => {
-                    return Err(spelling_limit_error(*reading_variants));
+                    return Err(spelling_limit_error(reading_variants));
                 }
             }
 
@@ -1935,7 +2082,7 @@ mod migemo {
                 SpellingFlow::Continue => {}
                 SpellingFlow::VisitorStopped => return Ok(()),
                 SpellingFlow::LimitReached => {
-                    return Err(spelling_limit_error(*reading_variants));
+                    return Err(spelling_limit_error(reading_variants));
                 }
             }
             Ok(())
@@ -1948,7 +2095,13 @@ mod migemo {
             term: &str,
             emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
         ) -> Result<(), ExpansionError> {
-            self.expand_internal(term, emit, &mut SegmentationEmission::CompleteStrings, true)
+            self.expand_internal(
+                term,
+                emit,
+                &mut SegmentationEmission::CompleteStrings,
+                true,
+                false,
+            )
         }
 
         fn expand_for_query(
@@ -1957,11 +2110,24 @@ mod migemo {
             emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
             emit_shared: &mut dyn FnMut(SharedExpansion) -> bool,
         ) -> Result<(), ExpansionError> {
+            let lower = lowercase_nfc(term);
+            let share_omitted_long_vowels = should_share_omitted_long_vowel_spellings(
+                lower.as_ref(),
+                self.inner.reading_variants,
+            );
+            if share_omitted_long_vowels
+                && let Some(graph) =
+                    shared_omitted_long_vowel_spellings(lower.as_ref(), self.inner.reading_variants)
+                && !emit_shared(graph)
+            {
+                return Ok(());
+            }
             self.expand_internal(
                 term,
                 emit,
                 &mut SegmentationEmission::Shared(emit_shared),
                 true,
+                share_omitted_long_vowels,
             )
         }
 
@@ -1970,11 +2136,24 @@ mod migemo {
             term: &str,
             emit_shared: &mut dyn FnMut(SharedExpansion) -> bool,
         ) -> Result<(), ExpansionError> {
+            let lower = lowercase_nfc(term);
+            let share_omitted_long_vowels = should_share_omitted_long_vowel_spellings(
+                lower.as_ref(),
+                self.inner.reading_variants,
+            );
+            if share_omitted_long_vowels
+                && let Some(graph) =
+                    shared_omitted_long_vowel_spellings(lower.as_ref(), self.inner.reading_variants)
+                && !emit_shared(graph)
+            {
+                return Ok(());
+            }
             self.expand_internal(
                 term,
                 &mut |_| true,
                 &mut SegmentationEmission::Shared(emit_shared),
                 false,
+                share_omitted_long_vowels,
             )
         }
 
@@ -2818,7 +2997,7 @@ mod migemo {
         }
 
         #[test]
-        fn long_vowel_spelling_limit_is_reported_to_the_compiler() {
+        fn query_compiler_shares_long_vowel_spellings_past_the_enumeration_limit() {
             let bytes = compact_dictionary_builder::build(HashMap::from([(
                 "わ".to_owned(),
                 vec!["和".to_owned()],
@@ -2826,15 +3005,10 @@ mod migemo {
             let adapter = RustMigemo::from_bytes(bytes)
                 .expect("fixture dictionary")
                 .with_reading_variants(ReadingVariants::COMMON.max_generated_spellings(1));
-            let error = crate::query::QueryCompiler::new(adapter)
+            let program = crate::query::QueryCompiler::new(adapter)
                 .compile("oto")
-                .expect_err("candidate truncation must not look complete");
-
-            assert!(
-                error
-                    .to_string()
-                    .contains("long-vowel spelling generation exceeded its limit of 1")
-            );
+                .expect("query compilation must retain spelling choices as a graph");
+            assert!(!program.terms().is_empty());
         }
 
         #[test]

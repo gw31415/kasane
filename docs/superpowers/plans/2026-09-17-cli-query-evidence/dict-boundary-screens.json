@@ -1,0 +1,122 @@
+[
+  {
+    "query": "k",
+    "first_terminal_status_ms": 3.48,
+    "screen": "9 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n  京都府庁.pdf [match: stem=prefix/reading via lindera-ipadic-file-fields 87%]\n  今回の検索結果.txt [match: stem=prefix/reading via lindera-ipadic-file-fields 87%]\n  検索システム設計書.md [match: stem=prefix/reading via lindera-ipadic-file-fields 87%]\n  検索システム設計書改訂版.md [match: stem=prefix/reading via lindera-ipadic-file-fields 87%]\n  高等学校.pdf [match: stem=prefix/reading via lindera-ipadic-file-fields 87%]\n  高等学校数学.pdf [match: stem=prefix/reading via lindera-ipadic-file-fields 87%]\n  高等学校数学問題集.pdf [match: stem=prefix/reading via lindera-ipadic-file-fields 87%]\n  高等学校数学問題集解答.pdf [match: stem=prefix/reading via lindera-ipadic-file-fields 87%]\n  shoukakinaika.txt [match: stem=contiguous/literal]",
+    "timeout": false
+  },
+  {
+    "query": "ke",
+    "first_terminal_status_ms": 3.25,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n  検索システム設計書.md [match: stem=prefix/reading via lindera-ipadic-file-fields 87%]\n  検索システム設計書改訂版.md [match: stem=prefix/reading via lindera-ipadic-file-fields 87%]",
+    "timeout": false
+  },
+  {
+    "query": "ken",
+    "first_terminal_status_ms": 3.49,
+    "screen": "8 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n  消化器内科.pdf [match: stem=prefix/dictionary prefix]\n  消化器内科学会.pdf [match: stem=prefix/dictionary prefix]\n  消化器内科学会専門医試験.pdf [match: stem=prefix/dictionary prefix]\n  消化器内科学会専門医試験問題集.pdf [match: stem=prefix/dictionary prefix]\n> 検索システム設計書.md [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]\n  検索システム設計書改訂版.md [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]\n  今回の検索結果.txt [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 88%]\n  消火器点検.pdf [match: stem=contiguous/kana,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "kens",
+    "first_terminal_status_ms": 3.68,
+    "screen": "4 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 検索システム設計書.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]\n  検索システム設計書改訂版.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]\n  今回の検索結果.txt [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]\n  消化器内科学会専門医試験問題集.pdf [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "kensa",
+    "first_terminal_status_ms": 3.64,
+    "screen": "3 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 検索システム設計書.md [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]\n  検索システム設計書改訂版.md [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]\n  今回の検索結果.txt [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 88%]",
+    "timeout": false
+  },
+  {
+    "query": "kensak",
+    "first_terminal_status_ms": 6.17,
+    "screen": "3 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 検索システム設計書.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]\n  検索システム設計書改訂版.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]\n  今回の検索結果.txt [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "kensaku",
+    "first_terminal_status_ms": 3.78,
+    "screen": "3 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n  今回の検索結果.txt [match: stem=reading exact/kana,reading via lindera-ipadic-file-fields 88%]\n> 検索システム設計書.md [match: stem=reading exact/kana,reading via lindera-ipadic-file-fields 88%]\n  検索システム設計書改訂版.md [match: stem=reading exact/kana,reading via lindera-ipadic-file-fields 88%]",
+    "timeout": false
+  },
+  {
+    "query": "kensakus",
+    "first_terminal_status_ms": 7.0,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 検索システム設計書.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]\n  検索システム設計書改訂版.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "kensakush",
+    "first_terminal_status_ms": 4.7,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 検索システム設計書.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]\n  検索システム設計書改訂版.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "kensakushi",
+    "first_terminal_status_ms": 3.59,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 検索システム設計書.md [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]\n  検索システム設計書改訂版.md [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "kensakushis",
+    "first_terminal_status_ms": 11.98,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 検索システム設計書.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]\n  検索システム設計書改訂版.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "kensakushisu",
+    "first_terminal_status_ms": 4.91,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 検索システム設計書.md [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]\n  検索システム設計書改訂版.md [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "kensakushisut",
+    "first_terminal_status_ms": 36.49,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 検索システム設計書.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]\n  検索システム設計書改訂版.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "kensakushisute",
+    "first_terminal_status_ms": 6.16,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 検索システム設計書.md [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]\n  検索システム設計書改訂版.md [match: stem=prefix/kana,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "kensakushisutem",
+    "first_terminal_status_ms": 49.54,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 検索システム設計書.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]\n  検索システム設計書改訂版.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "kensakushisutemu",
+    "first_terminal_status_ms": 9.91,
+    "screen": "search error: Japanese expansion failed: long-vowel spelling generation exceeded its limit of 256 candidates · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel",
+    "timeout": false
+  },
+  {
+    "query": "kensakushisutem",
+    "first_terminal_status_ms": 47.87,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 検索システム設計書.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]\n  検索システム設計書改訂版.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "kensakushisutemu",
+    "first_terminal_status_ms": 10.29,
+    "screen": "search error: Japanese expansion failed: long-vowel spelling generation exceeded its limit of 256 candidates · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel",
+    "timeout": false
+  },
+  {
+    "query": "kensakushisutem",
+    "first_terminal_status_ms": 47.22,
+    "screen": "2 matches · 26 files · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel\n> 検索システム設計書.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]\n  検索システム設計書改訂版.md [match: stem=prefix/dictionary prefix,reading via lindera-ipadic-file-fields 90%]",
+    "timeout": false
+  },
+  {
+    "query": "kensakushisutemu",
+    "first_terminal_status_ms": 8.84,
+    "screen": "search error: Japanese expansion failed: long-vowel spelling generation exceeded its limit of 256 candidates · readings limited: 22 regions, 71 paths omitted, 0 windows skipped, 0 oversized graphemes, 0 dense paths skipped\n  ↑/↓ or C-p/C-n select · Enter accept · Esc cancel",
+    "timeout": false
+  }
+]

@@ -22,6 +22,8 @@ pub use enrich::{
     EnrichmentOutcome, EnrichmentQueue, EnrichmentReceipt,
 };
 pub use input_typo::{InputTypoCosts, InputTypoLimits, TypoExpanding};
+#[doc(hidden)]
+pub use japanese::SharedExpansion;
 #[cfg(feature = "migemo")]
 pub use japanese::{DictionarySegmentation, MigemoError, RustMigemo};
 pub use japanese::{

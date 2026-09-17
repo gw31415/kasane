@@ -10,6 +10,7 @@ use crate::align::{
     trace_cancellable,
 };
 use crate::japanese::is_han;
+use crate::japanese::{ReadingVariants, omitted_long_vowel_extensions};
 use crate::joint;
 use crate::model::{
     AlignmentCosts, AndAggregation, FeatureCosts, FieldId, Highlight, InterpretationKind,
@@ -668,8 +669,9 @@ fn literal_reading_match(
     candidate: &PreparedText,
     costs: AlignmentCosts,
 ) -> Option<AlignmentSummary> {
-    let query_len = term.normalized.chars().count();
-    if query_len == 0
+    let query = term.normalized.as_bytes();
+    let candidate_bytes = candidate.original().as_bytes();
+    if query.is_empty()
         || !term
             .normalized
             .chars()
@@ -682,30 +684,82 @@ fn literal_reading_match(
             .chars()
             .iter()
             .all(|prepared| prepared.ch.is_ascii_alphabetic())
-        || query_len > candidate.chars().len()
-        || !term
-            .normalized
-            .chars()
-            .zip(candidate.chars().iter().map(|prepared| prepared.ch))
-            .all(|(query, candidate)| query == candidate)
     {
         return None;
     }
-    let quality = if query_len == candidate.chars().len() {
-        AlignmentQuality::Exact
-    } else {
-        AlignmentQuality::Prefix
-    };
-    Some(AlignmentSummary {
-        cost: if quality == AlignmentQuality::Exact {
-            0
-        } else {
-            costs.prefix_interpretation
-        },
-        interpretation: InterpretationKind::Literal,
-        reason: TransformationReason::Literal,
-        quality,
-    })
+
+    let mut positions = vec![(0usize, false)];
+    for (query_position, &query_byte) in query.iter().enumerate() {
+        let mut next = Vec::with_capacity(positions.len().saturating_mul(3));
+        for &(candidate_position, used_variant) in &positions {
+            if candidate_bytes
+                .get(candidate_position)
+                .is_none_or(|candidate_byte| !candidate_byte.eq_ignore_ascii_case(&query_byte))
+            {
+                continue;
+            }
+            let matched = candidate_position + 1;
+            next.push((matched, used_variant));
+            let extensions = omitted_long_vowel_extensions(
+                term.normalized.as_ref(),
+                query_position,
+                query_position + 1,
+                char::from(query_byte),
+            );
+            for &extension in extensions {
+                if candidate_bytes.get(matched).is_some_and(|candidate_byte| {
+                    candidate_byte.eq_ignore_ascii_case(&(extension as u8))
+                }) {
+                    next.push((matched + 1, true));
+                }
+            }
+        }
+        if next.is_empty() {
+            return None;
+        }
+        next.sort_unstable();
+        next.dedup();
+        positions = next;
+    }
+
+    positions
+        .into_iter()
+        .map(|(candidate_position, used_variant)| {
+            let quality = if candidate_position == candidate_bytes.len() {
+                AlignmentQuality::Exact
+            } else {
+                AlignmentQuality::Prefix
+            };
+            let variant_cost = if used_variant {
+                ReadingVariants::OMITTED_LONG_VOWEL_COST
+            } else {
+                0
+            };
+            AlignmentSummary {
+                cost: variant_cost.saturating_add(if quality == AlignmentQuality::Exact {
+                    0
+                } else {
+                    costs.prefix_interpretation
+                }),
+                interpretation: if used_variant {
+                    InterpretationKind::Kana
+                } else {
+                    InterpretationKind::Literal
+                },
+                reason: if used_variant {
+                    TransformationReason::LongVowel
+                } else {
+                    TransformationReason::Literal
+                },
+                quality,
+            }
+        })
+        .min_by_key(|summary| {
+            (
+                u8::from(summary.quality != AlignmentQuality::Exact),
+                summary.cost,
+            )
+        })
 }
 
 /// A mixed IME path can contain an unknown Han character. Preserve every

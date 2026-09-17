@@ -174,6 +174,61 @@ fn dense_name_matches_rank_before_an_accidental_path_subsequence() {
     assert_eq!(top_two, ["a-roman", "b-japanese"]);
 }
 
+#[test]
+fn long_complete_reading_does_not_exhaust_optional_spelling_budget() {
+    let original = "検索システム設計書改訂版";
+    let reading = "kensakushisutemusekkeishokaiteiban";
+    let provider = ProviderIdentity::new("fixture", "1", 1).expect("provider identity");
+    let item =
+        file_item("target", &format!("{original}.md")).representation(RepresentationInput::new(
+            RepresentationKind::ReadingRomaji,
+            reading,
+            vec![OriginSpan::new(
+                FieldId::new(STEM_FIELD),
+                0,
+                0..original.len(),
+                0..reading.len(),
+            )],
+            provider,
+            Confidence::CERTAIN,
+            0,
+        ));
+    let results = search(
+        RustMigemo::from_bytes(compound_dictionary()).expect("fixture dictionary"),
+        vec![item],
+        reading,
+    );
+
+    assert_eq!(results, ["target"]);
+}
+
+#[test]
+fn repeated_long_vowel_omissions_use_the_shared_spelling_graph() {
+    let original = "東京高等学校";
+    let reading = "toukyoukoutougakkou";
+    let item =
+        file_item("target", &format!("{original}.md")).representation(RepresentationInput::new(
+            RepresentationKind::ReadingRomaji,
+            reading,
+            vec![OriginSpan::new(
+                FieldId::new(STEM_FIELD),
+                0,
+                0..original.len(),
+                0..reading.len(),
+            )],
+            ProviderIdentity::new("fixture", "1", 1).expect("provider identity"),
+            Confidence::CERTAIN,
+            0,
+        ));
+    let results = search(
+        RustMigemo::from_bytes(compound_dictionary()).expect("fixture dictionary"),
+        vec![item],
+        "tokyokotogakko",
+    );
+
+    assert_eq!(results, ["target"]);
+}
+
 fn search<E>(expander: E, items: Vec<Item>, query: &str) -> Vec<String>
 where
     E: JapaneseExpander,
