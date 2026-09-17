@@ -27,7 +27,10 @@ pub struct TypoLimits {
     pub max_cost: u32,
     /// Maximum number of OSA matrix cells, including the empty prefixes.
     pub max_dp_cells: usize,
-    /// Maximum number of adjacent vowels accepted as one internal omission.
+    /// Minimum number of adjacent internal vowels that identifies an
+    /// intentional consonant abbreviation rather than an ordinary deletion.
+    pub min_omitted_vowels: usize,
+    /// Maximum number of adjacent vowels accepted as one abbreviation.
     pub max_omitted_vowels: usize,
 }
 
@@ -40,6 +43,7 @@ impl Default for TypoLimits {
             max_edits: 2,
             max_cost: 12,
             max_dp_cells: 16_384,
+            min_omitted_vowels: 2,
             max_omitted_vowels: 2,
         }
     }
@@ -97,6 +101,7 @@ impl TypoConfig {
                 max_edits: 1,
                 max_cost: 5,
                 max_dp_cells: 4_225,
+                min_omitted_vowels: 0,
                 max_omitted_vowels: 0,
             },
             costs: TypoCosts {
@@ -365,7 +370,8 @@ where
             }
 
             if same_consonant_skeleton
-                && config.limits.max_omitted_vowels > 0
+                && config.limits.min_omitted_vowels > 0
+                && config.limits.max_omitted_vowels >= config.limits.min_omitted_vowels
                 && candidate_position > 0
                 && query_position < query_len
                 && candidate_position < candidate_len
@@ -382,6 +388,7 @@ where
                 if vowel_end < candidate_len
                     && !is_vowel(candidate[vowel_end])
                     && query[query_position] == candidate[vowel_end]
+                    && vowel_end - candidate_position >= config.limits.min_omitted_vowels
                 {
                     let omitted = vowel_end - candidate_position;
                     let cost = config.costs.internal_vowel_omission.saturating_add(
@@ -545,6 +552,7 @@ mod tests {
                 max_edits: 16,
                 max_cost: 64,
                 max_dp_cells: 4_096,
+                min_omitted_vowels: 2,
                 max_omitted_vowels: 2,
             },
             costs: TypoCosts {
@@ -588,6 +596,26 @@ mod tests {
             .expect("vowel omission trace");
         assert_eq!(omission.query_range, 2..2);
         assert_eq!(omission.candidate_range, 2..4);
+    }
+
+    #[test]
+    fn one_missing_internal_vowel_remains_an_ordinary_deletion() {
+        let result = match_romaji_typo("pushbike", "pushobike", TypoConfig::default())
+            .expect("match")
+            .expect("eligible");
+        assert!(
+            result
+                .steps()
+                .iter()
+                .any(|step| step.operation == TypoOperation::Deletion)
+        );
+        assert!(
+            result
+                .steps()
+                .iter()
+                .all(|step| step.operation != TypoOperation::InternalVowelRunOmission)
+        );
+        assert_eq!(result.cost(), TypoCosts::default().deletion);
     }
 
     #[test]

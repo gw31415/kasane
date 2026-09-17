@@ -785,7 +785,8 @@ frame completion, or population false-positive rates.
 
 `crates/engine-cli/benches/reading_priority.rs` compares the full-scan engine
 with the indexed engine on short literal, kana, romaji-reading, homophone,
-one-character, no-answer, and mixed-script tasks. It uses the CLI's real
+one-character, no-answer, mixed-script, consonant-abbreviation, and long
+English hard-negative tasks. It uses the CLI's real
 Lindera/IPADIC provider and asserts that every complete result list is identical
 across samples and modes. Run each mode in a separate process:
 
@@ -825,6 +826,42 @@ finishes. It can increase complete time because the early Snapshot and index
 work are additional; broad character and n-gram hints remain ahead of the full
 scan but do not hold this publication barrier. The benchmark excludes terminal
 rendering, filesystem discovery, and representation-enrichment delay.
+
+### Consonant-abbreviation boundary (v3)
+
+Version 3 adds real-provider `消化器内科 / shoukakinaika`, exact English
+`pushbike`, and a hand-guaranteed ReadingRomaji hard negative `pushobike`.
+The benchmark asserts that `shkakinaika` reaches the medical target with
+`ConsonantAbbreviation` evidence. If the hard negative is returned for
+`pushbike`, it must carry ordinary `Typo` evidence, while the exact English
+stem remains rank zero. The hand-guaranteed reading is used because the actual
+provider deliberately produces no reading for the invented kana name.
+
+The 2026-09-17 release run used 2,413 candidates, 20 samples per process, and
+three full/indexed pairs with reversed order. Ranges below span the three
+processes and show p50 / p95 microseconds:
+
+| task and measurement | full scan | indexed |
+| --- | ---: | ---: |
+| `shkakinaika`, first target | 1,519–1,534 / 1,539–1,571 | 317–337 / 614–966 |
+| `shkakinaika`, complete | 1,578–1,583 / 1,587–1,662 | 1,798–1,868 / 1,928–1,962 |
+| exact `pushbike`, first target | 1,518–1,535 / 1,545–1,564 | 97–110 / 117–136 |
+| exact `pushbike`, complete | 1,570–1,574 / 1,614–1,648 | 1,647–1,658 / 1,666–1,677 |
+
+All 60 abbreviation samples kept the target at rank zero with Recall@10 1.0
+and no labelled false result. The consonant index placed that target in the
+priority batch in all indexed samples. The exact English target also stayed at
+rank zero in all 60 samples. Its one-vowel ReadingRomaji hard negative remained
+the second result under both modes, so the task-specific false-result rate was
+50%; changing the index did not change the complete result set. A unit contract
+also verifies that this plain English query cannot put the hard negative in the
+selective publication group through the consonant-signature route.
+
+The indexed route trades later completion for earlier target publication in
+this fixture. The data does not show a population false-positive rate and does
+not include discovery, reading attachment, terminal rendering, or large-corpus
+p99. The ordinary typo hard negative remains a ranking/relevance question
+rather than evidence for widening consonant abbreviation.
 
 ## Bounded ASCII identifier typos
 

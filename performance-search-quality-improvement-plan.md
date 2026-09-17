@@ -571,3 +571,15 @@ ReadingRomaji専用だった有界OSA照合を、明示した原文フィール�
 2,029候補・1 workerの完了Snapshot時間は5組のp50/p95範囲で、正確な`document`が無効1,971–1,984/2,013–2,053 μs、一編集1,959–1,983/1,982–2,043 μs、二編集1,965–1,984/1,994–2,064 μsだった。置換課題は順に1,900–1,922/1,971–1,991、1,944–1,974/1,974–2,050、1,952–1,965/1,987–2,002 μs。正入力・正解なしの範囲は重なり、補正が成立する課題では小さな追加仕事が見える。この標本から一般的な速度改善やp99は主張しない。
 
 DP前には長さ差と26英字ヒストグラムのL1差による必要条件を置いた。一操作が変えられる長さと文字数の上限をTypoConfigから計算するため、ReadingRomajiの母音run経路にも共有できる。`a/b/e`の長さ1–4の全組を実matcherと比較し、matcherが受理した経路を必要条件が落とさないことを確認した。Q12では一編集方式をCLIへ採用し、二編集方式の流用はrejectする。残る課題は、実ファイル名・実検索意図での正入力改悪率と正解なし誤提示率、camelCase/snake_caseを境界付きで扱うR04/R05、候補生成の初回到達時間である。次はQ13として、ReadingRomajiの子音略記を偶発的な脱字と別理由・別コストで評価する。
+
+## 35. Q13子音略記と偶発的な脱字の分離（2026-09-17）
+
+候補側ReadingRomajiの有界照合では、同じ子音骨格の内部母音runを一操作としていたが、一母音だけの欠落も同じ低費用・`Typo`根拠になっていた。`TypoLimits`へ略記とみなす最小連続母音数を追加し、既定を2、最大も2とした。`shkakinaika→shoukakinaika`は連続`ou`を費用3の`InternalVowelRunOmission`一操作として保持し、MatchEvidenceには新しい`ConsonantAbbreviation`を記録する。`pushbike→pushobike`の一母音欠落と、`shoukakinaik→shoukakinaika`の末尾欠落は通常の`Deletion`、費用4、`Typo`根拠になった。二種類の操作が同じ経路にある場合だけ両理由を保持する。
+
+入力側TypoExpandingは従来、認識した`sh/ch/ts`周辺の母音補完文字列をliteralとしてもemitし、そのかな経路も転送していた。これを、語頭の`sh/ch/ts`直後が子音である長いASCII入力に限定し、補正後は辞書完全一致だけを転送するよう変更した。共有辞書DAGでもDictionaryExact以外のaccepting stateを落としてから費用18と`ConsonantAbbreviation`を付ける。これにより`shkakinaika→消化器内科`の入力側辞書経路は残る一方、辞書に`pushobike`が存在する制御例でも`pushbike`から入力側略記を生成しない。通常の反復・転置・隣接key補正は従来どおり`Typo`であり、数字・記号・短入力のguardも変えていない。
+
+ReadingRomaji由来の子音署名postingは候補登録時のまま保持するが、選択的な早期公開グループから照会するのは同じ語頭略記形を持つqueryだけにした。原pathやstemから子音署名を作らない既存契約に加え、`pushbike`と手保証`pushobike`読みを同居させても、後者が子音署名経由の選択的公開へ入らない単体試験を追加した。広い文字・n-gram hintと最終全走査は完全性のため残る。
+
+実Lindera/IPADIC providerを使うreading-priorityベンチをv3へ拡張し、`消化器内科/shoukakinaika`、英字完全一致`pushbike`、手保証ReadingRomaji`pushobike`を加えた。2,413候補、1 worker、各process 20標本、full/indexedを順序反転した3組では、略記対象は全60標本で順位0・Recall@10 100%・誤提示0だった。入力から対象を初めて含むSnapshotのp50/p95範囲はfull 1,519–1,534/1,539–1,571 μs、indexed 317–337/614–966 μs。完了はfull 1,578–1,583/1,587–1,662 μs、indexed 1,798–1,868/1,928–1,962 μsで、早期公開の代わりに完了は遅くなった。
+
+長い英字難負例では完全一致`pushbike`が全60標本で順位0を保ったが、ReadingRomaji`pushobike`は通常の一文字`Typo`として2位に残り、厳密に英字だけを正解と置いた結果2件中の誤提示率はfull/indexedとも50%だった。子音略記理由・入力側展開・選択的子音索引からは除外できたためQ13の意味分離と候補生成境界は採用する。一方、実在する読みへの通常一文字訂正を英字意図のとき抑制するかは、この一つの合成語だけで決めず、Q12から残る実検索意図の正解なし群とR02の順位区分で評価する。測定はwarm固定corpusのcoordinator Snapshotで、探索・読み付与・端末描画・人口分布のp99を含まない。次はQ14として、異体字・送り仮名・専門略語・明示別名を信頼度と出典付きの既存Representation経路へ載せる比較に進む。

@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::input_typo::has_leading_consonant_abbreviation;
 use crate::model::{ItemId, MemoryDiagnostics};
 use crate::normalize::Boundary;
 use crate::query::QueryProgram;
@@ -280,9 +281,14 @@ impl CandidateIndex {
         }
 
         // Consonant keys are derived only from ReadingRomaji representations.
-        // They must never index arbitrary English path text.
+        // They must never index arbitrary English path text. Querying these
+        // postings is additionally restricted to the same leading omitted-
+        // vowel clusters supported by the input abbreviation route; a plain
+        // English word with the same consonant skeleton stays on later hints.
         for term in program.terms() {
-            if term.normalized.len() < 6 {
+            if term.normalized.len() < 6
+                || !has_leading_consonant_abbreviation(term.normalized.as_ref())
+            {
                 continue;
             }
             if let Some(key) = consonant_key(term.normalized.as_ref()) {
@@ -999,11 +1005,29 @@ mod tests {
             Confidence::CERTAIN,
             0,
         );
+        let english_decoy = "ぷしょびけ";
+        let english_decoy_reading = RepresentationInput::new(
+            RepresentationKind::ReadingRomaji,
+            "pushobike",
+            vec![OriginSpan::new(
+                FieldId::new("stem"),
+                0,
+                0..english_decoy.len(),
+                0.."pushobike".len(),
+            )],
+            ProviderIdentity::new("fixture", "1", 1).expect("provider"),
+            Confidence::CERTAIN,
+            0,
+        );
         let (_, _, _, index) = fixture([
             Item::new("english").field("path", "shoukakinaika"),
+            Item::new("english-exact").field("stem", "pushbike"),
             Item::new("reading")
                 .field("stem", original)
                 .representation(representation),
+            Item::new("english-reading-decoy")
+                .field("stem", english_decoy)
+                .representation(english_decoy_reading),
         ]);
         let query = QueryCompiler::new(StaticExpander::new())
             .compile("shkakinaika")
@@ -1018,6 +1042,19 @@ mod tests {
             candidate_recall_at(&index, &query, &["reading"], 20),
             (1, 1)
         );
+
+        let english_query = QueryCompiler::new(StaticExpander::new())
+            .compile("pushbike")
+            .expect("English query");
+        let english_selection = index.priority_selection(&english_query);
+        let english_priority = english_selection
+            .ids
+            .into_iter()
+            .take(english_selection.publish_len)
+            .filter_map(|id| id.key_utf8().map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert!(english_priority.contains(&"english-exact".to_owned()));
+        assert!(!english_priority.contains(&"english-reading-decoy".to_owned()));
     }
 
     #[test]

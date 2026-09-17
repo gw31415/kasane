@@ -13,6 +13,8 @@ use crate::model::{InterpretationKind, TransformationReason};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputTypoCosts {
+    /// A recognized vowel-free romaji abbreviation such as `shkaki`.
+    /// The resulting path is restricted to dictionary-exact output.
     pub vowel_insert: u32,
     pub repeated_key: u32,
     pub transposition: u32,
@@ -139,20 +141,27 @@ impl<E: JapaneseExpander> TypoExpanding<E> {
         }
 
         let spellings = corrected_spellings(term, self.costs, self.limits)?;
-        for (spelling, correction_cost) in spellings {
-            if !(emit.borrow_mut())(
-                Expansion::owned(spelling.clone(), InterpretationKind::Literal)
-                    .additional_cost(correction_cost)
-                    .reason(TransformationReason::Typo),
-            ) {
+        for (spelling, correction_cost, correction_reason) in spellings {
+            if correction_reason != TransformationReason::ConsonantAbbreviation
+                && !(emit.borrow_mut())(
+                    Expansion::owned(spelling.clone(), InterpretationKind::Literal)
+                        .additional_cost(correction_cost)
+                        .reason(correction_reason),
+                )
+            {
                 return Ok(());
             }
             let mut emit_corrected = |expansion: Expansion<'_>| {
+                if correction_reason == TransformationReason::ConsonantAbbreviation
+                    && expansion.kind() != InterpretationKind::DictionaryExact
+                {
+                    return true;
+                }
                 let combined_cost = expansion.cost().saturating_add(correction_cost);
                 let accepted = (emit.borrow_mut())(
                     expansion
                         .additional_cost(combined_cost)
-                        .reason(TransformationReason::Typo),
+                        .reason(correction_reason),
                 );
                 stopped.set(stopped.get() || !accepted);
                 accepted
@@ -166,7 +175,12 @@ impl<E: JapaneseExpander> TypoExpanding<E> {
                         &spelling,
                         &mut emit_corrected,
                         &mut |mut graph| {
-                            graph.add_cost_and_reason(correction_cost, TransformationReason::Typo);
+                            if correction_reason == TransformationReason::ConsonantAbbreviation
+                                && !graph.retain_dictionary_exact()
+                            {
+                                return true;
+                            }
+                            graph.add_cost_and_reason(correction_cost, correction_reason);
                             let accepted = (**emit_shared)(graph);
                             stopped.set(stopped.get() || !accepted);
                             accepted
@@ -268,26 +282,23 @@ fn eligible(term: &str, limits: InputTypoLimits) -> bool {
     is_vowel(*bytes.last().expect("eligible input has a minimum length"))
         && vowels >= 3
         && consonants >= 3
-        && bytes.windows(2).any(|pair| {
-            is_romaji_digraph(pair[0], pair[1])
-                || matches!((pair[0], pair[1]), (b's' | b't' | b'z', b'y'))
-        })
+        && has_leading_consonant_abbreviation(term)
 }
 
 fn corrected_spellings(
     term: &str,
     costs: InputTypoCosts,
     limits: InputTypoLimits,
-) -> Result<Vec<(String, u32)>, ExpansionError> {
+) -> Result<Vec<(String, u32, TransformationReason)>, ExpansionError> {
     let bytes = term.as_bytes();
-    let mut variants = Vec::<(String, u32)>::new();
+    let mut variants = Vec::<(String, u32, TransformationReason)>::new();
     let mut seen = HashSet::<String>::new();
 
     // An omitted vowel between a romanized syllable and the next consonant.
     // For `shkakinaika`, `shokakinaika` is enough: the reading-variants layer
     // then supplies the omitted long `u` in `shoukakinaika`.
     for index in 1..bytes.len() {
-        if !is_consonant(bytes[index]) || !is_consonant(bytes[index - 1]) {
+        if index != 2 || !is_consonant(bytes[index]) || !is_consonant(bytes[index - 1]) {
             continue;
         }
         let vowel =
@@ -306,6 +317,7 @@ fn corrected_spellings(
             term,
             spelling,
             costs.vowel_insert,
+            TransformationReason::ConsonantAbbreviation,
             limits,
         )?;
     }
@@ -332,6 +344,7 @@ fn corrected_spellings(
             term,
             spelling,
             costs.repeated_key,
+            TransformationReason::Typo,
             limits,
         )?;
     }
@@ -353,6 +366,7 @@ fn corrected_spellings(
             term,
             spelling,
             costs.transposition,
+            TransformationReason::Typo,
             limits,
         )?;
     }
@@ -370,6 +384,7 @@ fn corrected_spellings(
                 term,
                 spelling,
                 costs.adjacent_key,
+                TransformationReason::Typo,
                 limits,
             )?;
         }
@@ -380,11 +395,12 @@ fn corrected_spellings(
 }
 
 fn add_variant(
-    variants: &mut Vec<(String, u32)>,
+    variants: &mut Vec<(String, u32, TransformationReason)>,
     seen: &mut HashSet<String>,
     original: &str,
     spelling: Vec<u8>,
     cost: u32,
+    reason: TransformationReason,
     limits: InputTypoLimits,
 ) -> Result<(), ExpansionError> {
     let value = String::from_utf8(spelling).expect("correction preserves ASCII letters");
@@ -397,7 +413,7 @@ fn add_variant(
             limits.max_spellings
         )));
     }
-    variants.push((value, cost));
+    variants.push((value, cost, reason));
     Ok(())
 }
 
@@ -407,6 +423,17 @@ const fn is_vowel(byte: u8) -> bool {
 
 const fn is_consonant(byte: u8) -> bool {
     byte.is_ascii_alphabetic() && !is_vowel(byte)
+}
+
+pub(crate) fn has_leading_consonant_abbreviation(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 || !bytes[..3].iter().all(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    let first = bytes[0].to_ascii_lowercase();
+    let second = bytes[1].to_ascii_lowercase();
+    let third = bytes[2].to_ascii_lowercase();
+    matches!((first, second), (b's' | b'c', b'h') | (b't', b's')) && is_consonant(third)
 }
 
 const fn is_romaji_digraph(first: u8, second: u8) -> bool {
@@ -487,11 +514,72 @@ mod tests {
         values
     }
 
+    fn collect_with_reason<E: JapaneseExpander>(
+        expander: &E,
+        term: &str,
+    ) -> Vec<(
+        String,
+        InterpretationKind,
+        u32,
+        Option<TransformationReason>,
+    )> {
+        let mut values = Vec::new();
+        expander
+            .expand(term, &mut |expansion| {
+                values.push((
+                    expansion.text().to_owned(),
+                    expansion.kind(),
+                    expansion.cost(),
+                    expansion.transformation_reason(),
+                ));
+                true
+            })
+            .expect("bounded fixture expansion");
+        values
+    }
+
+    #[test]
+    fn consonant_abbreviation_is_distinct_and_dictionary_scoped() {
+        let inner = StaticExpander::new()
+            .with(
+                "shokakinaika",
+                "消化器内科",
+                InterpretationKind::DictionaryExact,
+            )
+            .with(
+                "pushobike",
+                "ぷしょびけ",
+                InterpretationKind::DictionaryExact,
+            );
+        let expander = TypoExpanding::new(inner);
+
+        let abbreviation = collect_with_reason(&expander, "shkakinaika");
+        assert_eq!(
+            abbreviation,
+            vec![(
+                "消化器内科".to_owned(),
+                InterpretationKind::DictionaryExact,
+                InputTypoCosts::default().vowel_insert,
+                Some(TransformationReason::ConsonantAbbreviation),
+            )]
+        );
+
+        assert!(collect_with_reason(&expander, "pushbike").is_empty());
+    }
+
     #[test]
     fn eligible_spelling_has_a_bounded_vowel_repair() {
-        let values = collect(&TypoExpanding::new(LiteralOnly), "shkakinaika");
-        assert!(values.iter().any(|(value, _, _)| value == "shokakinaika"));
-        assert!(values.iter().all(|(_, _, cost)| *cost > 0));
+        let values = corrected_spellings(
+            "shkakinaika",
+            InputTypoCosts::default(),
+            InputTypoLimits::default(),
+        )
+        .expect("bounded corrections");
+        assert!(values.iter().any(|(value, cost, reason)| {
+            value == "shokakinaika"
+                && *cost == InputTypoCosts::default().vowel_insert
+                && *reason == TransformationReason::ConsonantAbbreviation
+        }));
         assert!(values.len() <= InputTypoLimits::default().max_spellings);
     }
 

@@ -858,7 +858,11 @@ impl Interpretation {
             InterpretationKind::DictionaryExact => 2,
             InterpretationKind::DictionaryPrefix => 3,
         };
-        let reason = u8::from(self.reason == TransformationReason::Typo);
+        let reason = match self.reason {
+            TransformationReason::ConsonantAbbreviation => 1,
+            TransformationReason::Typo => 2,
+            _ => 0,
+        };
         (self.cost, kind, reason)
     }
 }

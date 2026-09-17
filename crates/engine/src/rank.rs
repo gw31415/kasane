@@ -1157,6 +1157,11 @@ fn trace_choice<C: Cancellation>(
                         return Err(RankError::InconsistentTrace);
                     }
                     let represented_ranges = typo_ranges(&corrected);
+                    let mut reasons = vec![
+                        TransformationReason::Literal,
+                        representation_reason(representation.kind),
+                    ];
+                    reasons.extend(typo_transformation_reasons(&corrected));
                     (
                         InterpretationKind::Literal,
                         if edits == 0 {
@@ -1164,11 +1169,7 @@ fn trace_choice<C: Cancellation>(
                         } else {
                             MatchQuality::Corrected
                         },
-                        vec![
-                            TransformationReason::Literal,
-                            representation_reason(representation.kind),
-                            TransformationReason::Typo,
-                        ],
+                        reasons,
                         represented_ranges,
                         0,
                         corrected.cost(),
@@ -1212,6 +1213,28 @@ fn typo_ranges(corrected: &TypoMatch) -> Vec<Range<usize>> {
         .filter(|step| step.candidate_range.start < step.candidate_range.end)
         .map(|step| step.candidate_range.clone())
         .collect()
+}
+
+fn typo_transformation_reasons(corrected: &TypoMatch) -> Vec<TransformationReason> {
+    let mut consonant_abbreviation = false;
+    let mut ordinary_typo = false;
+    for step in corrected.steps() {
+        match step.operation {
+            crate::typo::TypoOperation::Exact => {}
+            crate::typo::TypoOperation::InternalVowelRunOmission => {
+                consonant_abbreviation = true;
+            }
+            _ => ordinary_typo = true,
+        }
+    }
+    let mut reasons = Vec::with_capacity(2);
+    if consonant_abbreviation {
+        reasons.push(TransformationReason::ConsonantAbbreviation);
+    }
+    if ordinary_typo {
+        reasons.push(TransformationReason::Typo);
+    }
+    reasons
 }
 
 fn map_representation_ranges(
@@ -1573,16 +1596,36 @@ mod tests {
         assert_eq!(traced.evidence[0].quality(), MatchQuality::Corrected);
         assert_eq!(traced.evidence[0].costs().typing, 3);
         assert_eq!(traced.evidence[0].provider(), Some(&provider()));
-        assert!(
+        assert_eq!(
             traced.evidence[0]
                 .reasons()
-                .contains(&TransformationReason::Typo)
+                .iter()
+                .map(|reason| format!("{reason:?}"))
+                .collect::<Vec<_>>(),
+            ["Literal", "Reading", "ConsonantAbbreviation"]
         );
         assert!(
             traced.evidence[0]
                 .typo_steps()
                 .iter()
                 .any(|step| { step.operation == TypoOperation::InternalVowelRunOmission })
+        );
+    }
+
+    #[test]
+    fn ordinary_missing_character_remains_a_typo_reason() {
+        let corrected = match_romaji_typo("shoukakinaik", "shoukakinaika", TypoConfig::default())
+            .expect("bounded typo")
+            .expect("missing character match");
+        assert!(
+            corrected
+                .steps()
+                .iter()
+                .any(|step| step.operation == TypoOperation::Deletion)
+        );
+        assert_eq!(
+            typo_transformation_reasons(&corrected),
+            [TransformationReason::Typo]
         );
     }
 

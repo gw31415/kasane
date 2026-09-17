@@ -543,6 +543,7 @@ pub enum TransformationReason {
     Reading,
     Alias,
     Typing,
+    ConsonantAbbreviation,
     Typo,
 }
 

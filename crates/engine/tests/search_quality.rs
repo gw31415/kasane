@@ -143,10 +143,13 @@ fn input_side_typo_fallback_reaches_a_compound_without_candidate_readings() {
             .expect("fixture dictionary")
             .with_dictionary_segmentation(DictionarySegmentation::TWO_PART),
     );
-    let corrected = search(expander, compound_candidates(false), "shkakinaika");
+    let mut candidates = compound_candidates(false);
+    candidates.push(file_item("kana-only-decoy", "fixture/しょかきないか.txt"));
+    let corrected = search(expander, candidates, "shkakinaika");
     assert!(contains(&corrected, "digestive"));
     assert!(contains(&corrected, "input-only"));
     assert!(!contains(&corrected, "reversed"));
+    assert!(!contains(&corrected, "kana-only-decoy"));
 }
 
 #[test]

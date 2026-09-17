@@ -13,15 +13,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kasane_engine::{
-    Batch, CandidateText, Coverage, Engine, EngineConfig, FieldId, Item, ItemId,
-    RepresentationKind, RepresentationProvider, RepresentationState, RomanKanaExpander,
-    SearchProfile, Snapshot, SourceState, TypoConfig,
+    Batch, CandidateText, Confidence, Coverage, Engine, EngineConfig, FieldId, Item, ItemId,
+    OriginSpan, RepresentationInput, RepresentationKind, RepresentationProvider,
+    RepresentationState, RomanKanaExpander, SearchProfile, Snapshot, SourceState,
+    TransformationReason, TypoConfig,
 };
 use serde_json::json;
 
 const DEFAULT_NOISE_PER_PREFIX: usize = 1_200;
 const DEFAULT_SAMPLES: usize = 20;
-const SCHEMA: &str = "kasane.reading-priority.v2";
+const SCHEMA: &str = "kasane.reading-priority.v3";
 
 #[derive(Clone, Copy)]
 struct ProviderCase {
@@ -76,6 +77,11 @@ const PROVIDER_CASES: &[ProviderCase] = &[
         stem: "東京CT",
         expected_romaji: "toukyouCT",
     },
+    ProviderCase {
+        key: "z-digestive",
+        stem: "消化器内科",
+        expected_romaji: "shoukakinaika",
+    },
 ];
 
 #[derive(Clone, Copy)]
@@ -92,6 +98,8 @@ const KO_READING_KEYS: &[&str] = &["z-konkai", "z-konbu", "z-konkyo", "z-park", 
 const KON_KANA_KEYS: &[&str] = &["z-konkai", "z-konkyo"];
 const KOUEN_KEYS: &[&str] = &["z-park", "z-lecture"];
 const GO_LITERAL_KEY: &[&str] = &["z-literal-go"];
+const DIGESTIVE_KEY: &[&str] = &["z-digestive"];
+const PUSHBIKE_LITERAL_KEY: &[&str] = &["z-literal-pushbike"];
 
 const TASKS: &[Task] = &[
     Task {
@@ -150,6 +158,22 @@ const TASKS: &[Task] = &[
         require_target: true,
         require_exact_rank_zero: false,
     },
+    Task {
+        name: "consonant_abbreviation",
+        query: "shkakinaika",
+        target: Some("z-digestive"),
+        relevant: DIGESTIVE_KEY,
+        require_target: true,
+        require_exact_rank_zero: false,
+    },
+    Task {
+        name: "long_english_literal_guard",
+        query: "pushbike",
+        target: Some("z-literal-pushbike"),
+        relevant: PUSHBIKE_LITERAL_KEY,
+        require_target: true,
+        require_exact_rank_zero: true,
+    },
 ];
 
 #[derive(Default)]
@@ -172,7 +196,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let modes = configured_modes()?;
     let provider = reading::JapaneseReadingProvider::new().map_err(io::Error::other)?;
-    let candidate_count = noise_per_prefix * 2 + PROVIDER_CASES.len() + 1;
+    let candidate_count = noise_per_prefix * 2 + PROVIDER_CASES.len() + 3;
     writeln!(
         io::stdout().lock(),
         "{}",
@@ -186,7 +210,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "provider": provider.identity().version(),
             "snapshot": "all originals and provider readings registered before warm-up",
             "measurement": "set_query to coordinator-recorded first target Snapshot and complete Snapshot",
-            "quality": "labelled final top-10; short English labels only the exact literal as relevant",
+            "quality": "labelled final top-10; English tasks label only the exact literal as relevant",
         })
     )?;
 
@@ -267,6 +291,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if task.target.is_none() && !result_keys.is_empty() {
                     return Err(format!("{} produced false matches", task.name).into());
+                }
+                if task.name == "consonant_abbreviation" {
+                    let result = target_rank
+                        .and_then(|rank| snapshot.results().get(rank))
+                        .ok_or("consonant abbreviation target disappeared")?;
+                    if !result.evidence().iter().any(|evidence| {
+                        evidence
+                            .reasons()
+                            .contains(&TransformationReason::ConsonantAbbreviation)
+                    }) {
+                        return Err("consonant abbreviation lost its distinct evidence".into());
+                    }
+                }
+                if task.name == "long_english_literal_guard"
+                    && let Some(decoy) = snapshot
+                        .results()
+                        .iter()
+                        .find(|result| result.item_id().key_utf8() == Some("z-pushobike-reading"))
+                {
+                    let reasons = decoy
+                        .evidence()
+                        .iter()
+                        .flat_map(|evidence| evidence.reasons())
+                        .collect::<Vec<_>>();
+                    if reasons.contains(&&TransformationReason::ConsonantAbbreviation)
+                        || !reasons.contains(&&TransformationReason::Typo)
+                    {
+                        return Err(format!(
+                            "long English hard negative has the wrong reasons: {reasons:?}"
+                        )
+                        .into());
+                    }
                 }
 
                 let (priority, first_target_us) = if let Some(target_id) = target_id.as_ref() {
@@ -406,10 +462,34 @@ fn register_corpus(
         }
         batch = batch.upsert(item);
     }
+    let hard_negative = "ぷしょびけ";
+    batch = batch.upsert(
+        Item::new("z-pushobike-reading")
+            .field("stem", hard_negative)
+            .field("path", "target/ぷしょびけ.txt")
+            .representation(RepresentationInput::new(
+                RepresentationKind::ReadingRomaji,
+                "pushobike",
+                vec![OriginSpan::new(
+                    stem_field.clone(),
+                    0,
+                    0..hard_negative.len(),
+                    0.."pushobike".len(),
+                )],
+                provider.identity().clone(),
+                Confidence::CERTAIN,
+                0,
+            )),
+    );
     batch = batch.upsert(
         Item::new("z-literal-go")
             .field("stem", "go")
             .field("path", "target/go.txt"),
+    );
+    batch = batch.upsert(
+        Item::new("z-literal-pushbike")
+            .field("stem", "pushbike")
+            .field("path", "target/pushbike.txt"),
     );
     source.apply_batch(batch)?;
     Ok(())

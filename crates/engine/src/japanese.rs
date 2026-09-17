@@ -74,6 +74,20 @@ impl SharedExpansion {
         }
     }
 
+    pub(crate) fn retain_dictionary_exact(&mut self) -> bool {
+        let mut retained = false;
+        for state in &mut self.states {
+            if state
+                .accepting
+                .is_some_and(|accepting| accepting.kind != InterpretationKind::DictionaryExact)
+            {
+                state.accepting = None;
+            }
+            retained |= state.accepting.is_some();
+        }
+        retained
+    }
+
     pub(crate) fn contains_ascii_letters(&self) -> bool {
         self.states
             .iter()
