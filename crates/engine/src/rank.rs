@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use thiserror::Error;
@@ -12,12 +12,12 @@ use crate::align::{
 use crate::japanese::is_han;
 use crate::joint;
 use crate::model::{
-    AlignmentCosts, FeatureCosts, FieldId, Highlight, InterpretationKind, MatchEvidence,
-    MatchQuality, RankTier, Score, SearchProfile, TransformationReason,
+    AlignmentCosts, AndAggregation, FeatureCosts, FieldId, Highlight, InterpretationKind,
+    MatchEvidence, MatchQuality, RankTier, Score, SearchProfile, TransformationReason,
 };
 use crate::normalize::{PreparedText, highlight_ranges};
 use crate::query::{QueryProgram, TermMatch, TermProgram};
-use crate::representation::{OriginSpan, RepresentationKind};
+use crate::representation::{Confidence, OriginSpan, RepresentationKind};
 use crate::store::{PreparedItem, PreparedRepresentation};
 use crate::typo::{TypoConfig, TypoError, TypoMatch, match_romaji_typo_cancellable};
 
@@ -132,7 +132,8 @@ where
 {
     let mut total = 0u32;
     let single_term = program.terms().len() == 1;
-    let mut score_tier = RankTier::GENERAL;
+    let mut score_tier = RankTier::ORIGINAL_EXACT;
+    let mut bindings = BTreeSet::new();
     for term in program.terms() {
         if cancellation.is_cancelled() {
             return Err(AlignError::Cancelled.into());
@@ -151,12 +152,74 @@ where
         };
         if single_term {
             score_tier = choice.tier;
+        } else {
+            score_tier = score_tier.max(choice.tier);
+            bindings.insert(choice_binding(item, &choice)?);
         }
         total = total
             .checked_add(term_cost)
             .ok_or(RankError::ScoreOverflow)?;
     }
+    let (score_tier, total) =
+        finish_and_aggregation(score_tier, total, &bindings, profile, single_term)?;
     Ok(Some(Score::ranked(score_tier, total)))
+}
+
+fn choice_binding(
+    item: &PreparedItem,
+    choice: &FieldChoice,
+) -> Result<(FieldId, usize), RankError> {
+    match choice.target {
+        ChoiceTarget::Original {
+            field_index,
+            value_index,
+        } => Ok((
+            item.fields
+                .get(field_index)
+                .ok_or(RankError::InconsistentTrace)?
+                .id
+                .clone(),
+            value_index,
+        )),
+        ChoiceTarget::Representation {
+            representation_index,
+        } => {
+            let origin = item
+                .representations
+                .get(representation_index)
+                .and_then(|representation| representation.origins.first())
+                .ok_or(RankError::InconsistentTrace)?;
+            Ok((origin.field_id().clone(), origin.value_index()))
+        }
+    }
+}
+
+fn finish_and_aggregation(
+    score_tier: RankTier,
+    total: u32,
+    bindings: &BTreeSet<(FieldId, usize)>,
+    profile: &SearchProfile,
+    single_term: bool,
+) -> Result<(RankTier, u32), RankError> {
+    if single_term {
+        return Ok((score_tier, total));
+    }
+    match profile.and_aggregation_config() {
+        AndAggregation::Sum => Ok((RankTier::GENERAL, total)),
+        AndAggregation::WorstTier { value_switch_cost } => {
+            let switches = u32::try_from(bindings.len().saturating_sub(1))
+                .map_err(|_| RankError::ScoreOverflow)?;
+            let aggregation_cost = value_switch_cost
+                .checked_mul(switches)
+                .ok_or(RankError::ScoreOverflow)?;
+            Ok((
+                score_tier,
+                total
+                    .checked_add(aggregation_cost)
+                    .ok_or(RankError::ScoreOverflow)?,
+            ))
+        }
+    }
 }
 
 /// Rechecks every AND term against one prepared item using the same matcher as
@@ -298,7 +361,7 @@ where
                     cost: corrected.cost(),
                     edits: corrected.edits(),
                 },
-                tier: RankTier::GENERAL,
+                tier: RankTier::CORRECTED,
             };
             let combined = field_cost
                 .checked_add(corrected.cost())
@@ -324,7 +387,10 @@ where
         // normalized exact/prefix, then optional bounded typing correction.
         // Running the general subsequence graph here would bypass the typo
         // budget by simply skipping arbitrary vowels or other characters.
-        let reading_literal = if representation.kind == RepresentationKind::ReadingRomaji {
+        let reading_literal = if matches!(
+            representation.kind,
+            RepresentationKind::ReadingRomaji | RepresentationKind::GeneratedReadingRomaji
+        ) {
             literal_reading_match(term, &representation.text, profile.costs())
                 .map(ChoiceAlignment::ReadingLiteral)
         } else if representation.kind == RepresentationKind::ReadingMixedRomaji {
@@ -343,24 +409,13 @@ where
             .map(ChoiceAlignment::Graph)
         };
         if let Some(alignment) = reading_literal {
-            let (quality, interpretation) = match alignment {
+            let summary = match alignment {
                 ChoiceAlignment::Graph(summary)
                 | ChoiceAlignment::Joint(summary)
-                | ChoiceAlignment::ReadingLiteral(summary) => {
-                    (summary.quality, summary.interpretation)
-                }
+                | ChoiceAlignment::ReadingLiteral(summary) => summary,
                 ChoiceAlignment::Typo { .. } => unreachable!("reading literal cannot be a typo"),
             };
-            let tier = if quality == AlignmentQuality::Exact
-                && interpretation != InterpretationKind::DictionaryPrefix
-                && !matches!(
-                    representation.kind,
-                    RepresentationKind::ReadingMixed | RepresentationKind::ReadingMixedRomaji
-                ) {
-                RankTier::READING_EXACT
-            } else {
-                RankTier::GENERAL
-            };
+            let tier = representation_rank_tier(representation.kind, summary);
             let choice = FieldChoice {
                 target: ChoiceTarget::Representation {
                     representation_index,
@@ -372,7 +427,10 @@ where
                 .checked_add(alignment.cost())
                 .ok_or(RankError::ScoreOverflow)?;
             consider_choice(&mut best, combined, choice, field_id, value_index);
-            if representation.kind == RepresentationKind::ReadingRomaji {
+            if matches!(
+                representation.kind,
+                RepresentationKind::ReadingRomaji | RepresentationKind::GeneratedReadingRomaji
+            ) {
                 // A valid unfinished prefix is a prediction, not a typo.
                 continue;
             }
@@ -452,7 +510,7 @@ where
         let tier = if corrected.edits() == 0 {
             RankTier::READING_EXACT
         } else {
-            RankTier::GENERAL
+            RankTier::CORRECTED
         };
         let choice = FieldChoice {
             target: ChoiceTarget::Representation {
@@ -656,11 +714,9 @@ fn consider_choice(
 fn representation_cost(representation: &PreparedRepresentation) -> Result<u32, RankError> {
     // Confidence is bounded to 0..10000. A low-confidence provider reading may
     // remain reachable without silently outranking a trusted one at equal cost.
-    let uncertain = u32::from(10_000 - representation.confidence.basis_points());
-    let confidence_cost = uncertain.div_ceil(1_000);
     representation
         .cost
-        .checked_add(confidence_cost)
+        .checked_add(representation.confidence.ranking_penalty())
         .ok_or(RankError::ScoreOverflow)
 }
 
@@ -758,9 +814,16 @@ fn rank_tier(
         && term.original == value.original
     {
         RankTier::ORIGINAL_EXACT
-    } else if alignment.quality == AlignmentQuality::Exact
-        && alignment.interpretation != InterpretationKind::DictionaryPrefix
+    } else if is_correction_reason(alignment.reason) {
+        RankTier::CORRECTED
+    } else if alignment.quality == AlignmentQuality::Boundary {
+        RankTier::WORD
+    } else if alignment.quality == AlignmentQuality::Prefix
+        || alignment.interpretation == InterpretationKind::DictionaryPrefix
+        || alignment.reason == TransformationReason::Prediction
     {
+        RankTier::PREFIX
+    } else if alignment.quality == AlignmentQuality::Exact {
         if alignment.interpretation == InterpretationKind::Literal {
             RankTier::NORMALIZED_EXACT
         } else {
@@ -769,6 +832,46 @@ fn rank_tier(
     } else {
         RankTier::GENERAL
     }
+}
+
+fn representation_rank_tier(kind: RepresentationKind, alignment: AlignmentSummary) -> RankTier {
+    if matches!(
+        kind,
+        RepresentationKind::GeneratedReadingKana
+            | RepresentationKind::GeneratedReadingRomaji
+            | RepresentationKind::ReadingMixed
+            | RepresentationKind::ReadingMixedRomaji
+    ) {
+        return RankTier::GENERAL;
+    }
+    if is_correction_reason(alignment.reason) {
+        return RankTier::CORRECTED;
+    }
+    if alignment.quality == AlignmentQuality::Boundary {
+        return RankTier::WORD;
+    }
+    if alignment.quality == AlignmentQuality::Prefix
+        || alignment.interpretation == InterpretationKind::DictionaryPrefix
+        || alignment.reason == TransformationReason::Prediction
+    {
+        return RankTier::PREFIX;
+    }
+    if alignment.quality == AlignmentQuality::Exact {
+        if kind == RepresentationKind::Alias {
+            RankTier::ALIAS_EXACT
+        } else {
+            RankTier::READING_EXACT
+        }
+    } else {
+        RankTier::GENERAL
+    }
+}
+
+fn is_correction_reason(reason: TransformationReason) -> bool {
+    matches!(
+        reason,
+        TransformationReason::ConsonantAbbreviation | TransformationReason::Typo
+    )
 }
 
 #[cfg(test)]
@@ -803,7 +906,8 @@ pub(crate) fn trace_result_cancellable<C: Cancellation>(
     let mut scratch = ScoreScratch::default();
     let mut total = 0u32;
     let single_term = program.terms().len() == 1;
-    let mut score_tier = RankTier::GENERAL;
+    let mut score_tier = RankTier::ORIGINAL_EXACT;
+    let mut bindings = BTreeSet::new();
 
     for term in program.terms() {
         if cancellation.is_cancelled() {
@@ -827,8 +931,13 @@ pub(crate) fn trace_result_cancellable<C: Cancellation>(
 
         if single_term {
             score_tier = choice.tier;
+        } else {
+            score_tier = score_tier.max(choice.tier);
         }
         let traced = trace_choice(term, program, item, profile, choice, cancellation)?;
+        if !single_term {
+            bindings.insert((traced.field_id.clone(), traced.value_index));
+        }
         grouped
             .entry((traced.field_id.clone(), traced.value_index))
             .or_default()
@@ -844,13 +953,16 @@ pub(crate) fn trace_result_cancellable<C: Cancellation>(
             traced.ranges,
             traced.costs,
         );
-        if let Some((kind, provider, steps)) = traced.representation {
-            match_evidence = match_evidence.with_representation(kind, provider, steps);
+        if let Some((kind, provider, confidence, steps)) = traced.representation {
+            match_evidence = match_evidence.with_representation(kind, provider, confidence, steps);
         } else if !traced.typo_steps.is_empty() {
             match_evidence = match_evidence.with_typo_steps(traced.typo_steps);
         }
         evidence.push(match_evidence);
     }
+
+    let (score_tier, total) =
+        finish_and_aggregation(score_tier, total, &bindings, profile, single_term)?;
 
     if total != expected_score.cost() || score_tier != expected_score.tier() {
         return Err(RankError::InconsistentTrace);
@@ -893,6 +1005,7 @@ struct ChoiceTrace {
     representation: Option<(
         RepresentationKind,
         crate::representation::ProviderIdentity,
+        Confidence,
         Vec<crate::typo::TypoStep>,
     )>,
     typo_steps: Vec<crate::typo::TypoStep>,
@@ -932,12 +1045,7 @@ fn trace_choice<C: Cancellation>(
                         }
                         (
                             alignment.summary.interpretation,
-                            evidence_quality(
-                                choice.tier,
-                                alignment.summary.quality,
-                                alignment.summary.interpretation,
-                                None,
-                            ),
+                            evidence_quality(choice.tier, alignment.summary.quality, None),
                             vec![alignment.summary.reason],
                             highlight_ranges(value, &alignment.positions),
                             FeatureCosts {
@@ -1048,7 +1156,6 @@ fn trace_choice<C: Cancellation>(
                         evidence_quality(
                             choice.tier,
                             alignment.summary.quality,
-                            alignment.summary.interpretation,
                             Some(representation.kind),
                         ),
                         reasons,
@@ -1123,12 +1230,7 @@ fn trace_choice<C: Cancellation>(
                     let positions = (0..term.normalized.chars().count()).collect::<Vec<_>>();
                     (
                         InterpretationKind::Literal,
-                        evidence_quality(
-                            choice.tier,
-                            summary.quality,
-                            summary.interpretation,
-                            Some(representation.kind),
-                        ),
+                        evidence_quality(choice.tier, summary.quality, Some(representation.kind)),
                         vec![
                             TransformationReason::Literal,
                             representation_reason(representation.kind),
@@ -1199,7 +1301,12 @@ fn trace_choice<C: Cancellation>(
                     representation: representation_cost,
                     typing: typing_cost,
                 },
-                representation: Some((representation.kind, representation.provider.clone(), steps)),
+                representation: Some((
+                    representation.kind,
+                    representation.provider.clone(),
+                    representation.confidence,
+                    steps,
+                )),
                 typo_steps: Vec::new(),
             })
         }
@@ -1267,17 +1374,31 @@ fn map_representation_ranges(
 fn evidence_quality(
     tier: RankTier,
     quality: AlignmentQuality,
-    interpretation: InterpretationKind,
     representation: Option<RepresentationKind>,
 ) -> MatchQuality {
+    if matches!(
+        representation,
+        Some(RepresentationKind::GeneratedReadingKana | RepresentationKind::GeneratedReadingRomaji)
+    ) {
+        return MatchQuality::GeneratedReading;
+    }
     if tier == RankTier::ORIGINAL_EXACT {
         return MatchQuality::OriginalExact;
     }
     if tier == RankTier::READING_EXACT {
         return MatchQuality::ReadingExact;
     }
-    if interpretation == InterpretationKind::DictionaryPrefix {
+    if tier == RankTier::ALIAS_EXACT {
+        return MatchQuality::AliasExact;
+    }
+    if tier == RankTier::WORD {
+        return MatchQuality::Word;
+    }
+    if tier == RankTier::PREFIX {
         return MatchQuality::Prefix;
+    }
+    if tier == RankTier::CORRECTED {
+        return MatchQuality::Corrected;
     }
     if quality == AlignmentQuality::Exact
         && matches!(
@@ -1289,6 +1410,7 @@ fn evidence_quality(
     }
     match quality {
         AlignmentQuality::Exact => MatchQuality::NormalizedExact,
+        AlignmentQuality::Boundary => MatchQuality::Word,
         AlignmentQuality::Prefix => MatchQuality::Prefix,
         AlignmentQuality::Contiguous => MatchQuality::Contiguous,
         AlignmentQuality::Subsequence => MatchQuality::Subsequence,
@@ -1301,6 +1423,9 @@ fn representation_reason(kind: RepresentationKind) -> TransformationReason {
         | RepresentationKind::ReadingRomaji
         | RepresentationKind::ReadingMixed
         | RepresentationKind::ReadingMixedRomaji => TransformationReason::Reading,
+        RepresentationKind::GeneratedReadingKana | RepresentationKind::GeneratedReadingRomaji => {
+            TransformationReason::GeneratedReading
+        }
         RepresentationKind::Alias => TransformationReason::Alias,
         RepresentationKind::Typing => TransformationReason::Typing,
     }
@@ -1310,7 +1435,7 @@ fn representation_reason(kind: RepresentationKind) -> TransformationReason {
 mod tests {
     use crate::japanese::StaticExpander;
     use crate::model::{
-        Batch, InterpretationKind, Item, MatchQuality, Normalization, SourceId,
+        AndAggregation, Batch, InterpretationKind, Item, MatchQuality, Normalization, SourceId,
         TransformationReason,
     };
     use crate::query::QueryCompiler;
@@ -1323,7 +1448,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terms_may_match_different_fields_without_alias_bonus() {
+    fn terms_may_match_different_fields_with_a_bounded_cohesion_cost() {
         let expander =
             StaticExpander::new().with("kensaku", "検索", InterpretationKind::DictionaryExact);
         let program = QueryCompiler::new(expander)
@@ -1348,15 +1473,93 @@ mod tests {
         let item = store
             .get(&crate::model::ItemId::new(source, "one"))
             .expect("item");
+        let profile = SearchProfile::default();
         let mut scratch = ScoreScratch::default();
-        let score = score_item(&mut scratch, &program, item, &SearchProfile::default())
+        let score = score_item(&mut scratch, &program, item, &profile)
             .expect("score")
             .expect("match");
-        assert_eq!(score.cost(), 0);
+        assert_eq!(score.cost(), 12);
         assert_eq!(
-            highlights(&program, item, score, &SearchProfile::default())
+            highlights(&program, item, score, &profile)
                 .expect("highlights")
                 .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn and_aggregation_uses_worst_tier_and_bounded_value_cohesion() {
+        let program = QueryCompiler::literal_only()
+            .compile("alpha beta")
+            .expect("compile");
+        let source = SourceId::new("fixture");
+        let mut store = Store::default();
+        let epoch = store.create_source(source.clone()).expect("source");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new()
+                    .upsert(Item::new("dense").field("stem", "alpha beta"))
+                    .upsert(
+                        Item::new("split-prefix")
+                            .field("stem", "alpha x")
+                            .field("parent", "beta x"),
+                    )
+                    .upsert(
+                        Item::new("split-exact")
+                            .field("stem", "alpha")
+                            .field("parent", "beta"),
+                    ),
+                Normalization::default(),
+            )
+            .expect("items");
+        let legacy = SearchProfile::default().and_aggregation(AndAggregation::Sum);
+        let cohesive = SearchProfile::default().and_aggregation(AndAggregation::WorstTier {
+            value_switch_cost: 12,
+        });
+        let mut scratch = ScoreScratch::default();
+        let score = |scratch: &mut ScoreScratch, key: &str, profile: &SearchProfile| {
+            score_item(
+                scratch,
+                &program,
+                store
+                    .get(&crate::model::ItemId::new(source.clone(), key))
+                    .expect("item"),
+                profile,
+            )
+            .expect("score")
+            .expect("match")
+        };
+
+        let legacy_dense = score(&mut scratch, "dense", &legacy);
+        let legacy_split = score(&mut scratch, "split-prefix", &legacy);
+        assert!(legacy_split < legacy_dense);
+        assert_eq!(legacy_dense.tier(), RankTier::GENERAL);
+
+        let cohesive_dense = score(&mut scratch, "dense", &cohesive);
+        let cohesive_split = score(&mut scratch, "split-prefix", &cohesive);
+        assert!(cohesive_dense < cohesive_split);
+        assert_eq!(cohesive_split.cost() - legacy_split.cost(), 12);
+
+        let legacy_exact = score(&mut scratch, "split-exact", &legacy);
+        let cohesive_exact = score(&mut scratch, "split-exact", &cohesive);
+        assert_eq!(legacy_exact.tier(), RankTier::GENERAL);
+        assert_eq!(cohesive_exact.tier(), RankTier::NORMALIZED_EXACT);
+        assert_eq!(cohesive_exact.cost(), 12);
+        assert_eq!(
+            trace_result(
+                &program,
+                store
+                    .get(&crate::model::ItemId::new(source, "split-exact"))
+                    .expect("item"),
+                cohesive_exact,
+                &cohesive
+            )
+            .expect("trace")
+            .evidence
+            .len(),
             2
         );
     }
@@ -1440,7 +1643,7 @@ mod tests {
             .expect("score")
             .expect("match");
         assert!(exact < prefix);
-        assert_eq!(prefix.tier(), RankTier::GENERAL);
+        assert_eq!(prefix.tier(), RankTier::PREFIX);
         let traced = trace_result(
             &QueryCompiler::new(StaticExpander::new().with(
                 "kensak",
@@ -1562,6 +1765,57 @@ mod tests {
     }
 
     #[test]
+    fn rank_tiers_keep_prefixes_ahead_of_corrections_and_general_fuzzy_matches() {
+        let program = QueryCompiler::literal_only()
+            .compile_single("tamitti")
+            .expect("compile");
+        let source = SourceId::new("fixture");
+        let mut store = Store::default();
+        let epoch = store.create_source(source.clone()).expect("source");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new()
+                    .upsert(Item::new("word").field("stem", "notes tamitti files"))
+                    .upsert(Item::new("prefix").field("stem", "tamitti-notes"))
+                    .upsert(
+                        Item::new("corrected")
+                            .field("stem", "田美都")
+                            .representation(whole_word_reading("田美都", "tamitto")),
+                    )
+                    .upsert(Item::new("general").field("stem", "t-a-m-i-t-t-i")),
+                Normalization::default(),
+            )
+            .expect("items");
+        let profile = SearchProfile::default().romaji_typo(TypoConfig::default());
+        let mut scratch = ScoreScratch::default();
+        let scores = ["word", "prefix", "corrected", "general"].map(|key| {
+            score_item(
+                &mut scratch,
+                &program,
+                store
+                    .get(&crate::model::ItemId::new(source.clone(), key))
+                    .expect("item"),
+                &profile,
+            )
+            .expect("score")
+            .expect("match")
+        });
+        assert_eq!(
+            scores.map(Score::tier),
+            [
+                RankTier::WORD,
+                RankTier::PREFIX,
+                RankTier::CORRECTED,
+                RankTier::GENERAL,
+            ]
+        );
+        assert!(scores.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
     fn bounded_romaji_typo_finds_vowel_omission_and_traces_original_word() {
         let original = "消化器内科";
         let program = QueryCompiler::literal_only()
@@ -1674,7 +1928,7 @@ mod tests {
         .expect("score")
         .expect("exact match");
         assert_eq!(exact_score.tier(), RankTier::ORIGINAL_EXACT);
-        assert_eq!(corrected_score.tier(), RankTier::GENERAL);
+        assert_eq!(corrected_score.tier(), RankTier::CORRECTED);
         assert!(exact_score < corrected_score);
         assert!(
             score_item(
@@ -1848,6 +2102,184 @@ mod tests {
     }
 
     #[test]
+    fn exact_alias_has_its_own_tier_and_uses_provider_confidence() {
+        let original = "電子計算機";
+        let field = FieldId::new("stem");
+        let identity =
+            ProviderIdentity::new("curated-alias", "fixture-1", 1).expect("provider identity");
+        let alias = |confidence| {
+            RepresentationInput::new(
+                RepresentationKind::Alias,
+                "コンピュータ",
+                vec![OriginSpan::new(
+                    field.clone(),
+                    0,
+                    0..original.len(),
+                    0.."コンピュータ".len(),
+                )],
+                identity.clone(),
+                confidence,
+                4,
+            )
+        };
+        let source = SourceId::new("fixture");
+        let mut store = Store::default();
+        let epoch = store.create_source(source.clone()).expect("source");
+        let certain = Confidence::CERTAIN;
+        let uncertain = Confidence::from_percent(40).expect("confidence");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new()
+                    .upsert(
+                        Item::new("z-certain")
+                            .field("stem", original)
+                            .representation(alias(certain)),
+                    )
+                    .upsert(
+                        Item::new("a-uncertain")
+                            .field("stem", original)
+                            .representation(alias(uncertain)),
+                    ),
+                Normalization::default(),
+            )
+            .expect("aliases");
+        let program = QueryCompiler::literal_only()
+            .compile_single("コンピュータ")
+            .expect("query");
+        let profile = SearchProfile::default();
+        let mut scratch = ScoreScratch::default();
+        let score = |scratch: &mut ScoreScratch, key: &str| {
+            score_item(
+                scratch,
+                &program,
+                store
+                    .get(&crate::model::ItemId::new(source.clone(), key))
+                    .expect("item"),
+                &profile,
+            )
+            .expect("score")
+            .expect("match")
+        };
+        let certain_score = score(&mut scratch, "z-certain");
+        let uncertain_score = score(&mut scratch, "a-uncertain");
+        assert_eq!(certain_score.tier(), RankTier::ALIAS_EXACT);
+        assert_eq!(uncertain_score.tier(), RankTier::ALIAS_EXACT);
+        assert!(certain_score < uncertain_score);
+
+        let item = store
+            .get(&crate::model::ItemId::new(source, "z-certain"))
+            .expect("item");
+        let traced = trace_result(&program, item, certain_score, &profile).expect("trace");
+        assert_eq!(traced.evidence[0].quality(), MatchQuality::AliasExact);
+        assert_eq!(
+            traced.evidence[0].representation_confidence(),
+            Some(certain)
+        );
+        assert_eq!(traced.evidence[0].provider(), Some(&identity));
+    }
+
+    #[test]
+    fn generated_reading_stays_below_verified_reading_and_is_explicit() {
+        let original = "未知語";
+        let field = FieldId::new("stem");
+        let generated_provider =
+            ProviderIdentity::new("reading-model", "fixture-1", 1).expect("provider identity");
+        let reading = |kind, provider, confidence, cost| {
+            RepresentationInput::new(
+                kind,
+                "michigo",
+                vec![OriginSpan::new(
+                    field.clone(),
+                    0,
+                    0..original.len(),
+                    0.."michigo".len(),
+                )],
+                provider,
+                confidence,
+                cost,
+            )
+        };
+        let source = SourceId::new("fixture");
+        let mut store = Store::default();
+        let epoch = store.create_source(source.clone()).expect("source");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new()
+                    .upsert(
+                        Item::new("a-generated")
+                            .field("stem", original)
+                            .representation(reading(
+                                RepresentationKind::GeneratedReadingRomaji,
+                                generated_provider.clone(),
+                                Confidence::from_percent(40).expect("confidence"),
+                                20,
+                            )),
+                    )
+                    .upsert(
+                        Item::new("z-verified")
+                            .field("stem", original)
+                            .representation(reading(
+                                RepresentationKind::ReadingRomaji,
+                                provider(),
+                                Confidence::CERTAIN,
+                                0,
+                            )),
+                    ),
+                Normalization::default(),
+            )
+            .expect("readings");
+        let program = QueryCompiler::literal_only()
+            .compile_single("michigo")
+            .expect("query");
+        let profile = SearchProfile::default();
+        let mut scratch = ScoreScratch::default();
+        let score = |scratch: &mut ScoreScratch, key: &str| {
+            score_item(
+                scratch,
+                &program,
+                store
+                    .get(&crate::model::ItemId::new(source.clone(), key))
+                    .expect("item"),
+                &profile,
+            )
+            .expect("score")
+            .expect("match")
+        };
+        let generated_score = score(&mut scratch, "a-generated");
+        let verified_score = score(&mut scratch, "z-verified");
+        assert_eq!(generated_score.tier(), RankTier::GENERAL);
+        assert_eq!(verified_score.tier(), RankTier::READING_EXACT);
+        assert!(verified_score < generated_score);
+
+        let generated = store
+            .get(&crate::model::ItemId::new(source, "a-generated"))
+            .expect("item");
+        let traced = trace_result(&program, generated, generated_score, &profile).expect("trace");
+        assert_eq!(traced.evidence[0].quality(), MatchQuality::GeneratedReading);
+        assert_eq!(
+            traced.evidence[0].representation_kind(),
+            Some(RepresentationKind::GeneratedReadingRomaji)
+        );
+        assert_eq!(
+            traced.evidence[0].representation_confidence(),
+            Some(Confidence::from_percent(40).expect("confidence"))
+        );
+        assert_eq!(traced.evidence[0].provider(), Some(&generated_provider));
+        assert!(
+            traced.evidence[0]
+                .reasons()
+                .contains(&TransformationReason::GeneratedReading)
+        );
+        assert!(traced.evidence[0].typo_steps().is_empty());
+    }
+
+    #[test]
     fn short_and_protected_terms_never_receive_typo_steps() {
         let original = "消化器内科";
         let source = SourceId::new("fixture");
@@ -1926,7 +2358,7 @@ mod tests {
         let score = score_item(&mut ScoreScratch::default(), &program, item, &profile)
             .expect("score")
             .expect("prefix match");
-        assert_eq!(score.tier(), RankTier::GENERAL);
+        assert_eq!(score.tier(), RankTier::PREFIX);
         assert_eq!(score.cost(), profile.costs().prefix_interpretation);
         let traced = trace_result(&program, item, score, &profile).expect("trace");
         assert_eq!(traced.evidence[0].quality(), MatchQuality::Prefix);

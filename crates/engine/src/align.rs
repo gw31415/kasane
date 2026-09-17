@@ -208,6 +208,7 @@ pub(crate) struct AlignmentSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AlignmentQuality {
     Exact,
+    Boundary,
     Prefix,
     Contiguous,
     Subsequence,
@@ -495,6 +496,8 @@ fn mark_quality(candidate: &PreparedText, mark: MatchMark) -> AlignmentQuality {
         AlignmentQuality::Exact
     } else if mark.first == 0 && mark.contiguous {
         AlignmentQuality::Prefix
+    } else if mark.contiguous && candidate.chars[mark.first].boundary != Boundary::None {
+        AlignmentQuality::Boundary
     } else if mark.contiguous {
         AlignmentQuality::Contiguous
     } else {
@@ -513,7 +516,11 @@ fn positions_quality(candidate: &PreparedText, positions: &[usize]) -> Alignment
         .windows(2)
         .all(|window| window[1] == window[0] + 1)
     {
-        AlignmentQuality::Contiguous
+        if candidate.chars[positions[0]].boundary != Boundary::None {
+            AlignmentQuality::Boundary
+        } else {
+            AlignmentQuality::Contiguous
+        }
     } else {
         AlignmentQuality::Subsequence
     }
@@ -578,6 +585,8 @@ where
             AlignmentQuality::Exact
         } else if start == 0 {
             AlignmentQuality::Prefix
+        } else if candidate.chars[start].boundary != Boundary::None {
+            AlignmentQuality::Boundary
         } else {
             AlignmentQuality::Contiguous
         };

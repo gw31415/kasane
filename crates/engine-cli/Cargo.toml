@@ -48,3 +48,7 @@ harness = false
 [[bench]]
 name = "walk_schedule"
 harness = false
+
+[[bench]]
+name = "reading_score_sensitivity"
+harness = false

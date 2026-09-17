@@ -37,6 +37,97 @@ const DEFAULT_CACHE_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_PARENT_CACHE_ENTRIES: usize = 256;
 const DEFAULT_PARENT_CACHE_PAYLOAD_BYTES: usize = 512 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadingScore {
+    pub confidence_percent: u8,
+    pub cost: u32,
+}
+
+impl ReadingScore {
+    pub const fn new(confidence_percent: u8, cost: u32) -> Self {
+        Self {
+            confidence_percent,
+            cost,
+        }
+    }
+}
+
+/// Uncalibrated provider weights kept in one versioned profile so benchmarks
+/// can sweep them without changing tokenization or reading generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadingScoreProfile {
+    pub full_kana: ReadingScore,
+    pub full_romaji: ReadingScore,
+    pub full_mixed: ReadingScore,
+    pub token_kana: ReadingScore,
+    pub token_romaji: ReadingScore,
+    pub mixed_romaji: ReadingScore,
+}
+
+impl ReadingScoreProfile {
+    #[allow(dead_code)] // Used by tests and score-sensitivity benchmarks.
+    pub const fn uniform(confidence_percent: u8, cost: u32) -> Self {
+        let score = ReadingScore::new(confidence_percent, cost);
+        Self {
+            full_kana: score,
+            full_romaji: score,
+            full_mixed: score,
+            token_kana: score,
+            token_romaji: score,
+            mixed_romaji: score,
+        }
+    }
+
+    fn version_suffix(self) -> String {
+        format!(
+            "fk{}-{}-fr{}-{}-fm{}-{}-tk{}-{}-tr{}-{}-mr{}-{}",
+            self.full_kana.confidence_percent,
+            self.full_kana.cost,
+            self.full_romaji.confidence_percent,
+            self.full_romaji.cost,
+            self.full_mixed.confidence_percent,
+            self.full_mixed.cost,
+            self.token_kana.confidence_percent,
+            self.token_kana.cost,
+            self.token_romaji.confidence_percent,
+            self.token_romaji.cost,
+            self.mixed_romaji.confidence_percent,
+            self.mixed_romaji.cost,
+        )
+    }
+
+    fn validate(self) -> Result<Self, String> {
+        for (name, score) in [
+            ("full_kana", self.full_kana),
+            ("full_romaji", self.full_romaji),
+            ("full_mixed", self.full_mixed),
+            ("token_kana", self.token_kana),
+            ("token_romaji", self.token_romaji),
+            ("mixed_romaji", self.mixed_romaji),
+        ] {
+            if score.confidence_percent > 100 {
+                return Err(format!(
+                    "reading score {name} confidence must be between 0 and 100 percent"
+                ));
+            }
+        }
+        Ok(self)
+    }
+}
+
+impl Default for ReadingScoreProfile {
+    fn default() -> Self {
+        Self {
+            full_kana: ReadingScore::new(90, 180),
+            full_romaji: ReadingScore::new(87, 250),
+            full_mixed: ReadingScore::new(80, 320),
+            token_kana: ReadingScore::new(88, 230),
+            token_romaji: ReadingScore::new(84, 270),
+            mixed_romaji: ReadingScore::new(76, 340),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReadingSelectionDiagnostics {
     pub long_field_values: usize,
@@ -182,6 +273,7 @@ impl StemCache {
 
 pub struct JapaneseReadingProvider {
     identity: ProviderIdentity,
+    scores: ReadingScoreProfile,
     worker: Mutex<SegmentWorker>,
     cache: Mutex<StemCache>,
     parent_cache: Mutex<StemCache>,
@@ -193,8 +285,30 @@ impl JapaneseReadingProvider {
         Self::with_cache_limits(DEFAULT_CACHE_ENTRIES, DEFAULT_CACHE_PAYLOAD_BYTES)
     }
 
+    #[allow(dead_code)] // Used by score-sensitivity benchmarks and tests.
+    pub fn with_score_profile(scores: ReadingScoreProfile) -> Result<Self, String> {
+        Self::with_cache_limits_and_score_profile(
+            DEFAULT_CACHE_ENTRIES,
+            DEFAULT_CACHE_PAYLOAD_BYTES,
+            scores,
+        )
+    }
+
     /// Use zero limits to compare the uncached provider on the same workload.
     pub fn with_cache_limits(max_entries: usize, max_payload_bytes: usize) -> Result<Self, String> {
+        Self::with_cache_limits_and_score_profile(
+            max_entries,
+            max_payload_bytes,
+            ReadingScoreProfile::default(),
+        )
+    }
+
+    fn with_cache_limits_and_score_profile(
+        max_entries: usize,
+        max_payload_bytes: usize,
+        scores: ReadingScoreProfile,
+    ) -> Result<Self, String> {
+        let scores = scores.validate()?;
         let dictionary = load_dictionary("embedded://ipadic")
             .map_err(|error| format!("cannot load embedded IPADIC: {error}"))?;
         let segmenter = Segmenter::new(Mode::Normal, dictionary, None)
@@ -203,14 +317,16 @@ impl JapaneseReadingProvider {
         let identity = ProviderIdentity::new(
             "lindera-ipadic-file-fields",
             format!(
-                "lindera-{}-{DICTIONARY_VERSION}-{READING_RULES_VERSION}",
-                lindera::get_version()
+                "lindera-{}-{DICTIONARY_VERSION}-{READING_RULES_VERSION}-{}",
+                lindera::get_version(),
+                scores.version_suffix(),
             ),
             1,
         )
         .map_err(|error| format!("invalid reading provider identity: {error}"))?;
         Ok(Self {
             identity,
+            scores,
             worker: Mutex::new(segmenter.into_worker()),
             cache: Mutex::new(StemCache::new(max_entries, max_payload_bytes)),
             parent_cache: Mutex::new(StemCache::new(
@@ -341,6 +457,10 @@ impl RepresentationProvider for JapaneseReadingProvider {
         &self.identity
     }
 
+    fn supports_field(&self, field: &kasane_engine::FieldId) -> bool {
+        matches!(field.as_str(), STEM_FIELD | NAME_FIELD | PARENT_FIELD)
+    }
+
     fn representations(
         &self,
         candidate: CandidateText<'_>,
@@ -432,24 +552,24 @@ impl JapaneseReadingProvider {
         }
 
         let full_path = if all_readable {
-            Some((RepresentationKind::ReadingKana, 90, 180))
+            Some((RepresentationKind::ReadingKana, self.scores.full_kana))
         } else if unknown_han {
-            Some((RepresentationKind::ReadingMixed, 80, 320))
+            Some((RepresentationKind::ReadingMixed, self.scores.full_mixed))
         } else {
             None
         };
         if all_covered
             && known_han_tokens > 0
             && full_text != stem
-            && let Some((kind, confidence, cost)) = full_path
+            && let Some((kind, score)) = full_path
         {
             let full = RepresentationInput::new(
                 kind,
                 full_text.clone(),
                 full_origins.clone(),
                 self.identity.clone(),
-                Confidence::from_percent(confidence)?,
-                cost,
+                Confidence::from_percent(score.confidence_percent)?,
+                score.cost,
             );
             if full
                 .validate(candidate, RepresentationLimits::default())
@@ -464,8 +584,8 @@ impl JapaneseReadingProvider {
                             spelling.text(),
                             roman_origins(&full_origins, spelling.spans()),
                             self.identity.clone(),
-                            Confidence::from_percent(87)?,
-                            250,
+                            Confidence::from_percent(self.scores.full_romaji.confidence_percent)?,
+                            self.scores.full_romaji.cost,
                         );
                         if roman
                             .validate(candidate, RepresentationLimits::default())
@@ -482,6 +602,7 @@ impl JapaneseReadingProvider {
                             pieces,
                             &templates,
                             &self.identity,
+                            self.scores.mixed_romaji,
                         )?;
                     }
                 } else if unknown_han {
@@ -491,6 +612,7 @@ impl JapaneseReadingProvider {
                         pieces,
                         &analysis.mixed_roman,
                         &self.identity,
+                        self.scores.mixed_romaji,
                     )?;
                 }
             }
@@ -524,8 +646,8 @@ impl JapaneseReadingProvider {
                     0..reading.len(),
                 )],
                 self.identity.clone(),
-                Confidence::from_percent(88)?,
-                230,
+                Confidence::from_percent(self.scores.token_kana.confidence_percent)?,
+                self.scores.token_kana.cost,
             );
             if token_representation
                 .validate(candidate, RepresentationLimits::default())
@@ -549,8 +671,8 @@ impl JapaneseReadingProvider {
                             0..spelling.text().len(),
                         )],
                         self.identity.clone(),
-                        Confidence::from_percent(84)?,
-                        270,
+                        Confidence::from_percent(self.scores.token_romaji.confidence_percent)?,
+                        self.scores.token_romaji.cost,
                     );
                     if roman
                         .validate(candidate, RepresentationLimits::default())
@@ -905,6 +1027,7 @@ fn append_mixed_roman_templates(
     pieces: &[StemPiece],
     templates: &[MixedRomanTemplate],
     identity: &ProviderIdentity,
+    score: ReadingScore,
 ) -> Result<(), RepresentationError> {
     for template in templates {
         let origins = pieces
@@ -924,8 +1047,8 @@ fn append_mixed_roman_templates(
             template.text.clone(),
             origins,
             identity.clone(),
-            Confidence::from_percent(76)?,
-            340,
+            Confidence::from_percent(score.confidence_percent)?,
+            score.cost,
         );
         if roman
             .validate(candidate, RepresentationLimits::default())
@@ -1060,6 +1183,48 @@ mod tests {
         provider
             .representations(CandidateText::new(&field, 0, stem))
             .expect("reading analysis")
+    }
+
+    #[test]
+    fn reading_score_profile_makes_uncalibrated_provider_weights_explicit() {
+        let field = FieldId::new(STEM_FIELD);
+        let candidate = CandidateText::new(&field, 0, "消化器内科");
+        let default = JapaneseReadingProvider::new()
+            .expect("default provider")
+            .representations(candidate)
+            .expect("default readings");
+        let full = default
+            .iter()
+            .find(|representation| {
+                representation.kind() == RepresentationKind::ReadingKana
+                    && representation.text() == "しょうかきないか"
+            })
+            .expect("full kana reading");
+        assert_eq!(full.confidence().basis_points(), 9_000);
+        assert_eq!(full.cost(), 180);
+
+        let flat =
+            JapaneseReadingProvider::with_score_profile(ReadingScoreProfile::uniform(100, 0))
+                .expect("flat provider")
+                .representations(candidate)
+                .expect("flat readings");
+        assert!(
+            flat.iter().all(|representation| {
+                representation.confidence() == Confidence::CERTAIN && representation.cost() == 0
+            }),
+            "the sensitivity profile must control every emitted reading"
+        );
+    }
+
+    #[test]
+    fn reading_score_profile_rejects_invalid_confidence_at_construction() {
+        let error =
+            match JapaneseReadingProvider::with_score_profile(ReadingScoreProfile::uniform(101, 0))
+            {
+                Ok(_) => panic!("confidence above 100% must be rejected before candidate analysis"),
+                Err(error) => error,
+            };
+        assert!(error.contains("confidence"), "unexpected error: {error}");
     }
 
     #[test]

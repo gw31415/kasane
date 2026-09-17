@@ -17,8 +17,10 @@ use crate::store::{PreparedItem, StoreChange};
 const PRIORITY_LIMIT: usize = 512;
 const EXACT_STAGE_LIMIT: usize = 256;
 const READING_EXACT_STAGE_LIMIT: usize = 288;
+const ALIAS_EXACT_STAGE_LIMIT: usize = 304;
 const PREFIX_STAGE_LIMIT: usize = 320;
 const READING_PREFIX_STAGE_LIMIT: usize = 352;
+const ALIAS_PREFIX_STAGE_LIMIT: usize = 368;
 const BOUNDARY_STAGE_LIMIT: usize = 384;
 const CONSONANT_STAGE_LIMIT: usize = 416;
 const CHARACTER_STAGE_LIMIT: usize = 448;
@@ -41,6 +43,7 @@ pub(crate) struct CandidateIndex {
     normalized_stems: BTreeMap<String, BTreeSet<u32>>,
     reading_kana: BTreeMap<String, BTreeSet<u32>>,
     reading_romaji: BTreeMap<String, BTreeSet<u32>>,
+    aliases: BTreeMap<String, BTreeSet<WeightedSlot>>,
     boundary_signatures: BTreeMap<String, BTreeSet<u32>>,
     consonant_signatures: BTreeMap<String, BTreeSet<u32>>,
     bigrams: BTreeMap<[char; 2], BTreeSet<u32>>,
@@ -56,10 +59,17 @@ struct IndexedEntry {
     normalized_stems: BTreeSet<String>,
     reading_kana: BTreeSet<String>,
     reading_romaji: BTreeSet<String>,
+    aliases: BTreeSet<(String, u32)>,
     boundary_signatures: BTreeSet<String>,
     consonant_signatures: BTreeSet<String>,
     bigrams: BTreeSet<[char; 2]>,
     trigrams: BTreeSet<[char; 3]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct WeightedSlot {
+    cost: u32,
+    slot: u32,
 }
 
 pub(crate) struct PrioritySelection {
@@ -103,12 +113,20 @@ impl CandidateIndex {
                 memory.index_tracking_payload_bytes += keys.len() * std::mem::size_of::<String>();
                 memory.index_key_capacity_bytes += keys.iter().map(String::capacity).sum::<usize>();
             }
+            memory.index_tracking_payload_bytes +=
+                entry.aliases.len() * std::mem::size_of::<(String, u32)>();
+            memory.index_key_capacity_bytes += entry
+                .aliases
+                .iter()
+                .map(|(alias, _)| alias.capacity())
+                .sum::<usize>();
         }
         add_posting_memory(&self.characters, memory, |_| 0);
         add_posting_memory(&self.original_stems, memory, String::capacity);
         add_posting_memory(&self.normalized_stems, memory, String::capacity);
         add_posting_memory(&self.reading_kana, memory, String::capacity);
         add_posting_memory(&self.reading_romaji, memory, String::capacity);
+        add_weighted_posting_memory(&self.aliases, memory);
         add_posting_memory(&self.boundary_signatures, memory, String::capacity);
         add_posting_memory(&self.consonant_signatures, memory, String::capacity);
         add_posting_memory(&self.bigrams, memory, |_| 0);
@@ -214,6 +232,17 @@ impl CandidateIndex {
                 }
             }
         }
+        for term in program.terms() {
+            if let Some(ids) = self.aliases.get(term.normalized.as_ref()) {
+                append_weighted(
+                    ids,
+                    &self.slots,
+                    &mut selected,
+                    &mut seen,
+                    ALIAS_EXACT_STAGE_LIMIT,
+                );
+            }
+        }
 
         // Prefixes are useful while the user is still typing. A BTreeMap
         // range visits only stems near the query prefix. One-character input
@@ -260,6 +289,18 @@ impl CandidateIndex {
                         READING_PREFIX_STAGE_LIMIT,
                     );
                 }
+            }
+        }
+        for term in program.terms() {
+            if term.normalized.chars().count() >= 2 {
+                append_weighted_prefix(
+                    &self.aliases,
+                    term.normalized.as_ref(),
+                    &self.slots,
+                    &mut selected,
+                    &mut seen,
+                    ALIAS_PREFIX_STAGE_LIMIT,
+                );
             }
         }
 
@@ -401,6 +442,7 @@ impl CandidateIndex {
             normalized_stems: BTreeSet::new(),
             reading_kana: BTreeSet::new(),
             reading_romaji: BTreeSet::new(),
+            aliases: BTreeSet::new(),
             boundary_signatures: BTreeSet::new(),
             consonant_signatures: BTreeSet::new(),
             bigrams: BTreeSet::new(),
@@ -462,6 +504,16 @@ impl CandidateIndex {
             }
         }
         for representation in &item.representations {
+            if matches!(
+                representation.kind,
+                RepresentationKind::GeneratedReadingKana
+                    | RepresentationKind::GeneratedReadingRomaji
+            ) {
+                // Generated readings are hypotheses. They remain available to
+                // the complete scan but must not gain early publication from
+                // any representation-derived posting.
+                continue;
+            }
             extend_characters(
                 &mut entry.characters,
                 representation.text.chars.iter().map(|prepared| prepared.ch),
@@ -492,6 +544,17 @@ impl CandidateIndex {
                     }
                     entry.reading_romaji.insert(text);
                 }
+            } else if representation.kind == RepresentationKind::Alias {
+                let text: String = representation
+                    .text
+                    .chars
+                    .iter()
+                    .map(|prepared| prepared.ch)
+                    .collect();
+                let cost = representation
+                    .cost
+                    .saturating_add(representation.confidence.ranking_penalty());
+                entry.aliases.insert((text, cost));
             }
         }
         for &ch in &entry.characters {
@@ -520,6 +583,12 @@ impl CandidateIndex {
                 .entry(reading.clone())
                 .or_default()
                 .insert(slot);
+        }
+        for (alias, cost) in &entry.aliases {
+            self.aliases
+                .entry(alias.clone())
+                .or_default()
+                .insert(WeightedSlot { cost: *cost, slot });
         }
         for signature in &entry.boundary_signatures {
             self.boundary_signatures
@@ -563,6 +632,16 @@ impl CandidateIndex {
         for reading in entry.reading_romaji {
             remove_posting(&mut self.reading_romaji, &reading, entry.slot);
         }
+        for (alias, cost) in entry.aliases {
+            remove_weighted_posting(
+                &mut self.aliases,
+                &alias,
+                WeightedSlot {
+                    cost,
+                    slot: entry.slot,
+                },
+            );
+        }
         for signature in entry.boundary_signatures {
             remove_posting(&mut self.boundary_signatures, &signature, entry.slot);
         }
@@ -592,6 +671,19 @@ fn add_posting_memory<K: Ord>(
         .sum::<usize>();
 }
 
+fn add_weighted_posting_memory(
+    postings: &BTreeMap<String, BTreeSet<WeightedSlot>>,
+    memory: &mut MemoryDiagnostics,
+) {
+    memory.index_tracking_payload_bytes +=
+        postings.len() * std::mem::size_of::<(String, BTreeSet<WeightedSlot>)>();
+    memory.index_key_capacity_bytes += postings.keys().map(String::capacity).sum::<usize>();
+    memory.index_posting_payload_bytes += postings
+        .values()
+        .map(|ids| ids.len() * std::mem::size_of::<WeightedSlot>())
+        .sum::<usize>();
+}
+
 fn append(
     ids: &BTreeSet<u32>,
     slots: &[Option<ItemId>],
@@ -605,6 +697,25 @@ fn append(
         }
         if seen.insert(slot)
             && let Some(id) = slots[slot as usize].as_ref()
+        {
+            selected.push(id.clone());
+        }
+    }
+}
+
+fn append_weighted(
+    ids: &BTreeSet<WeightedSlot>,
+    slots: &[Option<ItemId>],
+    selected: &mut Vec<ItemId>,
+    seen: &mut BTreeSet<u32>,
+    limit: usize,
+) {
+    for posting in ids {
+        if selected.len() == limit {
+            break;
+        }
+        if seen.insert(posting.slot)
+            && let Some(id) = slots[posting.slot as usize].as_ref()
         {
             selected.push(id.clone());
         }
@@ -639,6 +750,48 @@ fn append_prefix(
     }
 }
 
+fn append_weighted_prefix(
+    postings: &BTreeMap<String, BTreeSet<WeightedSlot>>,
+    prefix: &str,
+    slots: &[Option<ItemId>],
+    selected: &mut Vec<ItemId>,
+    seen: &mut BTreeSet<u32>,
+    limit: usize,
+) {
+    if prefix.is_empty() || selected.len() == limit {
+        return;
+    }
+    let remaining = limit - selected.len();
+    let mut best_by_slot = BTreeMap::<u32, u32>::new();
+    for (key, ids) in postings.range(prefix.to_owned()..) {
+        if !key.starts_with(prefix) {
+            break;
+        }
+        for posting in ids {
+            if seen.contains(&posting.slot) {
+                continue;
+            }
+            best_by_slot
+                .entry(posting.slot)
+                .and_modify(|cost| *cost = (*cost).min(posting.cost))
+                .or_insert(posting.cost);
+            if best_by_slot.len() > remaining {
+                let worst = best_by_slot
+                    .iter()
+                    .max_by_key(|(slot, cost)| (**cost, **slot))
+                    .map(|(slot, _)| *slot)
+                    .expect("overflowing bounded alias set has a worst member");
+                best_by_slot.remove(&worst);
+            }
+        }
+    }
+    let best = best_by_slot
+        .into_iter()
+        .map(|(slot, cost)| WeightedSlot { cost, slot })
+        .collect::<BTreeSet<_>>();
+    append_weighted(&best, slots, selected, seen, limit);
+}
+
 fn consonant_key(text: &str) -> Option<String> {
     if text.len() > MAX_CONSONANT_SOURCE_BYTES
         || !text.bytes().all(|byte| byte.is_ascii_lowercase())
@@ -656,6 +809,19 @@ fn consonant_key(text: &str) -> Option<String> {
 fn remove_posting<K: Ord>(postings: &mut BTreeMap<K, BTreeSet<u32>>, key: &K, slot: u32) {
     if let Some(ids) = postings.get_mut(key) {
         ids.remove(&slot);
+        if ids.is_empty() {
+            postings.remove(key);
+        }
+    }
+}
+
+fn remove_weighted_posting(
+    postings: &mut BTreeMap<String, BTreeSet<WeightedSlot>>,
+    key: &str,
+    posting: WeightedSlot,
+) {
+    if let Some(ids) = postings.get_mut(key) {
+        ids.remove(&posting);
         if ids.is_empty() {
             postings.remove(key);
         }
@@ -1055,6 +1221,153 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(english_priority.contains(&"english-exact".to_owned()));
         assert!(!english_priority.contains(&"english-reading-decoy".to_owned()));
+    }
+
+    #[test]
+    fn alias_priority_index_is_item_scoped_and_confidence_ordered() {
+        let field = FieldId::new("stem");
+        let provider =
+            ProviderIdentity::new("curated-alias", "fixture-1", 1).expect("provider identity");
+        let alias = |source: &str, confidence| {
+            RepresentationInput::new(
+                RepresentationKind::Alias,
+                "コンピュータ",
+                vec![OriginSpan::new(
+                    field.clone(),
+                    0,
+                    0..source.len(),
+                    0.."コンピュータ".len(),
+                )],
+                provider.clone(),
+                confidence,
+                4,
+            )
+        };
+        let (_, _, _, index) = fixture([
+            Item::new("a-low")
+                .field("stem", "計算装置")
+                .representation(alias(
+                    "計算装置",
+                    Confidence::from_percent(40).expect("confidence"),
+                )),
+            Item::new("z-high")
+                .field("stem", "電子計算機")
+                .representation(alias("電子計算機", Confidence::CERTAIN)),
+            Item::new("same-name-no-alias").field("stem", "電子計算機"),
+        ]);
+        let compiler = QueryCompiler::new(StaticExpander::new());
+        for query in ["コンピュータ", "コンピュ"] {
+            let program = compiler.compile(query).expect("query");
+            let selection = index.priority_selection(&program);
+            let keys = selection
+                .ids
+                .iter()
+                .take(selection.publish_len)
+                .filter_map(ItemId::key_utf8)
+                .collect::<Vec<_>>();
+            assert_eq!(keys, ["z-high", "a-low"]);
+            assert!(!keys.contains(&"same-name-no-alias"));
+        }
+    }
+
+    #[test]
+    fn alias_prefix_budget_counts_candidate_ids_instead_of_alias_paths() {
+        let slots = vec![
+            Some(ItemId::new(SourceId::new("fixture"), "shared")),
+            Some(ItemId::new(SourceId::new("fixture"), "second")),
+            Some(ItemId::new(SourceId::new("fixture"), "third")),
+        ];
+        let mut postings = BTreeMap::new();
+        postings.insert(
+            "alias-a".to_owned(),
+            [
+                WeightedSlot { cost: 1, slot: 0 },
+                WeightedSlot { cost: 3, slot: 1 },
+            ]
+            .into_iter()
+            .collect(),
+        );
+        postings.insert(
+            "alias-b".to_owned(),
+            [
+                WeightedSlot { cost: 2, slot: 0 },
+                WeightedSlot { cost: 4, slot: 2 },
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let mut selected = Vec::new();
+        let mut seen = BTreeSet::new();
+        append_weighted_prefix(&postings, "alias-", &slots, &mut selected, &mut seen, 2);
+        assert_eq!(
+            selected
+                .iter()
+                .filter_map(ItemId::key_utf8)
+                .collect::<Vec<_>>(),
+            ["shared", "second"]
+        );
+    }
+
+    #[test]
+    fn alias_update_and_delete_remove_stale_weighted_postings() {
+        let mut store = Store::default();
+        let source = SourceId::new("files");
+        let epoch = store.create_source(source.clone()).expect("source");
+        let mut index = CandidateIndex::new();
+        let provider =
+            ProviderIdentity::new("curated-alias", "fixture-1", 1).expect("provider identity");
+        let alias = |text: &str| {
+            RepresentationInput::new(
+                RepresentationKind::Alias,
+                text,
+                vec![OriginSpan::new(
+                    FieldId::new("stem"),
+                    0,
+                    0.."original".len(),
+                    0..text.len(),
+                )],
+                provider.clone(),
+                Confidence::CERTAIN,
+                2,
+            )
+        };
+        let apply = |store: &mut Store, batch| {
+            store
+                .apply_batch(&source, epoch, None, batch, Normalization::default())
+                .expect("batch")
+        };
+        let compiler = QueryCompiler::new(StaticExpander::new());
+        let old_query = compiler.compile("zzzzzz").expect("old query");
+        let new_query = compiler.compile("yyyyyy").expect("new query");
+
+        let inserted = apply(
+            &mut store,
+            Batch::new().upsert(
+                Item::new("a")
+                    .field("stem", "original")
+                    .representation(alias("zzzzzz")),
+            ),
+        );
+        index.apply_change(&inserted);
+        assert_eq!(candidate_recall_at(&index, &old_query, &["a"], 20), (1, 1));
+
+        let updated = apply(
+            &mut store,
+            Batch::new().upsert(
+                Item::new("a")
+                    .field("stem", "original")
+                    .representation(alias("yyyyyy")),
+            ),
+        );
+        index.apply_change(&updated);
+        assert!(index.priority_ids(&old_query).is_empty());
+        assert!(!index.aliases.contains_key("zzzzzz"));
+        assert_eq!(candidate_recall_at(&index, &new_query, &["a"], 20), (1, 1));
+
+        let deleted = apply(&mut store, Batch::new().remove("a"));
+        index.apply_change(&deleted);
+        assert!(index.priority_ids(&new_query).is_empty());
+        assert!(!index.aliases.contains_key("yyyyyy"));
     }
 
     #[test]

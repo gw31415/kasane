@@ -2335,10 +2335,10 @@ impl Coordinator {
                     .representations
                     .iter()
                     .all(|entry| entry.provider() == provider)
-                || !self
-                    .store
-                    .get(&update.id)
-                    .is_some_and(|item| item.revision == update.revision)
+                || match self.store.get(&update.id) {
+                    Some(item) => item.revision != update.revision,
+                    None => true,
+                }
                 || !seen.insert(update.id.clone())
             {
                 continue;

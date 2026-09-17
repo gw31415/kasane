@@ -18,10 +18,11 @@ use std::time::{Duration, Instant};
 use kasane_engine::{
     Batch, CandidateText, Coverage, DictionarySegmentation, Engine, EngineConfig,
     EnrichmentCancellation, EnrichmentOutcome, EnrichmentQueue, Expansion, ExpansionError, Item,
-    ItemId, ItemRevision, JapaneseExpander, PendingQuery, ProducerEpoch, ProviderIdentity,
-    QueryRevision, RepresentationError, RepresentationInput, RepresentationProvider,
-    RepresentationState, RomanKanaExpander, RustMigemo, SearchProfile, SearchResult, Snapshot,
-    Source, SourceId, SourceState, TypoConfig, TypoExpanding,
+    ItemId, ItemRevision, JapaneseExpander, MatchQuality, PendingQuery, ProducerEpoch,
+    ProviderIdentity, QueryRevision, RepresentationError, RepresentationInput, RepresentationKind,
+    RepresentationProvider, RepresentationState, RomanKanaExpander, RustMigemo, SearchProfile,
+    SearchResult, Snapshot, Source, SourceId, SourceState, TransformationReason, TypoConfig,
+    TypoExpanding,
 };
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
@@ -41,13 +42,18 @@ const MIN_MIGEMO_TERM_SCALARS: usize = 3;
 const SOURCE_ID: &str = "files";
 const STEM_FIELD: &str = "stem";
 const NAME_FIELD: &str = "name";
+const EXTENSION_FIELD: &str = "extension";
 const PARENT_FIELD: &str = "parent";
 const PATH_FIELD: &str = "path";
+const COMPOUND_EXTENSIONS: &[&str] = &[
+    "tar.br", "tar.bz2", "tar.gz", "tar.lz", "tar.lz4", "tar.lzma", "tar.xz", "tar.zst",
+];
 const PENDING_QUERY_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const READING_TICKET_BATCH_INTERVAL: Duration = Duration::from_millis(8);
 const REPAINT_COALESCE_INTERVAL: Duration = Duration::from_millis(2);
 const REPAINT_MESSAGE: &str = "\x1b[A\n";
 const MATCH_STYLE: &str = "\x1b[1;33m";
+const DIM_STYLE: &str = "\x1b[2m";
 const RESET_STYLE: &str = "\x1b[0m";
 
 mod diagnostics;
@@ -145,6 +151,7 @@ fn cli_engine_config() -> EngineConfig {
         profile: SearchProfile::default()
             .field_cost(STEM_FIELD, 0)
             .field_cost(NAME_FIELD, 2)
+            .field_cost(EXTENSION_FIELD, 4)
             .field_cost(PARENT_FIELD, 6)
             .field_cost(PATH_FIELD, 8)
             .protect_original_exact(STEM_FIELD)
@@ -176,7 +183,10 @@ fn run_editor(engine: &Engine, root: PathBuf) -> Result<RunOutcome, String> {
             .watch_candidate_timing(Some(&target_id))
             .map_err(|error| format!("cannot watch trace target: {error}"))?;
     }
-    let shared = Arc::new(Shared::new_with_trace(trace.clone()));
+    let shared = Arc::new(Shared::new_with_options(
+        trace.clone(),
+        env::var_os("KASANE_CLI_MATCH_DETAILS").is_some(),
+    ));
     let config = Config::builder().edit_mode(EditMode::Emacs).build();
     let mut editor = Editor::<FinderHelper, DefaultHistory>::with_config(config)
         .map_err(|error| format!("cannot initialize terminal editor: {error}"))?;
@@ -623,6 +633,10 @@ impl<P: RepresentationProvider> RepresentationProvider for SharedProvider<P> {
         self.0.identity()
     }
 
+    fn supports_field(&self, field: &kasane_engine::FieldId) -> bool {
+        self.0.supports_field(field)
+    }
+
     fn representations(
         &self,
         candidate: CandidateText<'_>,
@@ -634,6 +648,10 @@ impl<P: RepresentationProvider> RepresentationProvider for SharedProvider<P> {
 impl<P: RepresentationProvider> RepresentationProvider for TimedProvider<P> {
     fn identity(&self) -> &ProviderIdentity {
         self.inner.identity()
+    }
+
+    fn supports_field(&self, field: &kasane_engine::FieldId) -> bool {
+        self.inner.supports_field(field)
     }
 
     fn representations(
@@ -1260,14 +1278,39 @@ fn file_item(path: PathBuf) -> Item {
         .and_then(Path::file_name)
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty());
+    let extensions = file_extensions(candidate, &name);
     let mut item = Item::new(path.into_os_string())
         .field(STEM_FIELD, stem)
         .field(NAME_FIELD, name)
         .field(PATH_FIELD, display);
+    if !extensions.is_empty() {
+        item = item.field_values(EXTENSION_FIELD, extensions);
+    }
     if let Some(parent) = parent {
         item = item.field(PARENT_FIELD, parent);
     }
     item
+}
+
+fn file_extensions(path: &Path, name: &str) -> Vec<String> {
+    let Some(simple) = path
+        .extension()
+        .map(|extension| extension.to_string_lossy().into_owned())
+        .filter(|extension| !extension.is_empty())
+    else {
+        return Vec::new();
+    };
+    let mut extensions = vec![simple];
+    let lowercase = name.to_ascii_lowercase();
+    if let Some(compound) = COMPOUND_EXTENSIONS.iter().find_map(|extension| {
+        lowercase
+            .strip_suffix(extension)
+            .filter(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
+            .map(|_| name[name.len() - extension.len()..].to_owned())
+    }) {
+        extensions.push(compound);
+    }
+    extensions
 }
 
 fn fail_discovery(source: &Source, shared: &Shared, error: String) -> Result<(), String> {
@@ -1459,15 +1502,26 @@ struct Candidate {
     path: PathBuf,
     display_path: String,
     highlight_ranges: Vec<Range<usize>>,
+    match_annotation: Option<String>,
 }
 
 impl Candidate {
+    #[cfg(test)]
     fn from_result(result: &SearchResult) -> Option<Self> {
+        Self::from_result_with_details(result, false)
+    }
+
+    fn from_result_with_details(result: &SearchResult, show_details: bool) -> Option<Self> {
         let display_path = result.field_value(PATH_FIELD, 0)?.to_owned();
         Some(Self {
             key: result.item_id().key().to_owned(),
             path: PathBuf::from(result.item_id().key()),
             highlight_ranges: project_highlights(result, &display_path),
+            match_annotation: if show_details {
+                match_detail_annotation(result)
+            } else {
+                representation_match_annotation(result)
+            },
             display_path,
         })
     }
@@ -1483,7 +1537,107 @@ impl Candidate {
             end = range.end;
         }
         rendered.push_str(&escape_display_text(&self.display_path[end..]));
+        if let Some(annotation) = &self.match_annotation {
+            rendered.push(' ');
+            rendered.push_str(DIM_STYLE);
+            rendered.push_str(&escape_display_text(annotation));
+            rendered.push_str(RESET_STYLE);
+        }
         rendered
+    }
+}
+
+fn representation_match_annotation(result: &SearchResult) -> Option<String> {
+    let (label, evidence) = result.evidence().iter().find_map(|evidence| {
+        let label = match evidence.representation_kind()? {
+            RepresentationKind::Alias => "alias",
+            RepresentationKind::GeneratedReadingKana
+            | RepresentationKind::GeneratedReadingRomaji => "generated reading",
+            _ => return None,
+        };
+        Some((label, evidence))
+    })?;
+    let provider = evidence.provider()?;
+    let confidence = format_confidence(evidence.representation_confidence()?.basis_points());
+    Some(format!("[{label}: {} {confidence}]", provider.name()))
+}
+
+fn match_detail_annotation(result: &SearchResult) -> Option<String> {
+    let details = result
+        .evidence()
+        .iter()
+        .map(|evidence| {
+            let evidence_reasons = evidence.reasons();
+            let reasons = evidence_reasons
+                .iter()
+                .filter(|reason| {
+                    evidence_reasons.len() == 1 || **reason != TransformationReason::Literal
+                })
+                .map(|reason| transformation_reason_label(*reason))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut detail = format!(
+                "{}={}/{}",
+                evidence.field_id(),
+                match_quality_label(evidence.quality()),
+                reasons
+            );
+            if let (Some(provider), Some(confidence)) =
+                (evidence.provider(), evidence.representation_confidence())
+            {
+                detail.push_str(" via ");
+                detail.push_str(provider.name());
+                detail.push(' ');
+                detail.push_str(&format_confidence(confidence.basis_points()));
+            }
+            detail
+        })
+        .collect::<Vec<_>>();
+    (!details.is_empty()).then(|| format!("[match: {}]", details.join("; ")))
+}
+
+fn format_confidence(basis_points: u16) -> String {
+    if basis_points % 100 == 0 {
+        format!("{}%", basis_points / 100)
+    } else {
+        format!("{}.{:02}%", basis_points / 100, basis_points % 100)
+    }
+}
+
+fn match_quality_label(quality: MatchQuality) -> &'static str {
+    match quality {
+        MatchQuality::OriginalExact => "original exact",
+        MatchQuality::NormalizedExact => "normalized exact",
+        MatchQuality::ReadingExact => "reading exact",
+        MatchQuality::AliasExact => "alias exact",
+        MatchQuality::GeneratedReading => "generated reading",
+        MatchQuality::MixedReading => "mixed reading",
+        MatchQuality::Word => "word",
+        MatchQuality::Prefix => "prefix",
+        MatchQuality::Contiguous => "contiguous",
+        MatchQuality::Subsequence => "subsequence",
+        MatchQuality::Corrected => "corrected",
+        _ => "other",
+    }
+}
+
+fn transformation_reason_label(reason: TransformationReason) -> &'static str {
+    match reason {
+        TransformationReason::Literal => "literal",
+        TransformationReason::Kana => "kana",
+        TransformationReason::Prediction => "prediction",
+        TransformationReason::LongVowel => "long vowel",
+        TransformationReason::Sokuon => "sokuon",
+        TransformationReason::SmallKana => "small kana",
+        TransformationReason::DictionaryExact => "dictionary exact",
+        TransformationReason::DictionaryPrefix => "dictionary prefix",
+        TransformationReason::Reading => "reading",
+        TransformationReason::GeneratedReading => "generated reading",
+        TransformationReason::Alias => "alias",
+        TransformationReason::Typing => "typing",
+        TransformationReason::ConsonantAbbreviation => "consonant abbreviation",
+        TransformationReason::Typo => "typo",
+        _ => "other",
     }
 }
 
@@ -1502,11 +1656,8 @@ fn project_highlights(result: &SearchResult, display_path: &str) -> Vec<Range<us
     let mut ranges = Vec::new();
 
     for highlight in result.highlights() {
-        if highlight.value_index() != 0 {
-            continue;
-        }
         let field = highlight.field_id().as_str();
-        let Some(source) = result.field_value(field, 0) else {
+        let Some(source) = result.field_value(field, highlight.value_index()) else {
             continue;
         };
         let offset = match field {
@@ -1527,6 +1678,13 @@ fn project_highlights(result: &SearchResult, display_path: &str) -> Vec<Range<us
                         .is_some_and(|suffix| suffix.starts_with('.')) =>
             {
                 Some(file_start)
+            }
+            EXTENSION_FIELD
+                if file_name
+                    .strip_suffix(source)
+                    .is_some_and(|prefix| !prefix.is_empty() && prefix.ends_with('.')) =>
+            {
+                Some(file_start + file_name.len() - source.len())
             }
             _ => None,
         };
@@ -1692,6 +1850,7 @@ struct Shared {
     state: Mutex<SharedState>,
     wake: SearchWake,
     trace: Option<Arc<CliTrace>>,
+    show_match_details: bool,
     #[cfg(test)]
     search_loop_iterations: AtomicU64,
 }
@@ -1722,7 +1881,12 @@ impl Shared {
         Self::new_with_trace(None)
     }
 
+    #[cfg(test)]
     fn new_with_trace(trace: Option<Arc<CliTrace>>) -> Self {
+        Self::new_with_options(trace, false)
+    }
+
+    fn new_with_options(trace: Option<Arc<CliTrace>>, show_match_details: bool) -> Self {
         Self {
             state: Mutex::new(SharedState {
                 generation: 0,
@@ -1755,6 +1919,7 @@ impl Shared {
             }),
             wake: SearchWake::new(),
             trace,
+            show_match_details,
             #[cfg(test)]
             search_loop_iterations: AtomicU64::new(0),
         }
@@ -1898,7 +2063,9 @@ impl Shared {
         let candidates = snapshot
             .results()
             .iter()
-            .filter_map(Candidate::from_result)
+            .filter_map(|result| {
+                Candidate::from_result_with_details(result, self.show_match_details)
+            })
             .collect::<Vec<_>>();
         let target_rank = self.trace.as_ref().and_then(|trace| {
             candidates
@@ -2587,7 +2754,8 @@ impl ConditionalEventHandler for AcceptHandler {
 mod tests {
     use super::*;
     use kasane_engine::{
-        InterpretationKind, LiteralOnly, MatchQuality, StaticExpander, TypoOperation,
+        Confidence, InterpretationKind, LiteralOnly, MatchQuality, OriginSpan, RepresentationKind,
+        StaticExpander, TypoOperation,
     };
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -2619,6 +2787,10 @@ mod tests {
     impl RepresentationProvider for HeldReadingProvider {
         fn identity(&self) -> &ProviderIdentity {
             &self.identity
+        }
+
+        fn supports_field(&self, field: &kasane_engine::FieldId) -> bool {
+            matches!(field.as_str(), STEM_FIELD | NAME_FIELD | PARENT_FIELD)
         }
 
         fn representations(
@@ -2947,6 +3119,115 @@ mod tests {
     }
 
     #[test]
+    fn file_fields_separate_simple_and_recognized_compound_extensions() {
+        let archive = file_item(PathBuf::from("dist/archive.tar.gz"));
+        let extensions = archive
+            .fields()
+            .iter()
+            .find(|field| field.id().as_str() == EXTENSION_FIELD)
+            .expect("extension field");
+        assert_eq!(extensions.values(), ["gz", "tar.gz"]);
+
+        let hidden = file_item(PathBuf::from(".gitignore"));
+        assert_eq!(
+            hidden
+                .fields()
+                .iter()
+                .find(|field| field.id().as_str() == STEM_FIELD)
+                .expect("stem")
+                .values(),
+            [".gitignore"]
+        );
+        assert!(
+            hidden
+                .fields()
+                .iter()
+                .all(|field| field.id().as_str() != EXTENSION_FIELD)
+        );
+
+        for path in ["report.", "odd..gz"] {
+            let item = file_item(PathBuf::from(path));
+            let values = item
+                .fields()
+                .iter()
+                .find(|field| field.id().as_str() == EXTENSION_FIELD)
+                .map(|field| field.values());
+            if path == "report." {
+                assert!(values.is_none());
+            } else {
+                assert_eq!(values.expect("simple extension"), ["gz"]);
+            }
+        }
+    }
+
+    #[test]
+    fn compound_extension_and_original_boundaries_rank_and_highlight_on_the_path() {
+        let engine = Engine::new_indexed(cli_engine_config(), LiteralOnly).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        source
+            .apply_batch(
+                Batch::new()
+                    .upsert(file_item(PathBuf::from("dist/archive.tar.gz")))
+                    .upsert(file_item(PathBuf::from("dist/tar.gz-notes.txt")))
+                    .upsert(file_item(PathBuf::from("src/HTTPServer.rs")))
+                    .upsert(file_item(PathBuf::from("src/http_config.rs")))
+                    .upsert(file_item(PathBuf::from("src/module/report.txt"))),
+            )
+            .expect("files");
+        source.set_state(SourceState::Ready).expect("ready");
+
+        let complete = |query: &str| {
+            let revision = engine.set_query(query).expect("query");
+            wait_until(|| {
+                engine.latest_snapshot().is_ok_and(|snapshot| {
+                    snapshot.query_revision() == revision
+                        && snapshot.coverage() == Coverage::Complete
+                })
+            });
+            engine.latest_snapshot().expect("complete snapshot")
+        };
+
+        let extension = complete("tar.gz");
+        let result = extension.results().first().expect("compound extension");
+        assert_eq!(result.item_id().key_utf8(), Some("dist/archive.tar.gz"));
+        assert!(result.evidence().iter().any(|evidence| {
+            evidence.field_id().as_str() == EXTENSION_FIELD && evidence.value_index() == 1
+        }));
+        let candidate = Candidate::from_result(result).expect("display path");
+        assert_eq!(
+            candidate.highlight_ranges,
+            vec!["dist/archive.".len().."dist/archive.tar.gz".len()]
+        );
+
+        for (query, key) in [
+            ("server", "src/HTTPServer.rs"),
+            ("config", "src/http_config.rs"),
+        ] {
+            let snapshot = complete(query);
+            let result = snapshot
+                .results()
+                .iter()
+                .find(|result| result.item_id().key_utf8() == Some(key))
+                .expect("boundary result");
+            assert!(result.evidence().iter().any(|evidence| {
+                evidence.field_id().as_str() == STEM_FIELD
+                    && evidence.quality() == MatchQuality::Word
+            }));
+        }
+
+        let path_abbreviation = complete("smt");
+        assert!(path_abbreviation.results().iter().any(|result| {
+            result.item_id().key_utf8() == Some("src/module/report.txt")
+                && result
+                    .evidence()
+                    .iter()
+                    .any(|evidence| evidence.field_id().as_str() == PATH_FIELD)
+        }));
+
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
     fn english_identifier_typos_are_bounded_to_long_plain_stems() {
         let engine = Engine::new_indexed(cli_engine_config(), LiteralOnly).expect("engine");
         let source = engine.create_source(SOURCE_ID).expect("source");
@@ -3092,6 +3373,11 @@ mod tests {
             medical.highlights()[0].byte_range(),
             &(0.."消化器内科".len())
         );
+        assert!(
+            match_detail_annotation(medical)
+                .expect("match details")
+                .contains("consonant abbreviation")
+        );
 
         for (query, operation) in [
             ("yamadataroux", TypoOperation::Insertion),
@@ -3179,8 +3465,190 @@ mod tests {
             format!("Downloads/{MATCH_STYLE}たみっち{RESET_STYLE}.jpg")
         );
         assert_eq!(candidate.path, Path::new("Downloads/たみっち.jpg"));
+        assert_eq!(
+            Candidate::from_result_with_details(result, true)
+                .expect("detailed path")
+                .match_annotation
+                .as_deref(),
+            Some("[match: stem=reading exact/kana]")
+        );
 
         engine.shutdown().expect("engine shutdown");
+    }
+
+    #[test]
+    fn optional_match_details_disclose_dictionary_expansion() {
+        let expander =
+            StaticExpander::new().with("syokaki", "消化器", InterpretationKind::DictionaryExact);
+        let engine = Engine::new(cli_engine_config(), expander).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        source
+            .upsert(file_item(PathBuf::from("clinic/消化器.txt")))
+            .expect("file");
+        source.set_state(SourceState::Ready).expect("ready");
+
+        let revision = engine.set_query("syokaki").expect("query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        let detailed =
+            Candidate::from_result_with_details(snapshot.results().first().expect("result"), true)
+                .expect("detailed path");
+        assert_eq!(
+            detailed.match_annotation.as_deref(),
+            Some("[match: stem=reading exact/dictionary exact]")
+        );
+
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn alias_match_displays_provider_and_confidence() {
+        let engine = Engine::new_indexed(cli_engine_config(), LiteralOnly).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let original = "醫學";
+        let alias = "医学";
+        let provider =
+            ProviderIdentity::new("curated-aliases", "fixture-1", 1).expect("provider identity");
+        source
+            .upsert(
+                Item::new("old/醫學.txt")
+                    .field(STEM_FIELD, original)
+                    .field(NAME_FIELD, "醫學.txt")
+                    .field(PATH_FIELD, "old/醫學.txt")
+                    .representation(RepresentationInput::new(
+                        RepresentationKind::Alias,
+                        alias,
+                        vec![OriginSpan::new(
+                            kasane_engine::FieldId::new(STEM_FIELD),
+                            0,
+                            0..original.len(),
+                            0..alias.len(),
+                        )],
+                        provider,
+                        Confidence::from_percent(87).expect("confidence"),
+                        4,
+                    )),
+            )
+            .expect("alias candidate");
+        source.set_state(SourceState::Ready).expect("ready");
+
+        let revision = engine.set_query(alias).expect("query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        let candidate = Candidate::from_result(snapshot.results().first().expect("result"))
+            .expect("path field");
+        assert_eq!(
+            candidate.match_annotation.as_deref(),
+            Some("[alias: curated-aliases 87%]")
+        );
+        assert_eq!(
+            candidate.render_path(),
+            format!(
+                "old/{MATCH_STYLE}醫學{RESET_STYLE}.txt {DIM_STYLE}[alias: curated-aliases 87%]{RESET_STYLE}"
+            )
+        );
+        let detailed =
+            Candidate::from_result_with_details(snapshot.results().first().expect("result"), true)
+                .expect("detailed path");
+        assert_eq!(
+            detailed.match_annotation.as_deref(),
+            Some("[match: stem=alias exact/alias via curated-aliases 87%]")
+        );
+
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn optional_match_details_name_the_original_field_and_transformation() {
+        let engine = Engine::new_indexed(cli_engine_config(), LiteralOnly).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        source
+            .upsert(file_item(PathBuf::from("clinic/document.txt")))
+            .expect("file");
+        source.set_state(SourceState::Ready).expect("ready");
+
+        for (query, expected) in [
+            ("docuemnt", "[match: stem=corrected/typo]"),
+            ("clinic", "[match: parent=normalized exact/literal]"),
+        ] {
+            let revision = engine.set_query(query).expect("query");
+            wait_until(|| {
+                engine.latest_snapshot().is_ok_and(|snapshot| {
+                    snapshot.query_revision() == revision
+                        && snapshot.coverage() == Coverage::Complete
+                })
+            });
+            let snapshot = engine.latest_snapshot().expect("snapshot");
+            let detailed = Candidate::from_result_with_details(
+                snapshot.results().first().expect("result"),
+                true,
+            )
+            .expect("detailed path");
+            assert_eq!(detailed.match_annotation.as_deref(), Some(expected));
+        }
+
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn generated_reading_match_is_disclosed_as_a_hypothesis() {
+        let engine = Engine::new_indexed(cli_engine_config(), LiteralOnly).expect("engine");
+        let source = engine.create_source(SOURCE_ID).expect("source");
+        let original = "未知語";
+        let reading = "michigo";
+        let provider =
+            ProviderIdentity::new("reading-model", "fixture-1", 1).expect("provider identity");
+        source
+            .upsert(
+                Item::new("model/未知語.txt")
+                    .field(STEM_FIELD, original)
+                    .field(NAME_FIELD, "未知語.txt")
+                    .field(PATH_FIELD, "model/未知語.txt")
+                    .representation(RepresentationInput::new(
+                        RepresentationKind::GeneratedReadingRomaji,
+                        reading,
+                        vec![OriginSpan::new(
+                            kasane_engine::FieldId::new(STEM_FIELD),
+                            0,
+                            0..original.len(),
+                            0..reading.len(),
+                        )],
+                        provider,
+                        Confidence::from_percent(40).expect("confidence"),
+                        20,
+                    )),
+            )
+            .expect("generated candidate");
+        source.set_state(SourceState::Ready).expect("ready");
+
+        let revision = engine.set_query(reading).expect("query");
+        wait_until(|| {
+            engine.latest_snapshot().is_ok_and(|snapshot| {
+                snapshot.query_revision() == revision && snapshot.coverage() == Coverage::Complete
+            })
+        });
+        let snapshot = engine.latest_snapshot().expect("snapshot");
+        let candidate = Candidate::from_result(snapshot.results().first().expect("result"))
+            .expect("path field");
+        assert_eq!(
+            candidate.match_annotation.as_deref(),
+            Some("[generated reading: reading-model 40%]")
+        );
+        assert!(
+            candidate
+                .render_path()
+                .contains("\x1b[2m[generated reading: reading-model 40%]\x1b[0m")
+        );
+
+        engine.shutdown().expect("shutdown");
     }
 
     #[test]
@@ -3680,7 +4148,7 @@ mod tests {
         assert_eq!(reading.outcomes.unknown, 1);
         assert_eq!(reading.outcomes.ineligible, 1);
         assert_eq!(reading.status, ReadingStatus::Ready);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 3);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 2);
         engine.shutdown().expect("shutdown");
     }
 
@@ -3835,10 +4303,11 @@ mod tests {
         *lock.lock().expect("release gate lock") = true;
         signal.notify_all();
         reading_worker.join().expect("reading task");
-        // The engine invokes the provider for stem, name and path on each job.
+        // The provider opts into stem and name for these root-level files;
+        // path and extension never enter the reading analyzer.
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::Acquire),
-            3 * FILE_COUNT
+            2 * FILE_COUNT
         );
         assert_eq!(shared.lock().reading.unadmitted, 0);
         assert!(matches!(shared.lock().reading.status, ReadingStatus::Ready));
@@ -4684,12 +5153,14 @@ mod tests {
                     path: PathBuf::from("alpha"),
                     display_path: "alpha".to_owned(),
                     highlight_ranges: Vec::new(),
+                    match_annotation: None,
                 },
                 Candidate {
                     key: OsString::from("b"),
                     path: PathBuf::from("beta"),
                     display_path: "beta".to_owned(),
                     highlight_ranges: Vec::new(),
+                    match_annotation: None,
                 },
             ];
             state.view.status = SearchStatus::Complete;
@@ -4855,12 +5326,14 @@ mod tests {
                     path: PathBuf::from("a.rs"),
                     display_path: "a.rs".to_owned(),
                     highlight_ranges: Vec::new(),
+                    match_annotation: None,
                 },
                 Candidate {
                     key: OsString::from("bar.rs"),
                     path: PathBuf::from("bar.rs"),
                     display_path: "bar.rs".to_owned(),
                     highlight_ranges: Vec::new(),
+                    match_annotation: None,
                 },
             ];
             state.view.selected = 1;

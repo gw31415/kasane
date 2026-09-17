@@ -29,21 +29,22 @@ pub use japanese::{
     StaticExpander,
 };
 pub use model::{
-    AlignmentCosts, ApplyAck, Batch, Coverage, EngineConfig, FeatureCosts, FieldId, FieldInput,
-    Highlight, InterpretationKind, Item, ItemId, ItemRevision, Limitation, MatchEvidence,
-    MatchQuality, MemoryDiagnostics, Mutation, Normalization, ProducerEpoch, QueryRevision,
-    RankTier, ReplaceMode, RepresentationState, Score, SearchDiagnostics, SearchProfile,
-    SearchResult, SessionId, Snapshot, SnapshotSequence, SourceId, SourceState, StoreLimits,
-    StoreRevision, TransformationReason, VersionStamp,
+    AlignmentCosts, AndAggregation, ApplyAck, Batch, Coverage, EngineConfig, FeatureCosts, FieldId,
+    FieldInput, Highlight, InterpretationKind, Item, ItemId, ItemRevision, Limitation,
+    MatchEvidence, MatchQuality, MemoryDiagnostics, Mutation, Normalization, ProducerEpoch,
+    QueryRevision, RankTier, ReplaceMode, RepresentationState, Score, SearchDiagnostics,
+    SearchProfile, SearchResult, SessionId, Snapshot, SnapshotSequence, SourceId, SourceState,
+    StoreLimits, StoreRevision, TransformationReason, VersionStamp,
 };
 pub use query::{
     CompileError, QueryCompiler, QueryInputState, QueryLimits, QueryPlan, QueryProgram, QueryTerm,
     TermMatch,
 };
 pub use representation::{
-    CandidateText, Confidence, ManualRepresentationProvider, OriginSpan, ProviderIdentity,
-    RepresentationError, RepresentationInput, RepresentationKind, RepresentationLimits,
-    RepresentationProvider, validate_representation,
+    CandidateText, Confidence, MAX_GENERATED_READING_CONFIDENCE_BASIS_POINTS,
+    ManualRepresentationProvider, OriginSpan, ProviderIdentity, RepresentationError,
+    RepresentationInput, RepresentationKind, RepresentationLimits, RepresentationProvider,
+    validate_representation,
 };
 pub use romaji::{
     RomajiConversionSpan, RomajiIncrementalDiagnostics, RomajiTable, RomajiTableBuilder,

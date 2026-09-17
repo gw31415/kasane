@@ -301,6 +301,27 @@ pub struct SearchProfile {
     default_field_cost: u32,
     costs: AlignmentCosts,
     romaji_typo: Option<crate::typo::TypoConfig>,
+    and_aggregation: AndAggregation,
+}
+
+/// How independently matched AND terms contribute to one candidate score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AndAggregation {
+    /// Historical behavior: sum term costs and keep every multi-term result in
+    /// the general tier.
+    Sum,
+    /// Use the weakest term tier and charge once for every additional original
+    /// field value needed to satisfy the query.
+    WorstTier { value_switch_cost: u32 },
+}
+
+impl Default for AndAggregation {
+    fn default() -> Self {
+        Self::WorstTier {
+            value_switch_cost: 12,
+        }
+    }
 }
 
 impl SearchProfile {
@@ -324,6 +345,12 @@ impl SearchProfile {
     #[must_use]
     pub const fn alignment_costs(mut self, costs: AlignmentCosts) -> Self {
         self.costs = costs;
+        self
+    }
+
+    #[must_use]
+    pub const fn and_aggregation(mut self, aggregation: AndAggregation) -> Self {
+        self.and_aggregation = aggregation;
         self
     }
 
@@ -394,6 +421,10 @@ impl SearchProfile {
 
     pub(crate) const fn costs(&self) -> AlignmentCosts {
         self.costs
+    }
+
+    pub(crate) const fn and_aggregation_config(&self) -> AndAggregation {
+        self.and_aggregation
     }
 
     pub(crate) fn protects_original_exact(&self, field: &FieldId) -> bool {
@@ -478,7 +509,11 @@ impl RankTier {
     pub const ORIGINAL_EXACT: Self = Self(0);
     pub const NORMALIZED_EXACT: Self = Self(1);
     pub const READING_EXACT: Self = Self(2);
-    pub const GENERAL: Self = Self(3);
+    pub const ALIAS_EXACT: Self = Self(3);
+    pub const WORD: Self = Self(4);
+    pub const PREFIX: Self = Self(5);
+    pub const CORRECTED: Self = Self(6);
+    pub const GENERAL: Self = Self(7);
 
     #[must_use]
     pub const fn get(self) -> u8 {
@@ -522,7 +557,10 @@ pub enum MatchQuality {
     OriginalExact,
     NormalizedExact,
     ReadingExact,
+    AliasExact,
+    GeneratedReading,
     MixedReading,
+    Word,
     Prefix,
     Contiguous,
     Subsequence,
@@ -541,6 +579,7 @@ pub enum TransformationReason {
     DictionaryExact,
     DictionaryPrefix,
     Reading,
+    GeneratedReading,
     Alias,
     Typing,
     ConsonantAbbreviation,
@@ -568,6 +607,7 @@ pub struct MatchEvidence {
     costs: FeatureCosts,
     provider: Option<crate::representation::ProviderIdentity>,
     representation_kind: Option<crate::representation::RepresentationKind>,
+    representation_confidence: Option<crate::representation::Confidence>,
     typo_steps: Vec<crate::typo::TypoStep>,
 }
 
@@ -596,6 +636,7 @@ impl MatchEvidence {
             costs,
             provider: None,
             representation_kind: None,
+            representation_confidence: None,
             typo_steps: Vec::new(),
         }
     }
@@ -604,10 +645,12 @@ impl MatchEvidence {
         mut self,
         kind: crate::representation::RepresentationKind,
         provider: crate::representation::ProviderIdentity,
+        confidence: crate::representation::Confidence,
         typo_steps: Vec<crate::typo::TypoStep>,
     ) -> Self {
         self.representation_kind = Some(kind);
         self.provider = Some(provider);
+        self.representation_confidence = Some(confidence);
         self.typo_steps = typo_steps;
         self
     }
@@ -670,6 +713,11 @@ impl MatchEvidence {
     #[must_use]
     pub const fn representation_kind(&self) -> Option<crate::representation::RepresentationKind> {
         self.representation_kind
+    }
+
+    #[must_use]
+    pub const fn representation_confidence(&self) -> Option<crate::representation::Confidence> {
+        self.representation_confidence
     }
 
     #[must_use]

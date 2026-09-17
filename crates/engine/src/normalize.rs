@@ -38,10 +38,12 @@ pub(crate) fn prepare(original: String, config: Normalization) -> PreparedText {
     let mut chars = Vec::with_capacity(original.chars().count());
     let mut ascii_mask = 0u128;
     let mut previous_cluster = None;
+    let mut clusters = original.grapheme_indices(true).peekable();
 
-    for (start, cluster) in original.grapheme_indices(true) {
+    while let Some((start, cluster)) = clusters.next() {
         let end = start + cluster.len();
-        let boundary = boundary_kind(previous_cluster, cluster);
+        let next_cluster = clusters.peek().map(|(_, cluster)| *cluster);
+        let boundary = boundary_kind(previous_cluster, cluster, next_cluster);
         let mut first = true;
 
         append_normalized_cluster(cluster, config, |ch| {
@@ -171,7 +173,7 @@ fn normalize_kana(ch: char, kana_equivalent: bool) -> char {
     }
 }
 
-fn boundary_kind(previous: Option<&str>, current: &str) -> Boundary {
+fn boundary_kind(previous: Option<&str>, current: &str, next: Option<&str>) -> Boundary {
     let current = current.chars().find(|&ch| !is_combining_mark(ch));
     let Some(previous) = previous else {
         return current.map_or(Boundary::None, |_| Boundary::Word);
@@ -179,13 +181,20 @@ fn boundary_kind(previous: Option<&str>, current: &str) -> Boundary {
 
     let previous = previous.chars().rev().find(|&ch| !is_combining_mark(ch));
 
-    match (previous, current) {
-        (Some(previous), Some(current))
+    let next = next.and_then(|cluster| cluster.chars().find(|&ch| !is_combining_mark(ch)));
+
+    match (previous, current, next) {
+        (Some(previous), Some(current), _)
             if current.is_uppercase() && (is_separator(previous) || previous.is_lowercase()) =>
         {
             Boundary::Uppercase
         }
-        (Some(previous), Some(_)) if is_separator(previous) => Boundary::Word,
+        (Some(previous), Some(current), Some(next))
+            if previous.is_uppercase() && current.is_uppercase() && next.is_lowercase() =>
+        {
+            Boundary::Uppercase
+        }
+        (Some(previous), Some(_), _) if is_separator(previous) => Boundary::Word,
         // An all-mark cluster is unusual but still follows a separator-like
         // source position rather than creating a false camel-case boundary.
         _ => Boundary::None,
@@ -270,6 +279,27 @@ mod tests {
                 .expect("camel boundary")
                 .boundary,
             Boundary::Uppercase
+        );
+    }
+
+    #[test]
+    fn records_the_word_after_an_uppercase_acronym() {
+        let prepared = prepare("HTTPServer snake_case".to_owned(), config());
+        let boundaries: Vec<(char, Boundary)> = prepared
+            .chars
+            .iter()
+            .filter(|item| item.boundary != Boundary::None)
+            .map(|item| (item.ch, item.boundary))
+            .collect();
+
+        assert_eq!(
+            boundaries,
+            [
+                ('h', Boundary::Word),
+                ('s', Boundary::Uppercase),
+                ('s', Boundary::Word),
+                ('c', Boundary::Word),
+            ]
         );
     }
 

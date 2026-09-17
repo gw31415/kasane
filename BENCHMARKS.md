@@ -863,6 +863,108 @@ not include discovery, reading attachment, terminal rendering, or large-corpus
 p99. The ordinary typo hard negative remains a ranking/relevance question
 rather than evidence for widening consonant abbreviation.
 
+## Curated alias priority and provenance
+
+`crates/engine/benches/curated_alias.rs` compares full scan and indexed search
+over explicit, item-scoped `Alias` representations. The fixed corpus covers an
+old character form, a compatibility variant, okurigana variation, a medical
+abbreviation, and an explicit synonym. It also contains same-name item,
+positive/negative polarity, numeric, confidence-order, and no-answer guards.
+No variant or synonym is generated automatically.
+
+Run each mode in separate release processes and reverse their order between
+pairs:
+
+```sh
+KASANE_CURATED_ALIAS_SAMPLES=20 \
+KASANE_CURATED_ALIAS_NOISE=2000 \
+KASANE_CURATED_ALIAS_MODES=full \
+  cargo bench -p kasane-engine --bench curated_alias
+KASANE_CURATED_ALIAS_SAMPLES=20 \
+KASANE_CURATED_ALIAS_NOISE=2000 \
+KASANE_CURATED_ALIAS_MODES=indexed \
+  cargo bench -p kasane-engine --bench curated_alias
+```
+
+The 2026-09-17 comparison used 2,013 candidates, 20 samples per process, and
+three full/indexed pairs with reversed order. Complete Top-10 result lists were
+identical across all six processes for all 11 tasks. Every positive target was
+rank zero, every indexed positive alias entered the priority batch, all item,
+polarity, and numeric guards held, the higher-confidence duplicate alias ranked
+first, and the no-answer query stayed empty.
+
+Ranges below span the three processes and show p50 / p95 microseconds:
+
+| task and measurement | full scan | indexed |
+| --- | ---: | ---: |
+| old form, first target | 936–969 / 986–1,259 | 26–31 / 33–48 |
+| variant form, first target | 931–985 / 977–1,210 | 29–30 / 35–58 |
+| okurigana, first target | 942–973 / 989–1,170 | 31–33 / 36–60 |
+| specialist abbreviation, first target | 936–981 / 992–1,164 | 29–30 / 35–38 |
+| explicit synonym, first target | 934–978 / 984–1,124 | 32–35 / 37–68 |
+| numeric literal, first target | 48–49 / 51–91 | 153–160 / 176–187 |
+| confidence order, first target | 50–51 / 53–56 | 149–152 / 153–175 |
+| no answer, completion | 929–995 / 995–1,066 | 1,107–1,140 / 1,158–1,180 |
+
+The alias index improves early publication for selective alias queries in this
+fixture; it is not a universal latency improvement. Exact original/numeric work
+can pay index overhead, and no-answer completion is slower because the complete
+scan still runs. The benchmark starts after every original and alias is
+registered and excludes alias acquisition, filesystem discovery, terminal
+rendering, large-corpus memory, and population false-positive rates.
+
+## Generated-reading reach and false-result control
+
+`crates/engine/benches/generated_reading.rs` compares a baseline corpus with
+the same corpus carrying fixed, model-labelled `GeneratedReadingRomaji`
+representations. It does not run or time a pronunciation model. The tasks
+measure one otherwise unreachable unknown name, a verified-reading guard, an
+exact-original guard, and a deliberately wrong generated reading for a labelled
+no-answer query.
+
+Run each mode in separate release processes and reverse their order between
+pairs:
+
+```sh
+KASANE_GENERATED_READING_SAMPLES=20 \
+KASANE_GENERATED_READING_NOISE=2000 \
+KASANE_GENERATED_READING_MODES=baseline \
+  cargo bench -p kasane-engine --bench generated_reading --no-default-features
+KASANE_GENERATED_READING_SAMPLES=20 \
+KASANE_GENERATED_READING_NOISE=2000 \
+KASANE_GENERATED_READING_MODES=generated \
+  cargo bench -p kasane-engine --bench generated_reading --no-default-features
+```
+
+The 2026-09-17 run used 2,007 candidates, 20 samples per process, and three
+baseline/generated pairs with reversed order. Outcomes were stable across all
+three processes. Baseline never reached the unknown-name target; generated
+mode placed it at rank zero in every sample, after the complete scan and never
+through the priority batch. The verified reading and exact original remained
+rank zero in both modes. Generated mode also returned one lower generated
+decoy for each guard and returned the deliberately wrong generated candidate
+for every labelled no-answer sample. Baseline kept that no-answer query empty.
+
+Ranges below span the three processes and show p50 / p95 microseconds:
+
+| task and measurement | baseline | generated |
+| --- | ---: | ---: |
+| unknown name, first target | absent | 766–847 / 811–1,181 |
+| unknown name, completion | 771–786 / 798–901 | 965–1,055 / 1,026–1,528 |
+| verified reading, first target | 132–136 / 161–197 | 142–151 / 154–464 |
+| verified reading, completion | 1,128–1,140 / 1,162–1,314 | 1,128–1,205 / 1,191–1,950 |
+| exact original, first target | 29–31 / 35–66 | 30–33 / 38–82 |
+| exact original, completion | 1,007–1,028 / 1,027–1,183 | 1,006–1,066 / 1,036–1,959 |
+| labelled no answer, completion | 789–798 / 815–939 | 786–856 / 823–1,518 |
+
+This fixture demonstrates the tradeoff rather than supporting automatic
+generation: one synthetic recall failure is rescued, while one synthetic
+no-answer contract is broken. Registration rejects generated confidence above
+50% and requires a monotonic provenance path, but neither check proves that the
+pronunciation is correct. Model inference, model assets and licensing,
+generation latency, real unknown-name judgements, and population error rates
+remain outside this benchmark.
+
 ## Bounded ASCII identifier typos
 
 `crates/engine/benches/identifier_typo.rs` compares disabled matching, the
@@ -925,3 +1027,187 @@ small-alphabet test checks that these bounds do not reject any alignment the
 configured matcher accepts. These measurements cover a synthetic warm corpus,
 one worker, and coordinator completion. They do not estimate population typo
 intent, filesystem discovery, terminal rendering, or million-candidate p99.
+
+## Multi-term AND aggregation
+
+`crates/engine/benches/and_ranking.rs` compares the former sum-of-term-costs
+rule with the default worst-term-tier rule and a fixed cost of 12 for each
+additional field value used by an AND query. The fixed corpus covers a dense
+same-value match, exact terms split across values, a cross-field-only match, a
+quoted phrase, a duplicate term, and a labelled no-answer query.
+
+```sh
+KASANE_AND_RANKING_SAMPLES=20 \
+KASANE_AND_RANKING_NOISE=2000 \
+  cargo bench -p kasane-engine --bench and_ranking --no-default-features
+```
+
+The 2026-09-17 local run used 2,010 candidates and 20 samples per mode. Every
+complete Top-10 list was stable within its mode. The dense `alpha beta`
+candidate moved from rank 1 under the legacy rule to rank 0 under the new rule.
+Exact `gamma` and `delta` stored in separate field values remained rank 0 and
+changed from `GENERAL` cost 0 to `NORMALIZED_EXACT` cost 12. The cross-field-only
+target remained visible at rank 0. The split quoted phrase stayed absent, the
+duplicate-term target stayed rank 0, and the no-answer query stayed empty.
+
+| task | legacy p50 / p95 us | worst-tier p50 / p95 us |
+| --- | ---: | ---: |
+| same-value density | 1,041 / 1,090 | 1,033 / 1,074 |
+| cross-value exact | 1,097 / 1,191 | 1,091 / 1,132 |
+| cross-field only | 1,145 / 1,199 | 1,139 / 1,178 |
+| quoted phrase | 1,249 / 1,295 | 1,229 / 1,258 |
+| duplicate term | 1,010 / 1,072 | 1,010 / 1,062 |
+| no answer | 1,141 / 1,180 | 1,132 / 1,197 |
+
+The latency ranges overlap on this single warm synthetic run, so they support
+only that the added aggregation bookkeeping did not create a visible regression
+in this fixture. The fixed switch cost is an explicit product rule rather than
+an empirically optimal value. Real multi-term judgements, other field layouts,
+filesystem discovery, rendering, and large-corpus p99 remain outside the run.
+
+## Ranking ladder and duplicate paths
+
+`crates/engine/benches/ranking_ladder.rs` fixes the single-term ranking contract
+for `tamitti`. Its labelled candidates cover byte-exact and normalized English
+stems, a dense Japanese IME match, verified candidate readings, a curated alias,
+a word-boundary match, a prefix, a one-edit reading correction, and an accidental
+long path subsequence. One candidate carries the same reading through two
+providers to detect accidental path-count bonuses.
+
+```sh
+KASANE_RANKING_LADDER_SAMPLES=20 \
+KASANE_RANKING_LADDER_NOISE=2000 \
+  cargo bench -p kasane-engine --bench ranking_ladder --no-default-features
+```
+
+The 2026-09-17 local run used 2,010 candidates and 20 samples in each full and
+indexed mode. Both modes produced the same stable Top-10 and score sequence:
+
+| rank | candidate class | tier | cost |
+| ---: | --- | ---: | ---: |
+| 0 | original English stem | 0 | 0 |
+| 1 | normalized English stem | 1 | 0 |
+| 2 | dense Japanese IME reading | 2 | 0 |
+| 3–4 | duplicate / single verified reading | 2 | 10 / 10 |
+| 5 | curated alias | 3 | 0 |
+| 6 | word-boundary match | 4 | 2 |
+| 7 | prefix | 5 | 0 |
+| 8 | one-edit correction | 6 | 5 |
+| 9 | long path subsequence | 7 | 36 |
+
+The duplicate and single verified-reading candidates had equal scores in every
+sample, so adding an equivalent path did not boost the candidate. Full-scan
+completion was p50/p95 1,905/2,491 us and indexed completion 1,274/1,387 us.
+First observation of the exact English target was 137/354 us and 58/70 us,
+respectively. These times are one warm synthetic process and do not establish
+general latency. The important result is the fixed ordering and identical
+complete result list; broader relevance judgements and field-specific costs
+still require real search tasks.
+
+## Reading-provider score sensitivity
+
+`crates/engine-cli/benches/reading_score_sensitivity.rs` keeps Lindera/IPADIC,
+the corpus, query, and ranking code fixed while changing only the candidate-side
+reading confidence and origin costs. It compares the current uncalibrated
+profile with a flat 100%-confidence/cost-zero control.
+
+```sh
+KASANE_READING_SCORE_SAMPLES=20 \
+KASANE_READING_SCORE_NOISE=2000 \
+  cargo bench -p kasane-cli --bench reading_score_sensitivity
+```
+
+The 2026-09-17 local run used 2,004 candidates and 20 samples per profile for
+`naika`. The synthetic judgement labels the short whole-value candidate `内科`
+as the target; `消化器内科`, `循環器内科`, and `呼吸器内科` exercise token-level
+readings.
+
+| profile | top-four costs | target rank | rank-zero rate | completion p50 / p95 us |
+| --- | --- | ---: | ---: | ---: |
+| current uncalibrated | 181, 232, 232, 232 | 0 | 10,000 bp | 1,180 / 1,222 |
+| flat control | 0, 0, 0, 0 | 3 | 0 bp | 1,186 / 1,358 |
+
+Flattening the scores changes the labelled target from first to fourth, so the
+provider constants materially affect ranking. The overlapping timings do not
+show a meaningful speed difference. This one constructed judgement cannot show
+that the current 90/88% confidence or 180/230 origin costs are optimal or even
+probabilistically calibrated. Production keeps them for compatibility and to
+retain the existing whole-value preference. A real calibration requires linked
+query, intended candidate, provider provenance, input method, and no-answer
+judgements. Every score is now part of `ReadingScoreProfile` and the provider
+version, preventing caches from silently mixing profiles.
+
+## Virtual file fields and source boundaries
+
+`crates/engine/benches/file_fields.rs` fixes the ranking contract for the CLI's
+stem, basename (`name`), extension, parent, and path fields. It covers a stem
+exact match, a recognized `tar.gz` compound extension, `HTTPServer` and
+`http_config` source boundaries, and an intentional `src/module/report.txt`
+path abbreviation.
+
+```sh
+KASANE_FILE_FIELDS_SAMPLES=20 \
+KASANE_FILE_FIELDS_NOISE=2000 \
+  cargo bench -p kasane-engine --bench file_fields --no-default-features
+```
+
+The 2026-09-17 local run used 2,005 candidates and 20 repetitions of all five
+tasks in each mode. Full and indexed search returned identical tier, cost,
+field, and quality observations:
+
+| task | field | tier | cost | quality |
+| --- | --- | ---: | ---: | --- |
+| stem exact | stem | 0 | 0 | OriginalExact |
+| compound extension | extension | 1 | 4 | NormalizedExact |
+| acronym boundary | stem | 4 | 0 | Word |
+| snake boundary | stem | 4 | 1 | Word |
+| path abbreviation | path | 7 | 44 | Subsequence |
+
+Across the 100 task executions per mode, completion p50/p95 was 1,088/1,206 us
+for full scan and 1,068/1,231 us for indexed search. These overlapping numbers
+are a correctness baseline, not evidence of a speed improvement. The CLI tests
+also verify that both `gz` and the second `tar.gz` extension value project back
+to the displayed path, while `.gitignore`, `report.`, and the empty component in
+`odd..gz` do not become compound extensions. The fixed archive suffix list is
+a product rule; it does not infer arbitrary dotted names or MIME types.
+
+## Mixed alphanumeric protection boundary
+
+`crates/engine/benches/mixed_protected.rs` compares the current single
+contiguous mixed term with a deliberately naive whitespace/AND split. The
+fixture asks whether `rpt2026` can reach `report2026`, then records the false
+routes introduced by rewriting it as `rpt 2026`.
+
+```sh
+KASANE_MIXED_PROTECTED_SAMPLES=20 \
+KASANE_MIXED_PROTECTED_NOISE=2000 \
+  cargo bench -p kasane-engine --bench mixed_protected --no-default-features
+```
+
+The 2026-09-17 local run used 2,010 candidates and 20 samples per mode. The
+strict mixed term returned no target. The naive split returned the intended
+`report2026`, but also `2026report`, a candidate with `rpt` and `2026` in
+different fields, and `report20260`. Full and indexed result lists agreed.
+The existing `2mg/20mg`, `v1.2/v1.3`, and `C++/C` guards had zero violations.
+
+| mode | strict completion p50 / p95 us | split completion p50 / p95 us |
+| --- | ---: | ---: |
+| full | 1,083 / 1,118 | 1,120 / 1,144 |
+| indexed | 1,026 / 1,085 | 1,132 / 1,156 |
+
+The timings are secondary to the semantic counterexamples and do not establish
+a performance difference. Production therefore keeps a mixed digit/symbol term
+contiguous. Supporting abbreviations such as `rpt2026` requires a dedicated
+same-value ordered matcher that protects complete numeric and symbol spans; the
+existing AND aggregation is not that matcher.
+
+## Optional match-evidence rendering
+
+The CLI can render existing `MatchEvidence` with
+`KASANE_CLI_MATCH_DETAILS=1`. Unit fixtures cover candidate reading/Kana,
+dictionary-exact expansion, consonant abbreviation, ordinary typo correction,
+curated alias provider/confidence, and parent-field literal matching. The
+default path does not format these details; alias and generated-reading
+disclosures remain mandatory in both modes. This work changes presentation of
+already-scored results and does not add a search benchmark or claim a latency
+improvement.

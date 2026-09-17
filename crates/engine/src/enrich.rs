@@ -974,6 +974,9 @@ fn process_job(
     let mut output = Vec::new();
     let remaining = MAX_REPRESENTATIONS_PER_ITEM.saturating_sub(job.item.representations().len());
     for field in job.item.fields() {
+        if !provider.supports_field(field.id()) {
+            continue;
+        }
         for (value_index, text) in field.values().iter().enumerate() {
             if cancelled.load(Ordering::Acquire) {
                 return Ok(None);

@@ -9,6 +9,8 @@ use crate::model::{FieldId, ItemId};
 
 /// Maximum confidence value, expressed in basis points.
 pub const MAX_CONFIDENCE_BASIS_POINTS: u16 = 10_000;
+/// Generated readings are hypotheses and may not claim majority confidence.
+pub const MAX_GENERATED_READING_CONFIDENCE_BASIS_POINTS: u16 = 5_000;
 
 /// Stable identity of the component that produced a representation.
 ///
@@ -76,6 +78,12 @@ pub enum RepresentationKind {
     /// An IME key path for the known parts of a mixed reading, with unknown
     /// spans still literal, such as `konkai𪚥naika`.
     ReadingMixedRomaji,
+    /// A model-proposed kana reading for an otherwise unknown source span.
+    /// Registration requires low confidence and a monotonic origin alignment.
+    GeneratedReadingKana,
+    /// A model-proposed romaji reading or key sequence. It is kept separate
+    /// from verified readings and does not receive their exact-match tier.
+    GeneratedReadingRomaji,
     /// A curated alternate name which is not a character-for-character reading.
     Alias,
     /// A provider-produced key sequence distinct from a conventional reading.
@@ -105,6 +113,10 @@ impl Confidence {
     #[must_use]
     pub const fn basis_points(self) -> u16 {
         self.0
+    }
+
+    pub(crate) fn ranking_penalty(self) -> u32 {
+        u32::from(MAX_CONFIDENCE_BASIS_POINTS - self.0).div_ceil(1_000)
     }
 }
 
@@ -332,6 +344,10 @@ pub enum RepresentationError {
     InvalidProviderIdentity { part: &'static str },
     #[error("confidence {basis_points} basis points is greater than 10000")]
     InvalidConfidence { basis_points: u16 },
+    #[error(
+        "generated-reading confidence {actual} basis points exceeds the {limit} basis-point limit"
+    )]
+    GeneratedReadingConfidenceTooHigh { actual: u16, limit: u16 },
     #[error("derived representation must not be empty")]
     EmptyText,
     #[error("derived representation has {actual} bytes; limit is {limit}")]
@@ -360,6 +376,8 @@ pub enum RepresentationError {
     InvalidRepresentationRange { index: usize, range: Range<usize> },
     #[error("provenance spans do not cover derived representation byte {byte}")]
     UnmappedRepresentationByte { byte: usize },
+    #[error("generated reading has no monotonic origin path covering its derived text")]
+    GeneratedReadingAlignmentMissing,
     #[error("manual representation was produced by {actual:?}, expected {expected:?}")]
     WrongProvider {
         actual: ProviderIdentity,
@@ -444,7 +462,57 @@ pub fn validate_representation(
     if let Some(byte) = represented.iter().position(|mapped| !mapped) {
         return Err(RepresentationError::UnmappedRepresentationByte { byte });
     }
+    if is_generated_reading(representation.kind) {
+        let confidence = representation.confidence.basis_points();
+        if confidence > MAX_GENERATED_READING_CONFIDENCE_BASIS_POINTS {
+            return Err(RepresentationError::GeneratedReadingConfidenceTooHigh {
+                actual: confidence,
+                limit: MAX_GENERATED_READING_CONFIDENCE_BASIS_POINTS,
+            });
+        }
+        if !has_monotonic_generated_alignment(&representation.origins, representation.text.len()) {
+            return Err(RepresentationError::GeneratedReadingAlignmentMissing);
+        }
+    }
     Ok(())
+}
+
+fn is_generated_reading(kind: RepresentationKind) -> bool {
+    matches!(
+        kind,
+        RepresentationKind::GeneratedReadingKana | RepresentationKind::GeneratedReadingRomaji
+    )
+}
+
+fn has_monotonic_generated_alignment(origins: &[OriginSpan], derived_len: usize) -> bool {
+    let mut ordered = origins.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|origin| {
+        (
+            origin.representation_byte_range.end,
+            origin.representation_byte_range.start,
+            origin.source_byte_range.end,
+            origin.source_byte_range.start,
+        )
+    });
+    let mut reachable = vec![false; ordered.len()];
+    for (index, origin) in ordered.iter().enumerate() {
+        reachable[index] = origin.representation_byte_range.start == 0
+            || ordered[..index]
+                .iter()
+                .zip(&reachable[..index])
+                .any(|(previous, reachable)| {
+                    *reachable
+                        && previous.representation_byte_range.end
+                            >= origin.representation_byte_range.start
+                        && previous.representation_byte_range.end
+                            < origin.representation_byte_range.end
+                        && previous.source_byte_range.end == origin.source_byte_range.start
+                });
+        if reachable[index] && origin.representation_byte_range.end == derived_len {
+            return true;
+        }
+    }
+    false
 }
 
 fn grapheme_boundaries(text: &str) -> Vec<usize> {
@@ -471,6 +539,12 @@ fn valid_nonempty_range(text: &str, range: &Range<usize>, boundaries: &[usize]) 
 /// provider lifecycle and I/O remain outside the search worker.
 pub trait RepresentationProvider: Send + Sync + 'static {
     fn identity(&self) -> &ProviderIdentity;
+
+    /// Returns whether this provider can derive representations for a field.
+    /// The default preserves providers that accept arbitrary application fields.
+    fn supports_field(&self, _field: &FieldId) -> bool {
+        true
+    }
 
     fn representations(
         &self,
@@ -605,6 +679,40 @@ impl ManualRepresentationProvider {
         );
         self.insert(source_text, representation)
     }
+
+    /// Register a full-range mapping for one item identity. This is the
+    /// convenient form for curated aliases: identically named items do not
+    /// inherit one another's aliases.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_full_mapping_for_item(
+        &mut self,
+        item_id: ItemId,
+        field_id: FieldId,
+        value_index: usize,
+        source_text: impl Into<String>,
+        source_byte_range: Range<usize>,
+        kind: RepresentationKind,
+        representation_text: impl Into<String>,
+        confidence: Confidence,
+        cost: u32,
+    ) -> Result<(), RepresentationError> {
+        let representation_text = representation_text.into();
+        let origin = OriginSpan::new(
+            field_id,
+            value_index,
+            source_byte_range,
+            0..representation_text.len(),
+        );
+        let representation = RepresentationInput::new(
+            kind,
+            representation_text,
+            vec![origin],
+            self.identity.clone(),
+            confidence,
+            cost,
+        );
+        self.insert_for_item(item_id, source_text, representation)
+    }
 }
 
 impl RepresentationProvider for ManualRepresentationProvider {
@@ -657,6 +765,75 @@ mod tests {
                 .expect("valid confidence")
                 .basis_points(),
             9_500
+        );
+    }
+
+    #[test]
+    fn generated_reading_requires_low_confidence_and_a_monotonic_alignment() {
+        let field = FieldId::new("stem");
+        let source = "未知語";
+        let high_confidence = RepresentationInput::new(
+            RepresentationKind::GeneratedReadingKana,
+            "みちご",
+            vec![OriginSpan::new(
+                field.clone(),
+                0,
+                0..source.len(),
+                0.."みちご".len(),
+            )],
+            provider(),
+            Confidence::from_percent(51).expect("valid general confidence"),
+            20,
+        );
+        assert_eq!(
+            high_confidence.validate(
+                CandidateText::new(&field, 0, source),
+                RepresentationLimits::default()
+            ),
+            Err(RepresentationError::GeneratedReadingConfidenceTooHigh {
+                actual: 5_100,
+                limit: MAX_GENERATED_READING_CONFIDENCE_BASIS_POINTS,
+            })
+        );
+
+        let crossing = RepresentationInput::new(
+            RepresentationKind::GeneratedReadingKana,
+            "みちご",
+            vec![
+                OriginSpan::new(field.clone(), 0, 3..6, 0..3),
+                OriginSpan::new(field.clone(), 0, 0..3, 3.."みちご".len()),
+            ],
+            provider(),
+            Confidence::from_percent(40).expect("confidence"),
+            20,
+        );
+        assert_eq!(
+            crossing.validate(
+                CandidateText::new(&field, 0, source),
+                RepresentationLimits::default()
+            ),
+            Err(RepresentationError::GeneratedReadingAlignmentMissing)
+        );
+
+        let aligned = RepresentationInput::new(
+            RepresentationKind::GeneratedReadingKana,
+            "みちご",
+            vec![OriginSpan::new(
+                field.clone(),
+                0,
+                0..source.len(),
+                0.."みちご".len(),
+            )],
+            provider(),
+            Confidence::from_percent(40).expect("confidence"),
+            20,
+        );
+        assert_eq!(
+            aligned.validate(
+                CandidateText::new(&field, 0, source),
+                RepresentationLimits::default()
+            ),
+            Ok(())
         );
     }
 
@@ -813,17 +990,19 @@ mod tests {
         let source = "同名";
         let first = ItemId::new(crate::model::SourceId::new("test"), "first");
         let second = ItemId::new(crate::model::SourceId::new("test"), "second");
-        let alias = RepresentationInput::new(
-            RepresentationKind::Alias,
-            "my-favorite",
-            vec![OriginSpan::new(field.clone(), 0, 0..source.len(), 0..11)],
-            provider(),
-            Confidence::CERTAIN,
-            0,
-        );
         let mut manual = ManualRepresentationProvider::new(provider());
         manual
-            .insert_for_item(first.clone(), source, alias)
+            .insert_full_mapping_for_item(
+                first.clone(),
+                field.clone(),
+                0,
+                source,
+                0..source.len(),
+                RepresentationKind::Alias,
+                "my-favorite",
+                Confidence::CERTAIN,
+                0,
+            )
             .expect("valid item alias");
 
         assert_eq!(

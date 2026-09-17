@@ -2,8 +2,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kasane_engine::{
-    Batch, Confidence, Coverage, Engine, EngineConfig, Expansion, ExpansionError, FieldId,
-    InterpretationKind, Item, JapaneseExpander, LiteralOnly, MatchQuality, OriginSpan,
+    AndAggregation, Batch, Confidence, Coverage, Engine, EngineConfig, Expansion, ExpansionError,
+    FieldId, InterpretationKind, Item, JapaneseExpander, LiteralOnly, MatchQuality, OriginSpan,
     ProviderIdentity, RankTier, ReadingVariants, RepresentationInput, RepresentationKind,
     RomanKanaExpander, SearchProfile, Snapshot, TransformationReason,
 };
@@ -19,6 +19,67 @@ fn complete(engine: &Engine, query: &str) -> Snapshot {
         assert!(Instant::now() < deadline, "query {query:?} timed out");
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn and_terms_use_worst_quality_then_prefer_one_field_value() {
+    let config = EngineConfig {
+        profile: SearchProfile::default().and_aggregation(AndAggregation::WorstTier {
+            value_switch_cost: 12,
+        }),
+        ..EngineConfig::default()
+    };
+    let engine = Engine::new(config, LiteralOnly).expect("engine");
+    let source = engine.create_source("fixture").expect("source");
+    source
+        .apply_batch(
+            Batch::new()
+                .upsert(Item::new("dense").field("stem", "alpha beta"))
+                .upsert(
+                    Item::new("split-prefix")
+                        .field("stem", "alpha x")
+                        .field("parent", "beta x"),
+                )
+                .upsert(
+                    Item::new("split-exact")
+                        .field("stem", "alpha")
+                        .field("parent", "beta"),
+                )
+                .upsert(Item::new("foo").field("stem", "foo")),
+        )
+        .expect("fixtures");
+
+    let snapshot = complete(&engine, "alpha beta");
+    let keys = snapshot
+        .results()
+        .iter()
+        .map(|result| result.item_id().key_utf8().expect("fixture key"))
+        .collect::<Vec<_>>();
+    assert_eq!(keys, ["split-exact", "dense", "split-prefix"]);
+    assert_eq!(
+        snapshot.results()[0].score().tier(),
+        RankTier::NORMALIZED_EXACT
+    );
+    assert_eq!(snapshot.results()[0].score().cost(), 12);
+    assert_eq!(snapshot.results()[0].evidence().len(), 2);
+
+    let quoted = complete(&engine, "\"alpha beta\"");
+    assert_eq!(quoted.results().len(), 1);
+    assert_eq!(quoted.results()[0].item_id().key_utf8(), Some("dense"));
+
+    let single = complete(&engine, "foo");
+    let repeated = complete(&engine, "foo foo");
+    let outcome = |snapshot: &Snapshot| {
+        snapshot
+            .results()
+            .iter()
+            .map(|result| (result.item_id().clone(), result.score()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(outcome(&repeated), outcome(&single));
+    assert_eq!(repeated.results()[0].evidence().len(), 1);
+
+    engine.shutdown().expect("shutdown");
 }
 
 #[test]
@@ -91,7 +152,7 @@ fn pending_n_prediction_is_replaced_when_the_next_key_resolves_the_reading() {
         .iter()
         .find(|result| result.item_id().key_utf8() == Some("kani"))
         .expect("pending n predicts the ni continuation");
-    assert_eq!(predicted.score().tier(), RankTier::GENERAL);
+    assert_eq!(predicted.score().tier(), RankTier::PREFIX);
     assert_eq!(predicted.evidence()[0].quality(), MatchQuality::Prefix);
     assert!(
         predicted.evidence()[0]
@@ -442,6 +503,211 @@ fn numeric_and_symbol_terms_require_a_contiguous_literal_value() {
         assert_eq!(evidence[0].reasons(), [TransformationReason::Literal]);
         assert!(evidence[0].typo_steps().is_empty());
     }
+    engine.shutdown().expect("shutdown");
+}
+
+#[test]
+fn curated_aliases_cover_surface_variants_without_merging_identity_or_polarity() {
+    let config = EngineConfig {
+        profile: SearchProfile::default().protect_original_exact("stem"),
+        ..EngineConfig::default()
+    };
+    let engine = Engine::new_indexed(config, LiteralOnly).expect("indexed engine");
+    let source = engine.create_source("fixture").expect("source");
+    let provider =
+        ProviderIdentity::new("curated-aliases", "fixture-1", 1).expect("provider identity");
+    let alias = |original: &str, text: &str, confidence: u8, cost: u32| {
+        RepresentationInput::new(
+            RepresentationKind::Alias,
+            text,
+            vec![OriginSpan::new(
+                FieldId::new("stem"),
+                0,
+                0..original.len(),
+                0..text.len(),
+            )],
+            provider.clone(),
+            Confidence::from_percent(confidence).expect("confidence"),
+            cost,
+        )
+    };
+    source
+        .apply_batch(
+            Batch::new()
+                .upsert(
+                    Item::new("old-form")
+                        .field("stem", "醫學資料")
+                        .representation(alias("醫學資料", "医学資料", 100, 2)),
+                )
+                .upsert(
+                    Item::new("variant-form")
+                        .field("stem", "髙橋資料")
+                        .representation(alias("髙橋資料", "高橋資料", 98, 3)),
+                )
+                .upsert(
+                    Item::new("okurigana")
+                        .field("stem", "取扱い説明書")
+                        .representation(alias("取扱い説明書", "取扱説明書", 96, 4)),
+                )
+                .upsert(
+                    Item::new("specialist")
+                        .field("stem", "慢性閉塞性肺疾患")
+                        .representation(alias("慢性閉塞性肺疾患", "COPD", 95, 5)),
+                )
+                .upsert(
+                    Item::new("synonym")
+                        .field("stem", "電子計算機")
+                        .representation(alias("電子計算機", "コンピュータ", 85, 8)),
+                )
+                .upsert(
+                    Item::new("same-name-target")
+                        .field("stem", "同名")
+                        .representation(alias("同名", "my-favorite", 100, 1)),
+                )
+                .upsert(Item::new("same-name-other-id").field("stem", "同名"))
+                .upsert(
+                    Item::new("negative")
+                        .field("stem", "心不全なし")
+                        .representation(alias("心不全なし", "CHF-negative", 100, 1)),
+                )
+                .upsert(
+                    Item::new("positive")
+                        .field("stem", "心不全あり")
+                        .representation(alias("心不全あり", "CHF-positive", 100, 1)),
+                )
+                .upsert(Item::new("dose-2").field("stem", "2mg"))
+                .upsert(Item::new("dose-20").field("stem", "20mg")),
+        )
+        .expect("alias fixtures");
+
+    for (query, target) in [
+        ("医学資料", "old-form"),
+        ("高橋資料", "variant-form"),
+        ("取扱説明書", "okurigana"),
+        ("COPD", "specialist"),
+        ("コンピュータ", "synonym"),
+        ("my-favorite", "same-name-target"),
+        ("CHF-negative", "negative"),
+        ("CHF-positive", "positive"),
+    ] {
+        let snapshot = complete(&engine, query);
+        let result = snapshot.results().first().expect("alias result");
+        assert_eq!(result.item_id().key_utf8(), Some(target), "{query}");
+        assert_eq!(result.score().tier(), RankTier::ALIAS_EXACT, "{query}");
+        let evidence = &result.evidence()[0];
+        assert_eq!(evidence.quality(), MatchQuality::AliasExact, "{query}");
+        assert!(
+            evidence.reasons().contains(&TransformationReason::Alias),
+            "{query}"
+        );
+        assert_eq!(evidence.provider(), Some(&provider), "{query}");
+        assert!(evidence.representation_confidence().is_some(), "{query}");
+        let diagnosis = engine
+            .diagnose_candidate(result.item_id(), snapshot.query_revision())
+            .expect("candidate diagnostic");
+        assert_eq!(diagnosis.priority_at_query_start, Some(true), "{query}");
+    }
+
+    let favorite = complete(&engine, "my-favorite");
+    assert!(
+        favorite
+            .results()
+            .iter()
+            .all(|result| result.item_id().key_utf8() != Some("same-name-other-id"))
+    );
+    let negative = complete(&engine, "CHF-negative");
+    assert!(
+        negative
+            .results()
+            .iter()
+            .all(|result| result.item_id().key_utf8() != Some("positive"))
+    );
+    let dose = complete(&engine, "2mg");
+    assert_eq!(dose.results().len(), 1);
+    assert_eq!(dose.results()[0].item_id().key_utf8(), Some("dose-2"));
+
+    engine.shutdown().expect("shutdown");
+}
+
+#[test]
+fn generated_reading_is_low_confidence_unindexed_and_below_verified_reading() {
+    let engine = Engine::new_indexed(EngineConfig::default(), LiteralOnly).expect("engine");
+    let source = engine.create_source("fixture").expect("source");
+    let original = "未知語";
+    let reading = "michigo";
+    let origin = || {
+        vec![OriginSpan::new(
+            FieldId::new("stem"),
+            0,
+            0..original.len(),
+            0..reading.len(),
+        )]
+    };
+    let generated_provider =
+        ProviderIdentity::new("reading-model", "fixture-1", 1).expect("provider identity");
+    let verified_provider =
+        ProviderIdentity::new("verified-reading", "fixture-1", 1).expect("provider identity");
+    source
+        .apply_batch(
+            Batch::new()
+                .upsert(
+                    Item::new("a-generated")
+                        .field("stem", original)
+                        .representation(RepresentationInput::new(
+                            RepresentationKind::GeneratedReadingRomaji,
+                            reading,
+                            origin(),
+                            generated_provider.clone(),
+                            Confidence::from_percent(40).expect("confidence"),
+                            20,
+                        )),
+                )
+                .upsert(
+                    Item::new("z-verified")
+                        .field("stem", original)
+                        .representation(RepresentationInput::new(
+                            RepresentationKind::ReadingRomaji,
+                            reading,
+                            origin(),
+                            verified_provider,
+                            Confidence::CERTAIN,
+                            0,
+                        )),
+                ),
+        )
+        .expect("readings");
+
+    let snapshot = complete(&engine, reading);
+    assert_eq!(snapshot.results().len(), 2);
+    assert_eq!(
+        snapshot.results()[0].item_id().key_utf8(),
+        Some("z-verified")
+    );
+    assert_eq!(
+        snapshot.results()[0].score().tier(),
+        RankTier::READING_EXACT
+    );
+    let generated = &snapshot.results()[1];
+    assert_eq!(generated.item_id().key_utf8(), Some("a-generated"));
+    assert_eq!(generated.score().tier(), RankTier::GENERAL);
+    assert_eq!(
+        generated.evidence()[0].quality(),
+        MatchQuality::GeneratedReading
+    );
+    assert_eq!(
+        generated.evidence()[0].provider(),
+        Some(&generated_provider)
+    );
+    assert!(
+        generated.evidence()[0]
+            .reasons()
+            .contains(&TransformationReason::GeneratedReading)
+    );
+    let diagnosis = engine
+        .diagnose_candidate(generated.item_id(), snapshot.query_revision())
+        .expect("candidate diagnostic");
+    assert_eq!(diagnosis.priority_at_query_start, Some(false));
+
     engine.shutdown().expect("shutdown");
 }
 

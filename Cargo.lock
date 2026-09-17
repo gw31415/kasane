@@ -550,6 +550,7 @@ dependencies = [
  "crossbeam-channel",
  "dhat",
  "rustmigemo",
+ "serde_json",
  "thiserror",
  "unicode-normalization",
  "unicode-segmentation",

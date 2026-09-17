@@ -220,6 +220,8 @@ impl TargetObservation {
                     RepresentationKind::ReadingRomaji => 2,
                     RepresentationKind::ReadingMixed => 16,
                     RepresentationKind::ReadingMixedRomaji => 32,
+                    RepresentationKind::GeneratedReadingKana => 64,
+                    RepresentationKind::GeneratedReadingRomaji => 128,
                     RepresentationKind::Alias => 4,
                     RepresentationKind::Typing => 8,
                     _ => 0,
@@ -264,6 +266,12 @@ impl TargetObservation {
                         CandidateSurface::Representation(
                             RepresentationKind::ReadingMixedRomaji,
                         ) => 7,
+                        CandidateSurface::Representation(
+                            RepresentationKind::GeneratedReadingKana,
+                        ) => 9,
+                        CandidateSurface::Representation(
+                            RepresentationKind::GeneratedReadingRomaji,
+                        ) => 10,
                         CandidateSurface::Representation(RepresentationKind::Alias) => 4,
                         CandidateSurface::Representation(RepresentationKind::Typing) => 5,
                         CandidateSurface::Representation(_) => 6,
