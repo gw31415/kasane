@@ -915,6 +915,11 @@ pub struct SearchDiagnostics {
 pub struct MemoryDiagnostics {
     pub corpus_items: usize,
     pub staged_items: usize,
+    /// Number of field and derived-text views retained by prepared candidates.
+    pub prepared_text_views_total: usize,
+    /// Number of distinct immutable original/normalized text storages backing
+    /// those views. Overlapping field values may share one storage.
+    pub prepared_text_storages_distinct: usize,
     pub prepared_representations_total: usize,
     pub prepared_representations_distinct: usize,
     pub parent_representation_intern_hits: usize,
@@ -1171,7 +1176,7 @@ impl SearchResult {
             .iter()
             .find(|candidate| candidate.id.as_str() == field)
             .and_then(|field| field.values.get(value_index))
-            .map(|value| value.original.as_str())
+            .map(crate::normalize::PreparedText::original)
     }
 
     pub fn field_ids(&self) -> impl ExactSizeIterator<Item = &FieldId> {

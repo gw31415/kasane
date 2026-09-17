@@ -64,8 +64,8 @@ impl JointCandidate {
             let derived = origin.representation_byte_range();
             if source.start != source_end
                 || derived.start != reading_end
-                || source.end > original.original.len()
-                || derived.end > reading.original.len()
+                || source.end > original.original().len()
+                || derived.end > reading.original().len()
                 || source.start == source.end
                 || derived.start == derived.end
                 || origin.field_id() != first.field_id()
@@ -73,15 +73,17 @@ impl JointCandidate {
             {
                 return None;
             }
-            let original_range = char_range(&original.chars, source)?;
-            let reading_range = char_range(&reading.chars, derived)?;
+            let original_range = char_range(original.chars(), &original.absolute_source(source))?;
+            let reading_range = char_range(reading.chars(), &reading.absolute_source(derived))?;
             if original_range.is_empty() || reading_range.is_empty() {
                 return None;
             }
-            let differs = !original.chars[original_range.clone()]
+            let differs = !original.chars()[original_range.clone()]
                 .iter()
                 .map(|ch| ch.ch)
-                .eq(reading.chars[reading_range.clone()].iter().map(|ch| ch.ch));
+                .eq(reading.chars()[reading_range.clone()]
+                    .iter()
+                    .map(|ch| ch.ch));
             option_chars = option_chars.checked_add(original_range.len())?;
             if differs {
                 option_chars = option_chars.checked_add(reading_range.len())?;
@@ -100,7 +102,7 @@ impl JointCandidate {
             source_end = source.end;
             reading_end = derived.end;
         }
-        if !has_choice || option_chars == 0 || reading_end != reading.original.len() {
+        if !has_choice || option_chars == 0 || reading_end != reading.original().len() {
             return None;
         }
         // The source partition may represent a window within a long name,
@@ -428,12 +430,12 @@ fn run<P: TracePolicy, C: Cancellation>(
         let source_range = segment.source.start as usize..segment.source.end as usize;
         for (chars, reading_option) in [
             (
-                &original.chars
+                &original.chars()
                     [segment.original_chars.start as usize..segment.original_chars.end as usize],
                 false,
             ),
             (
-                &reading.chars
+                &reading.chars()
                     [segment.reading_chars.start as usize..segment.reading_chars.end as usize],
                 true,
             ),
@@ -503,10 +505,12 @@ fn run<P: TracePolicy, C: Cancellation>(
                             } else {
                                 ORIGINAL_MATCHED
                             };
+                        let local_source;
                         let source = if reading_option {
                             &source_range
                         } else {
-                            &ch.source
+                            local_source = original.local_source(ch);
+                            &local_source
                         };
                         let mark = trace.matched(from.mark, source);
                         scratch.next.update(
@@ -859,8 +863,8 @@ mod tests {
         println!(
             "q07_scorer_probe graph_states={} original_chars={} reading_chars={} segments={} option_chars={} direct_two_surface_ns_p50={} direct_two_surface_ns_p95={} joint_ns_p50={} joint_ns_p95={} joint_scratch_bytes={}",
             graph.states.len(),
-            original.chars.len(),
-            reading.chars.len(),
+            original.chars().len(),
+            reading.chars().len(),
             joint.segments.len(),
             joint.option_chars(),
             ordinary_ns[BATCHES / 2],

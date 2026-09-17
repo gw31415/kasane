@@ -11,7 +11,7 @@ use crate::model::{
     Mutation, Normalization, ProducerEpoch, ReplaceMode, RepresentationState, SourceId,
     SourceState, StoreLimits, StoreRevision,
 };
-use crate::normalize::{PreparedChar, PreparedText, prepare};
+use crate::normalize::{PreparedChar, PreparedText, prepare, prepare_related};
 use crate::representation::{
     CandidateText, OriginSpan, ProviderIdentity, RepresentationKind, RepresentationLimits,
 };
@@ -71,7 +71,7 @@ impl ParentRepresentationInterner {
         original_parent: &PreparedText,
         normalization: Normalization,
     ) -> Arc<PreparedRepresentation> {
-        if original_parent.original.len() > MAX_PARENT_INTERN_SOURCE_BYTES {
+        if original_parent.original().len() > MAX_PARENT_INTERN_SOURCE_BYTES {
             self.misses += 1;
             return Arc::new(PreparedRepresentation::from_input(
                 input,
@@ -79,9 +79,9 @@ impl ParentRepresentationInterner {
                 Some(original_parent),
             ));
         }
-        let key =
-            self.hash_builder
-                .hash_one((normalization, original_parent.original.as_str(), &input));
+        let key = self
+            .hash_builder
+            .hash_one((normalization, original_parent.original(), &input));
         if let Some(entries) = self.entries.get_mut(&key) {
             let prior_source_bytes = entries
                 .iter()
@@ -94,10 +94,10 @@ impl ParentRepresentationInterner {
                     .map(|entry| entry.original_parent.len())
                     .sum::<usize>();
             for entry in entries {
-                if entry.original_parent.as_ref() == original_parent.original
+                if entry.original_parent.as_ref() == original_parent.original()
                     && let Some(shared) = entry.representation.upgrade()
                     && shared.kind == input.kind()
-                    && shared.text.original == input.text()
+                    && shared.text.original() == input.text()
                     && shared.origins == input.origins()
                     && shared.provider == *input.provider()
                     && shared.confidence == input.confidence()
@@ -122,7 +122,7 @@ impl ParentRepresentationInterner {
             return prepared;
         }
         while (!self.entries.contains_key(&key) && self.entries.len() >= MAX_PARENT_INTERN_KEYS)
-            || self.retained_source_bytes + original_parent.original.len()
+            || self.retained_source_bytes + original_parent.original().len()
                 > MAX_PARENT_INTERN_RETAINED_SOURCE_BYTES
         {
             let Some(oldest) = self.insertion_order.pop_front() else {
@@ -139,12 +139,12 @@ impl ParentRepresentationInterner {
         if !self.entries.contains_key(&key) {
             self.insertion_order.push_back(key);
         }
-        self.retained_source_bytes += original_parent.original.len();
+        self.retained_source_bytes += original_parent.original().len();
         self.entries
             .entry(key)
             .or_default()
             .push(ParentInternEntry {
-                original_parent: Arc::from(original_parent.original.as_str()),
+                original_parent: Arc::from(original_parent.original()),
                 representation: Arc::downgrade(&prepared),
             });
         prepared
@@ -183,19 +183,22 @@ impl PreparedItem {
                 active_provider.is_some_and(|provider| entry.provider() == provider)
             });
         }
-        let fields: Vec<PreparedField> = fields
+        let mut field_shapes = Vec::with_capacity(fields.len());
+        let mut values = Vec::new();
+        for field in fields {
+            let (id, field_values) = field.into_parts();
+            field_shapes.push((id, field_values.len()));
+            values.extend(field_values);
+        }
+        let mut values = prepare_related(values, normalization).into_iter();
+        let fields: Vec<PreparedField> = field_shapes
             .into_iter()
-            .map(|field| {
-                let (id, values) = field.into_parts();
-                PreparedField {
-                    id,
-                    values: values
-                        .into_iter()
-                        .map(|value| prepare(value, normalization))
-                        .collect(),
-                }
+            .map(|(id, value_count)| PreparedField {
+                id,
+                values: values.by_ref().take(value_count).collect(),
             })
             .collect();
+        debug_assert!(values.next().is_none());
         let parent_value = fields
             .iter()
             .find(|field: &&PreparedField| field.id.as_str() == "parent")
@@ -1143,7 +1146,7 @@ impl Store {
         for field in &prepared.fields {
             item = item.field_values(
                 field.id.as_str(),
-                field.values.iter().map(|value| value.original.clone()),
+                field.values.iter().map(|value| value.original().to_owned()),
             );
         }
         Some(item)
@@ -1175,9 +1178,15 @@ impl Store {
             self.parent_representation_interner.evictions;
         let mut counted = BTreeSet::<usize>::new();
         let mut counted_representations = HashSet::<usize>::new();
+        let mut counted_text_storages = HashSet::<usize>::new();
         for item in self.items.values() {
             if counted.insert(Arc::as_ptr(item) as usize) {
-                add_prepared_item_memory(item, &mut memory, &mut counted_representations);
+                add_prepared_item_memory(
+                    item,
+                    &mut memory,
+                    &mut counted_representations,
+                    &mut counted_text_storages,
+                );
             }
         }
         for (id, source) in &self.sources {
@@ -1198,7 +1207,12 @@ impl Store {
                     replacement.staging.len() * std::mem::size_of::<(ItemId, Arc<PreparedItem>)>();
                 for item in replacement.staging.values() {
                     if counted.insert(Arc::as_ptr(item) as usize) {
-                        add_prepared_item_memory(item, &mut memory, &mut counted_representations);
+                        add_prepared_item_memory(
+                            item,
+                            &mut memory,
+                            &mut counted_representations,
+                            &mut counted_text_storages,
+                        );
                     }
                 }
             }
@@ -1360,6 +1374,7 @@ fn add_prepared_item_memory(
     item: &PreparedItem,
     memory: &mut MemoryDiagnostics,
     counted_representations: &mut HashSet<usize>,
+    counted_text_storages: &mut HashSet<usize>,
 ) {
     memory.item_key_payload_bytes += item.id.key().as_encoded_bytes().len();
     memory.corpus_header_payload_bytes += std::mem::size_of::<PreparedItem>()
@@ -1369,9 +1384,7 @@ fn add_prepared_item_memory(
         memory.corpus_header_payload_bytes +=
             field.id.as_str().len() + field.values.capacity() * std::mem::size_of::<PreparedText>();
         for value in &field.values {
-            memory.original_text_capacity_bytes += value.original.capacity();
-            memory.prepared_char_capacity_bytes +=
-                value.chars.capacity() * std::mem::size_of::<PreparedChar>();
+            add_prepared_text_memory(value, memory, counted_text_storages, false);
         }
     }
     for representation in &item.representations {
@@ -1382,15 +1395,34 @@ fn add_prepared_item_memory(
         memory.prepared_representations_distinct += 1;
         memory.corpus_header_payload_bytes +=
             std::mem::size_of::<PreparedRepresentation>() + 2 * std::mem::size_of::<usize>();
-        memory.derived_text_capacity_bytes += representation.text.original.capacity();
-        memory.prepared_char_capacity_bytes +=
-            representation.text.chars.capacity() * std::mem::size_of::<PreparedChar>();
+        add_prepared_text_memory(&representation.text, memory, counted_text_storages, true);
         memory.origin_span_capacity_bytes +=
             representation.origins.capacity() * std::mem::size_of::<OriginSpan>();
         if let Some(joint) = &representation.joint {
             memory.corpus_header_payload_bytes += joint.retained_capacity_bytes();
         }
     }
+}
+
+fn add_prepared_text_memory(
+    text: &PreparedText,
+    memory: &mut MemoryDiagnostics,
+    counted_text_storages: &mut HashSet<usize>,
+    derived: bool,
+) {
+    memory.prepared_text_views_total += 1;
+    if !counted_text_storages.insert(text.storage_id()) {
+        return;
+    }
+    memory.prepared_text_storages_distinct += 1;
+    if derived {
+        memory.derived_text_capacity_bytes += text.storage_original_capacity();
+    } else {
+        memory.original_text_capacity_bytes += text.storage_original_capacity();
+    }
+    memory.prepared_char_capacity_bytes +=
+        text.storage_char_capacity() * std::mem::size_of::<PreparedChar>();
+    memory.corpus_header_payload_bytes += text.storage_header_bytes();
 }
 
 enum PreparedMutation {
@@ -1427,6 +1459,44 @@ mod tests {
             Confidence::CERTAIN,
             4,
         ))
+    }
+
+    #[test]
+    fn overlapping_file_fields_share_one_prepared_text_storage() {
+        let mut store = Store::default();
+        let source = SourceId::new("files");
+        let epoch = store.create_source(source.clone()).expect("source");
+        let path = "root/000001/project-000001-検索-report.tar.gz";
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(
+                    Item::new(path)
+                        .field("stem", "project-000001-検索-report")
+                        .field("name", "project-000001-検索-report.tar.gz")
+                        .field("path", path)
+                        .field("parent", "000001")
+                        .field_values("extension", ["gz", "tar.gz"]),
+                ),
+                Normalization::default(),
+            )
+            .expect("file item");
+
+        let prepared = store
+            .get(&ItemId::new(source, path))
+            .expect("prepared file item");
+        let storages = prepared
+            .fields
+            .iter()
+            .flat_map(|field| &field.values)
+            .map(PreparedText::storage_id)
+            .collect::<HashSet<_>>();
+        assert_eq!(storages.len(), 1);
+        let memory = store.memory_diagnostics();
+        assert_eq!(memory.prepared_text_views_total, 6);
+        assert_eq!(memory.prepared_text_storages_distinct, 1);
     }
 
     #[test]
@@ -1611,7 +1681,7 @@ mod tests {
         let prepared_parent = prepare(parent.to_owned(), normalization);
         let prepared = interner.get_or_prepare(input.clone(), &prepared_parent, normalization);
         assert!(!Arc::ptr_eq(&prepared, &wrong));
-        assert_eq!(prepared.text.original, input.text());
+        assert_eq!(prepared.text.original(), input.text());
         let same = interner.get_or_prepare(input.clone(), &prepared_parent, normalization);
         assert!(Arc::ptr_eq(&prepared, &same));
         let changed_normalization = Normalization {
@@ -1655,7 +1725,7 @@ mod tests {
             Normalization::default(),
         );
         assert!(!Arc::ptr_eq(&first, &second));
-        assert_eq!(first.text.original, "shoukakinaika");
+        assert_eq!(first.text.original(), "shoukakinaika");
         assert_eq!(interner.retained_source_bytes, 0);
         assert!(interner.entries.is_empty());
 
@@ -2136,7 +2206,7 @@ mod tests {
             .get(&ItemId::new(source, "one"))
             .expect("managed candidate");
         assert!(prepared.representations.is_empty());
-        assert_eq!(prepared.fields[0].values[0].original, "消化器内科");
+        assert_eq!(prepared.fields[0].values[0].original(), "消化器内科");
     }
 
     #[test]

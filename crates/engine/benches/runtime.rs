@@ -1797,10 +1797,12 @@ fn emit_memory_sample(
     );
     writeln!(
         output,
-        "{{\"schema\":\"{SCHEMA}\",\"type\":\"memory\",\"checkpoint\":\"{checkpoint}\",\"mode\":\"{}\",\"base_items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"corpus_items\":{},\"staged_items\":{},\"item_key_payload_bytes\":{},\"original_text_capacity_bytes\":{},\"derived_text_capacity_bytes\":{},\"prepared_char_capacity_bytes\":{},\"origin_span_capacity_bytes\":{},\"corpus_header_payload_bytes\":{},\"candidate_order_payload_bytes\":{},\"candidate_order_last_update_pair_payload_bytes\":{},\"index_tracking_payload_bytes\":{},\"index_key_capacity_bytes\":{},\"index_posting_payload_bytes\":{},\"cache_entry_payload_bytes\":{},\"queued_job_header_capacity_bytes\":{},\"worker_channel_slot_payload_bytes\":{},\"worker_scratch_capacity_bytes\":{},\"latest_snapshot_payload_bytes\":{},\"dictionary_payload_bytes\":{dictionary},\"counted_payload_bytes\":{},\"heap_current_requested_bytes\":{heap_current},\"heap_peak_requested_bytes\":{heap_peak},\"heap_total_requested_bytes\":{heap_total},\"heap_total_blocks\":{heap_blocks},\"process_rss_kib\":{rss_kib}}}",
+        "{{\"schema\":\"{SCHEMA}\",\"type\":\"memory\",\"checkpoint\":\"{checkpoint}\",\"mode\":\"{}\",\"base_items\":{items},\"top_k\":{top_k},\"sample\":{sample},\"corpus_items\":{},\"staged_items\":{},\"prepared_text_views_total\":{},\"prepared_text_storages_distinct\":{},\"item_key_payload_bytes\":{},\"original_text_capacity_bytes\":{},\"derived_text_capacity_bytes\":{},\"prepared_char_capacity_bytes\":{},\"origin_span_capacity_bytes\":{},\"corpus_header_payload_bytes\":{},\"candidate_order_payload_bytes\":{},\"candidate_order_last_update_pair_payload_bytes\":{},\"index_tracking_payload_bytes\":{},\"index_key_capacity_bytes\":{},\"index_posting_payload_bytes\":{},\"cache_entry_payload_bytes\":{},\"queued_job_header_capacity_bytes\":{},\"worker_channel_slot_payload_bytes\":{},\"worker_scratch_capacity_bytes\":{},\"latest_snapshot_payload_bytes\":{},\"dictionary_payload_bytes\":{dictionary},\"counted_payload_bytes\":{},\"heap_current_requested_bytes\":{heap_current},\"heap_peak_requested_bytes\":{heap_peak},\"heap_total_requested_bytes\":{heap_total},\"heap_total_blocks\":{heap_blocks},\"process_rss_kib\":{rss_kib}}}",
         mode.as_str(),
         memory.corpus_items,
         memory.staged_items,
+        memory.prepared_text_views_total,
+        memory.prepared_text_storages_distinct,
         memory.item_key_payload_bytes,
         memory.original_text_capacity_bytes,
         memory.derived_text_capacity_bytes,

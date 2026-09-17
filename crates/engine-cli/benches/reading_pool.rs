@@ -35,15 +35,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .get(1)
         .map_or(Ok(900), |value| value.parse::<usize>())?;
     let cancel = arguments.get(2).is_some_and(|value| value == "cancel");
+    let search_workers = match arguments.get(3) {
+        Some(value) => value.parse::<usize>()?,
+        None => thread::available_parallelism()?.get(),
+    };
     if !(1..=3).contains(&workers) || noise == 0 || noise > 9_000 {
         return Err("workers must be 1..=3 and noise must be 1..=9000".into());
     }
+    let search_workers =
+        NonZeroUsize::new(search_workers).ok_or("search workers must be greater than zero")?;
 
     let rss_stop = Arc::new(AtomicBool::new(false));
     let rss_peak = Arc::new(AtomicUsize::new(0));
     let rss_sampler = sample_rss(Arc::clone(&rss_stop), Arc::clone(&rss_peak));
     let started = Instant::now();
-    let engine = Engine::new_indexed(config(), RomanKanaExpander::standard())?;
+    let engine = Engine::new_indexed(config(search_workers), RomanKanaExpander::standard())?;
     let outcomes = Arc::new(Mutex::new(Vec::with_capacity(noise + 1)));
     let admissions = Arc::new(Mutex::new(HashMap::<ItemRevision, Instant>::new()));
     let mut lanes = Vec::with_capacity(workers);
@@ -264,6 +270,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "schema": SCHEMA,
             "type": "sample",
             "workers": workers,
+            "search_workers": search_workers.get(),
             "noise": noise,
             "cancel": cancel,
             "machine_cores": thread::available_parallelism().map(NonZeroUsize::get).unwrap_or(0),
@@ -293,7 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn config() -> EngineConfig {
+fn config(worker_count: NonZeroUsize) -> EngineConfig {
     EngineConfig {
         profile: SearchProfile::default()
             .field_cost("stem", 0)
@@ -302,6 +309,7 @@ fn config() -> EngineConfig {
             .romaji_typo(TypoConfig::default())
             .default_field_cost(8),
         result_limit: NonZeroUsize::new(50).expect("result limit"),
+        worker_count,
         ..EngineConfig::default()
     }
 }

@@ -727,3 +727,65 @@ QueryProgramは入力順のterm配列を維持したまま、最大32件のindex
 ANDのいずれかが明確に不一致なら候補全体は不一致である。一方、先に評価したtermがDP上限等の非cancel errorになっても、別termが不一致なら候補は不一致と確定できる。このため最初の非cancel errorを一時保持し、残りに不一致がなければ最後にerrorを返す。cancelは直ちに返す。全termが一致した場合の最悪RankTier、cost合計、field/value束縛集合と切替costは可換なので従来値を保つ。入力順とscore順で、同一値一致、別field一致、一部だけ一致、完全不一致のScoreを比較し、MatchEvidenceのquery rangeが入力順の`0..6, 7..17`であることを固定した。
 
 release-only microprobeでは`common needlemark`に対して`common`だけを含む候補を25万回評価した。選択的な順序は合計4,399,833 ns・17 ns/call、入力順は355,159,875 ns・1,420 ns/callだった。これは長い稀語の必要条件で直ちに落ちるよう作った約83倍のmicrocaseであり、全候補走査、成功するAND、trace、Snapshot、UIを含む実corpusの改善率ではない。P16は固定heuristicとして採用し、実ログ頻度や学習したselectivityで順序を変える案はR08と同じ関連度・分布データが得られるまで追加しない。次はP17として、原文と正規化文字列の重複保持を計測し、原文offset viewへ移せる範囲を比較する。
+
+## 50. P17重なる原文・PreparedCharのoffset view（2026-09-17）
+
+ファイル型候補ではstem、拡張子込みname、parent、単純/複合extensionがpathの部分文字列であるにもかかわらず、従来の`PreparedText`は各値ごとに原文`String`と正規化済み`PreparedChar`を保持していた。10,000候補×6値の基準では原文1,630,000 Bに対してPreparedChar 26,880,000 Bであり、原文だけの`Arc<str>`化では主な重複を解消できなかった。
+
+`PreparedText`を不変storageの`Arc`、原文byte range、文字range、ASCII maskへ分けた。同じItemの値を長い順に準備し、ある値が別値の部分範囲であって、単独で正規化した場合と正規化文字、語/camel/path境界、ローカル原文rangeが完全に同じ場合だけstorageを共有する。field/value ID、field cost、Evidence、Highlightは各viewのローカルrangeを使う。境界意味が変わる`xfoobar`内の`foobar`は共有しない。探索はItem当たり合計1 MiB、値当たり16出現に制限し、上限時は独立storageへ戻るだけで候補や一致を省かない。候補IDは従来どおりOSの`OsString`であり、損失表示を同一性へ使わない。
+
+専用releaseベンチは`root/000001/project-000001-検索-report.tar.gz`型の候補を作り、最後のstem完全一致を照合した。10,000件×5標本では60,000 viewが10,000 storageになった。fullの計上payload中央値は37,794,795→19,354,795 B、RSS checkpointは52,416→34,576 KiB、indexedは49,000,997→30,560,997 B、83,968→65,792 KiBだった。一方、登録中央値はfull 75,490→84,811 μs、indexed 106,437→114,703 μs、検索中央値は4,811→5,111 μs、5,317→5,587 μsだった。10万件の各1標本ではfull/indexedの計上payloadが377,367,323/488,363,901 Bから192,967,323/303,963,901 B、RSSが450,304/772,080 KiBから258,608/577,712 KiBへ減った。登録は782,605/1,135,182 μsから897,385/1,215,672 μsへ増え、検索は65,700/64,659 μsから63,383/65,482 μsで単一標本上の明確な差はない。
+
+メモリ削減が大きく、共有可否が検索意味を変えず、上限超過も完全性を落とさないためP17を採用する。MemoryDiagnosticsはview総数と異なるstorage数を追加し、原文・PreparedChar容量をstorage単位で一度だけ数える。索引のstem key/posting、Item key、読み表現は別payloadであり、I04/I05または既存P20の候補間parent表現共有の範囲で扱う。次はP18として、検索worker既定数と読み/I/O/描画の同時実行をCPU数別に比較する。
+
+## 51. P18サンプルCLIの検索worker上限（2026-09-17）
+
+`EngineConfig::default()`は利用可能なCPU並列数を検索workerに使う。単独のライブラリ利用では妥当な既定値になり得る一方、サンプルCLIは検索pool以外にcoordinator、発見、実Lindera読み付与、ticket送出、入力・描画のthreadを同時に動かす。そこで`reading_pool`へ検索worker数の指定とJSON記録を加え、別processで順序を交代する`bench_worker_contention.py`を作った。実IPADIC、読みworker 1本、同じ候補・query・結果検査で検索worker 1/2/4/6/8本を比較した。
+
+901件・各5標本では2–8本が近く、query完了p95は8本が1,791 μs、4本が1,834 μs、2本が1,861 μs、p99は2本が1,924 μsで最小だった。1本はp50/p95/p99が1,563/2,037/2,451 μsで遅かった。9,001件・各3標本・各90 query観測では、2本のp50/p95/p99が10,037/10,705/11,095 μs、4本が9,980/11,050/11,593、6本が10,139/11,259/11,820、8本が10,099/11,355/11,727だった。目的候補の初回表示は2本646.7–665.4 msに対し8本675.4–688.2 ms、読み完了p95も2本80.6–81.1 msに対し8本85.3–91.9 msだった。process RSSは各方式で重なるが、Engine計上payloadはworkerごとのchannel/scratch分だけ2本が最小だった。
+
+9,001件を途中キャンセルした各3標本では全方式が未開始1,033 ticketを取り消し、drainは0.936–1.160 msだった。query完了p95/p99は2本10,652/10,993 μs、4本11,177/11,411、6本11,416/12,268、8本11,150/12,284で、2本が最小だった。この計測はApple M3/macOS、8論理・8物理CPUの固定課題であり、異なるCPU数や検索だけの最大throughputに対する普遍的な最適値ではない。
+
+ライブラリの既定値を固定2本へ変更すると、検索だけを行う組み込み側の並列性まで一律に制限する。P18では`EngineConfig::default()`を維持し、発見・読み・画面更新を常に併走させるサンプルCLIの`cli_engine_config()`だけを`min(available_parallelism, 2)`とする。引数や環境変数は増やさず、1 CPUでは1本、2 CPU以上では2本という一つの規則にした。完全候補集合、score、Evidence、キャンセル契約はworker数に依存しない。次はI04/I05として、索引key/postingの圧縮基底と小さな更新層を、現在の可変BTree構造と同じCandidate Recallで比較する。
+
+## 52. I04/I05可変postingと差分更新の比較（2026-09-17）
+
+現行索引は候補IDを一度だけ`u32` slotへ対応付け、postingを`BTreeSet<u32>`で持つ。I04ではpostingだけを昇順`Vec<u32>`へ変える方式と、32件まではVec・超過時はBTreeSetへ昇格する方式を試作した。10万件・各3標本・同じrelease runtime課題で完成結果を一致させ、登録、検索、256件更新、Atomic全置換、MemoryDiagnosticsとRSS checkpointを比較した。
+
+直接Vecは登録p50を563.6→495.7 ms、最初のRSS checkpointを381,456→369,120 KiBへ下げたが、256件更新を2.668→49.953 ms、10万件Atomic置換を126.0→4,858.8 msへ悪化させた。共通文字・gramの長い配列からslotを削除するたびに後続要素を移動するためである。ハイブリッドは更新2.710 ms・Atomic 122.1 msで基準に近かったが、RSSは381,792 KiB、Engine計上payloadも減らなかった。小postingごとのVecもheap allocationを持ち、enum分を加えた構造では期待した削減が得られなかった。両案とも元へ戻し、I04のlive posting置換としては不採用とした。
+
+I05では同じslotを保ち、旧/新の全key集合の差だけpostingへ反映する方式も比較した。Atomic置換p50は126.0→120.8 msになったが、provider切替は0.656→0.772 ms、読み削除は0.055→0.069 msへ悪化し、登録・検索・メモリに改善はなかった。StoreChangeが変更理由を持たないため、読みだけの更新でも原表記stem・boundary・gramを全て再構築して差集合を取る費用が残る。この試作も元へ戻した。
+
+ここで採用するのは方式ではなく境界である。live更新可能な一つのcontainerを単純な圧縮配列へ置換しない。原表記と派生読みを別層にするなら、Storeがoriginal/derived/bothの変更種別を明示し、索引が不変側のkey集合を作り直さないAPIを先に設ける。圧縮するなら不変基底、追加delta、slot世代付きtombstone、再構築閾値をまとめてI07として測る。現行BTree postingはその比較器ができるまで維持する。次はI06として、最終全走査を除外できる安全な必要条件が現行の全変換経路にあるかを監査する。
+
+## 53. I02/I03優先順と索引自動選択の採否（2026-09-17）
+
+現行I02は、stem原文/正規化完全一致、候補読み完全一致、別名、接頭辞、読み接頭辞、境界略称、候補読み由来の子音列を段階順に置く。その後、query graphの先頭文字postingとstemの2/3-gramをpostingの希少度順に使う。候補IDは全段階で重複除去し、同じ候補の別読み数を加点しない。AND節の実行順はP16で厳密span、単一路、複数経路と選択性を使うが、第一段で節postingを交差して候補を除外しない。
+
+固定件数を統計推定やfield密度へ置換するには、実queryごとの第一段正解集合が必要である。現在ある手保証fixtureは少数で、長いgapは意図的に第一段から外れる。少数fixtureに合う新しい上限・重みは追加せず、既存の希少度順と全走査を採用範囲とする。これはI02の一般最適性を示さず、関連度付き実課題が得られた場合の比較基準である。
+
+I03のCLI自動切替も採用しない。10万件の過去3標本ではindexedが初回結果をわずかに早めた一方で登録を増やし、100万件一標本ではindexedの初回・完了・RSSが悪化した。これに対し、短い候補読みや`konkai`のような少数一致ではindexedの初回正解が大きく早いfixtureがある。件数だけではqueryの選択性や読み到着を判断できず、fullからindexedへ途中移行すると索引再構築の停止時間と二重保持peakが生じる。サンプルCLIは常に完全走査を後段に持つindexedを継続し、ライブラリ利用者には`Engine::new`と`Engine::new_indexed`の明示選択を残す。
+
+## 54. I06–I08最終除外・圧縮基底・外部matcherの境界（2026-09-17）
+
+I06で現行priority索引を最終候補除外へ使う案は不採用とする。文字postingは候補当たり16件、stemのbigram/trigramは各8件、boundary/子音signatureも各4件であり、全フィールド・全表現の必要条件ではない。query側にも辞書DAG、長音・促音・拗音、予測、候補読みとのjoint照合、限定typoがある。700 decoyの固定fixtureでは`abc`に対する`axxxbxxxc`がpriority外でも最終matcherで一致・表示される。現在のScoreはfield、gap、prediction、変換costと順位区分を含み、postingだけから将来の最大bonusを含む安全な上界を作っていない。従って索引はschedule順だけに使い、Coverage::Completeまで全候補を評価する。
+
+I07の静的FST/圧縮基底は、I04のdrop-in配列化では代替できない。導入には、不変基底を確定するepoch、読み到着を受ける別delta、slot再利用を誤らない世代付きtombstone、検索中snapshotと再構築の切替、再構築閾値とpeak RAMの契約が必要である。サンプルCLIは発見直後から検索し、その後も読みが到着するため、起動時に安定した全語彙がない。100万件の現行indexed smokeで全走査より有利という証拠もなく、I04の比較では更新可能な単一配列が大幅に退行した。依存と永続形式を追加せず、上記四つを一体で比較できる段階までdeferredとする。
+
+I08のnucleo等も製品matcherへ追加しない。一般ASCII subsequenceの比較器としては有用だが、現行契約の辞書DAG、候補読み・別名の出典、保護された数字/記号、複数AND、field/value束縛、OS ID、原文書記素ハイライト、候補版と動的削除を単独では満たさない。ASCII完全一致はP15、AND早期不一致はP16で専用fast pathを既に持つ。実英字課題で残る照合費用が支配的と確認されるまでは、別matcherへの変換・結果位置の再投影費用を製品経路へ加えない。
+
+## 55. P08/P09/P20と常駐運用の採否（2026-09-17）
+
+P08の永続cacheとP09のfilesystem watcherは、このサンプルCLIには導入しない。CLIはカレントディレクトリから一件を選んで終了し、daemon・常駐index・cache保存先・保持期間・権限境界を持たない。永続cacheを正しくするには、OSネイティブ名、file identity、mtimeだけでは検出できない置換、辞書・読み規則・normalizer版、権限変更、削除・rename、非UTF-8名を再検証する必要があり、短い一回利用で検証I/Oが利益を上回る可能性がある。watcherもイベント欠落を再走査で補う台帳と、選択中IDのrename/delete規則が必要である。常駐利用の要求とsession長の観測がない状態では、stale候補を作る面積を増やさない。現在は起動ごとの公平な巡回探索、原表記の即時登録、process内provider cacheを採用範囲とする。
+
+P20の安全な下界枝刈りも採用しない。P15の完全一致fast pathとP16のAND節順序は一候補内の仕事を安全に減らすが、別候補を最終評価から外さない。現行のbounded bonus、field切替、query graph、joint読み、typoを含む将来cost下界を状態へ持たず、既存priority索引も必要条件ではない。近似の時間・beam上限を通常の`Coverage::Complete`として返す変更は行わない。将来、厳密なcontiguous専用modeなどで必要条件を証明できる場合だけ、全走査oracleとの同値を先に固定する。
+
+## 56. E09–E11の現行状態整理（2026-09-17）
+
+E09として`search-quality-plan.md`のA/B/C表を現行コードへ更新した。候補側Lindera/IPADIC読みは実験待ちではなく、辞書指定の有無にかかわらずCLIで非同期登録する。辞書指定時は入力側RustMigemo＋二語分割と候補側読みを同じScoreで扱うC、辞書なしは標準ローマ字変換＋候補側読みのB/D比較に相当する。圧縮基底と学習順位は未採用と明記する。
+
+E10の現在変更可能な版境界は、query/dictionary generation、Store/Item revision、Source epoch、provider identity/name/version/generation、candidate-index generationである。Snapshotはこれらとnormalizer/rankingの固定版を持つ。辞書交換はqueryを再コンパイルし、provider交換・無効化は旧派生表現をvisible/Atomic stagingの両方から除去し、遅い旧epoch/revision/provider結果を拒否する。normalizationとSearchProfileはEngineConfig作成後に変更するAPIがないため、現在は同一Engine内の部分無効化対象ではない。将来runtime変更APIを加えるなら、固定値`normalizer=1`/`ranking=1`のままにせずfingerprintと再準備範囲を先に定義する。
+
+E11の実利用課題・選好学習はdeferredとする。リポジトリには同意済みのquery、入力方式、候補集合、選択/正解なし、user/session境界がない。CLI traceは件数・時刻・状態をローカルファイルへ任意出力するだけで、query本文やファイル名を通常eventへ保存・外部送信しない。合成fixtureと利用者データを混ぜず、同意と保存期間・匿名化・分割単位が決まるまで学習順位や入力方式別混同行列を作らない。
+
+これで計画表の各案は、採用、比較後に不採用、または導入条件付きdeferredのいずれかへ分類した。P17/P18差分はall-features/no-default-featuresのtestとClippy、fmt、計測器構文、diff検査を通し、文書・計測器を含む変更集合のレビューを完了した。

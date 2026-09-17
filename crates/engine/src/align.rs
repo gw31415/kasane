@@ -316,7 +316,7 @@ where
     if let Some(summary) = exact_single_path_summary(graph, candidate, max_cells, cancellation)? {
         return Ok(Some(AlignmentTrace {
             summary,
-            positions: (0..candidate.chars.len()).collect(),
+            positions: (0..candidate.chars().len()).collect(),
         }));
     }
     let mut scratch = Scratch::default();
@@ -388,10 +388,10 @@ where
     let Some(path) = graph.single_path() else {
         return Ok(None);
     };
-    if path.len() != candidate.chars.len()
+    if path.len() != candidate.chars().len()
         || !path
             .iter()
-            .zip(&candidate.chars)
+            .zip(candidate.chars())
             .all(|(left, right)| *left == right.ch)
     {
         return Ok(None);
@@ -399,7 +399,7 @@ where
     let required = graph
         .states
         .len()
-        .saturating_mul(candidate.chars.len())
+        .saturating_mul(candidate.chars().len())
         .saturating_mul(MODE_COUNT);
     if required > max_cells {
         return Err(AlignError::ResourceLimit {
@@ -437,7 +437,7 @@ where
     let required = graph
         .states
         .len()
-        .saturating_mul(candidate.chars.len())
+        .saturating_mul(candidate.chars().len())
         .saturating_mul(MODE_COUNT);
     if required > max_cells {
         return Err(AlignError::ResourceLimit {
@@ -461,7 +461,7 @@ where
     if cancellation.is_cancelled() {
         return Err(AlignError::Cancelled);
     }
-    for (candidate_position, candidate_char) in candidate.chars.iter().enumerate() {
+    for (candidate_position, candidate_char) in candidate.chars().iter().enumerate() {
         for &cell_index in &scratch.current_active {
             processed_cells = processed_cells.saturating_add(1);
             if processed_cells >= next_cancel_check {
@@ -531,7 +531,10 @@ where
                     target.mark
                 };
                 if let Some(interpretation) = graph.states[edge.to].accepting {
-                    let trailing = candidate.chars.len().saturating_sub(candidate_position + 1);
+                    let trailing = candidate
+                        .chars()
+                        .len()
+                        .saturating_sub(candidate_position + 1);
                     let total = add(
                         add(
                             matched_cost,
@@ -564,11 +567,11 @@ where
 }
 
 fn mark_quality(candidate: &PreparedText, mark: MatchMark) -> AlignmentQuality {
-    if mark.first == 0 && mark.length == candidate.chars.len() && mark.contiguous {
+    if mark.first == 0 && mark.length == candidate.chars().len() && mark.contiguous {
         AlignmentQuality::Exact
     } else if mark.first == 0 && mark.contiguous {
         AlignmentQuality::Prefix
-    } else if mark.contiguous && candidate.chars[mark.first].boundary != Boundary::None {
+    } else if mark.contiguous && candidate.chars()[mark.first].boundary != Boundary::None {
         AlignmentQuality::Boundary
     } else if mark.contiguous {
         AlignmentQuality::Contiguous
@@ -578,8 +581,8 @@ fn mark_quality(candidate: &PreparedText, mark: MatchMark) -> AlignmentQuality {
 }
 
 fn positions_quality(candidate: &PreparedText, positions: &[usize]) -> AlignmentQuality {
-    if positions.len() == candidate.chars.len()
-        && positions.iter().copied().eq(0..candidate.chars.len())
+    if positions.len() == candidate.chars().len()
+        && positions.iter().copied().eq(0..candidate.chars().len())
     {
         AlignmentQuality::Exact
     } else if positions.iter().copied().eq(0..positions.len()) {
@@ -588,7 +591,7 @@ fn positions_quality(candidate: &PreparedText, positions: &[usize]) -> Alignment
         .windows(2)
         .all(|window| window[1] == window[0] + 1)
     {
-        if candidate.chars[positions[0]].boundary != Boundary::None {
+        if candidate.chars()[positions[0]].boundary != Boundary::None {
             AlignmentQuality::Boundary
         } else {
             AlignmentQuality::Contiguous
@@ -611,10 +614,10 @@ where
     let Some(path) = graph.single_path() else {
         return Ok(None);
     };
-    if path.is_empty() || path.len() > candidate.chars.len() {
+    if path.is_empty() || path.len() > candidate.chars().len() {
         return Ok(None);
     }
-    let required = path.len().saturating_mul(candidate.chars.len());
+    let required = path.len().saturating_mul(candidate.chars().len());
     if required > max_cells {
         return Err(AlignError::ResourceLimit {
             actual: required,
@@ -628,36 +631,36 @@ where
         return Ok(None);
     };
     let mut best: Option<AlignmentTrace> = None;
-    for start in 0..=candidate.chars.len() - path.len() {
+    for start in 0..=candidate.chars().len() - path.len() {
         if start & 4_095 == 0 && cancellation.is_cancelled() {
             return Err(AlignError::Cancelled);
         }
         if !path
             .iter()
-            .zip(&candidate.chars[start..start + path.len()])
+            .zip(&candidate.chars()[start..start + path.len()])
             .all(|(left, right)| *left == right.ch)
         {
             continue;
         }
-        let boundary_bonus = match candidate.chars[start].boundary {
+        let boundary_bonus = match candidate.chars()[start].boundary {
             Boundary::None => 0,
             Boundary::Word => costs.boundary_bonus,
             Boundary::Uppercase => costs
                 .boundary_bonus
                 .saturating_add(costs.uppercase_boundary_bonus),
         };
-        let trailing = candidate.chars.len() - start - path.len();
+        let trailing = candidate.chars().len() - start - path.len();
         let cost = costs
             .leading
             .saturating_mul(saturating_u32(start))
             .saturating_sub(boundary_bonus)
             .saturating_add(costs.trailing.saturating_mul(saturating_u32(trailing)))
             .saturating_add(interpretation.cost);
-        let quality = if start == 0 && path.len() == candidate.chars.len() {
+        let quality = if start == 0 && path.len() == candidate.chars().len() {
             AlignmentQuality::Exact
         } else if start == 0 {
             AlignmentQuality::Prefix
-        } else if candidate.chars[start].boundary != Boundary::None {
+        } else if candidate.chars()[start].boundary != Boundary::None {
             AlignmentQuality::Boundary
         } else {
             AlignmentQuality::Contiguous
@@ -693,7 +696,7 @@ where
     C: Cancellation,
 {
     let mut next = 0usize;
-    for (position, candidate_char) in candidate.chars.iter().enumerate() {
+    for (position, candidate_char) in candidate.chars().iter().enumerate() {
         if position & 4_095 == 0 && cancellation.is_cancelled() {
             return Err(AlignError::Cancelled);
         }
@@ -1049,15 +1052,15 @@ mod tests {
                 cost = add(
                     cost,
                     costs.trailing
-                        * saturating_u32(candidate.chars.len() - positions.last().unwrap() - 1),
+                        * saturating_u32(candidate.chars().len() - positions.last().unwrap() - 1),
                 );
                 if best.is_none_or(|current| cost < current) {
                     *best = Some(cost);
                 }
                 return;
             }
-            for position in candidate_start..candidate.chars.len() {
-                if candidate.chars[position].ch == query[query_position] {
+            for position in candidate_start..candidate.chars().len() {
+                if candidate.chars()[position].ch == query[query_position] {
                     positions.push(position);
                     visit(
                         query,
@@ -1091,7 +1094,7 @@ mod tests {
     }
 
     fn boundary_bonus(candidate: &PreparedText, position: usize, costs: AlignmentCosts) -> u32 {
-        match candidate.chars[position].boundary {
+        match candidate.chars()[position].boundary {
             Boundary::None => 0,
             Boundary::Word => costs.boundary_bonus,
             Boundary::Uppercase => costs

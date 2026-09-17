@@ -76,3 +76,7 @@ harness = false
 [[bench]]
 name = "query_extension_priority"
 harness = false
+
+[[bench]]
+name = "field_views"
+harness = false

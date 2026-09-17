@@ -94,6 +94,9 @@ mise exec -- cargo run -p kasane-cli -- \
 `ReadingScoreProfile`へ集約し、その全値をprovider versionへ含めます。現在の既定値は
 既存挙動を保つための未校正値で、実利用者の検索意図から推定した確率ではありません。
 サンプルCLIに調整用引数は設けず、異なるprofileはベンチマークからのみ比較します。
+探索・読み解析・画面更新を同時に進めるため、サンプルCLIの検索workerは利用可能な
+CPUが2本以上でも最大2本に抑えます。ライブラリの`EngineConfig::default()`は従来どおり
+利用可能な並列数を使い、組み込み側は`worker_count`で用途に合わせて指定できます。
 
 入力編集には rustyline の Emacs モードを使います。上下キーまたは `Ctrl-P` / `Ctrl-N`
 で候補を移動し、Enter で選択した相対パスを出力します。候補の一致位置は表示する
@@ -291,6 +294,11 @@ Storeは候補ID順の不変chunk列も保持し、検索開始時にはその�
 通常の追加・更新・削除では変更が入ったchunkだけを作り直し、大量のAtomic置換では
 一度だけ全列を作り直します。実行中workerは旧列を使い、結果受信時には現行Item版を
 確認します。
+一つのItem内でstem・name・path・parent・extensionが同じ原文の部分範囲であり、
+単独正規化と文字・語境界・原文rangeが完全に一致する場合は、原文とPreparedCharの
+不変storageを共有し、各fieldにはoffset viewだけを保持します。field ID、value index、
+field cost、ローカルbyte rangeは独立したままです。表示用文字列はItem IDではなく、
+非UTF-8のOS名は従来どおり `OsString` の候補IDで区別します。
 全 Item の評価キャッシュは `Score` と制限情報を保持し、表示対象のMatchEvidenceと
 Highlightは候補版・クエリ版ごとに共有して進捗公開で再利用します。`Engine::set_result_limit`
 は評価済み候補を再検索せずに表示上限を変え、追加された候補だけをトレースします。

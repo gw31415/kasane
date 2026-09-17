@@ -54,8 +54,9 @@ For on-demand memory accounting, set `KASANE_BENCH_MEMORY=1`. This emits
 opt-in Atomic-rebuild checkpoint. The normal timing run leaves the setting
 off, since walking every candidate and index posting would perturb later
 measurements. The public `Engine::memory_diagnostics()` API counts known
-retained payload: candidate keys, original and derived `String` capacities,
-normalized `PreparedChar` capacities (including source ranges), origin spans,
+retained payload: candidate keys, distinct original and derived text-storage
+capacities, normalized `PreparedChar` capacities (including source ranges),
+the total number of text views and distinct backing storages, origin spans,
 corpus headers, candidate order chunks, index tracking/key/posting payload,
 cache entry payload, queued-job headers, the
 latest Snapshot payload, and dictionary payload when the expander can report
@@ -1331,3 +1332,126 @@ only the common term. Reordered scoring took 17 ns/call and input-order scoring
 easy rejection microcase and excludes candidate iteration, successful AND
 matches, trace construction, publication, and UI. It demonstrates the avoided
 work without predicting corpus-level latency.
+
+## Overlapping field text views
+
+`crates/engine/benches/field_views.rs` builds file-shaped candidates whose
+stem, name, parent, simple/compound extensions, and path overlap. Before P17,
+each value retained its own original `String` and normalized `PreparedChar`
+array. The shared implementation prepares the values independently, then uses
+an offset view only when characters, boundaries, and local source ranges equal
+the independent result. View discovery is bounded to 1 MiB of searched backing
+text and 16 occurrences per value; exhausting that optional optimization keeps
+an independent value and cannot remove a match.
+
+```sh
+KASANE_FIELD_VIEW_SIZES=10000 KASANE_FIELD_VIEW_SAMPLES=5 \
+KASANE_FIELD_VIEW_MODE=full \
+  cargo bench -p kasane-engine --bench field_views
+# Repeat with KASANE_FIELD_VIEW_MODE=indexed.
+```
+
+The 2026-09-17 Apple M3/macOS release comparison used commit `6a9d1ee` as the
+detached-storage baseline and the P17 worktree as the shared-storage build.
+For 10,000 candidates, all 60,000 values were backed by 10,000 distinct
+storages and the exact last-ID stem remained first in every sample.
+
+| Mode | Metric | Detached median | Shared median | Change |
+| --- | --- | ---: | ---: | ---: |
+| full | counted payload | 37,794,795 B | 19,354,795 B | -48.8% |
+| full | process RSS checkpoint | 52,416 KiB | 34,576 KiB | -34.0% |
+| full | ingest | 75,490 us | 84,811 us | +12.3% |
+| full | exact search | 4,811 us | 5,111 us | +6.2% |
+| indexed | counted payload | 49,000,997 B | 30,560,997 B | -37.6% |
+| indexed | process RSS checkpoint | 83,968 KiB | 65,792 KiB | -21.6% |
+| indexed | ingest | 106,437 us | 114,703 us | +7.8% |
+| indexed | exact search | 5,317 us | 5,587 us | +5.1% |
+
+At 100,000 candidates, one separate-process sample reduced counted payload
+from 377,367,323 to 192,967,323 B in full mode and from 488,363,901 to
+303,963,901 B in indexed mode. RSS checkpoints fell from 450,304 to 258,608
+KiB and from 772,080 to 577,712 KiB. Full/indexed ingest changed from
+782,605/1,135,182 us to 897,385/1,215,672 us. Exact search was
+65,700/64,659 us before and 63,383/65,482 us after; a single sample does not
+establish a search-speed change. Index keys/postings still copy their own
+payload and remain part of I04/I05 rather than this field-view optimization.
+
+## Search workers under concurrent reading updates
+
+`scripts/bench_worker_contention.py` runs the real Lindera/IPADIC reading
+provider while repeatedly completing `konkai` searches. Each search-worker
+count runs in a separate process; mode order rotates and reverses between
+samples. The underlying `reading_pool` benchmark accepts a fourth positional
+search-worker count and reports it in every JSON sample.
+
+```sh
+cargo bench -p kasane-cli --bench reading_pool --no-run
+python3 scripts/bench_worker_contention.py \
+  --samples 3 --noise-files 9000 --search-workers 2,4,6,8
+python3 scripts/bench_worker_contention.py \
+  --samples 3 --noise-files 9000 --search-workers 2,4,6,8 --cancel
+```
+
+The 2026-09-17 Apple M3/macOS run had eight logical and eight physical CPUs,
+one reading worker, 9,001 registered files, and 90 completed query observations
+per search-worker count. Two search workers had the lowest complete-query tail,
+the earliest reading-completion range, and the smallest counted engine payload.
+
+| Search workers | Query p50 / p95 / p99 us | First correct range us | Reading p95 range us | RSS range KiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 10,037 / 10,705 / 11,095 | 646,733–665,372 | 80,635–81,143 | 197,120–197,584 |
+| 4 | 9,980 / 11,050 / 11,593 | 673,775–684,004 | 86,414–86,928 | 196,800–197,792 |
+| 6 | 10,139 / 11,259 / 11,820 | 671,656–683,079 | 85,060–86,611 | 196,752–197,792 |
+| 8 | 10,099 / 11,355 / 11,727 | 675,411–688,237 | 85,297–91,881 | 198,064–198,160 |
+
+Cancellation stopped 1,033 unstarted reading jobs in every sample. Two search
+workers again had the lowest p95/p99 query latency, while queue drain stayed
+below 1.2 ms for every mode.
+
+| Search workers | Cancel query p50 / p95 / p99 us | Drain range us | Counted payload B |
+| ---: | ---: | ---: | ---: |
+| 2 | 10,013 / 10,652 / 10,993 | 985–1,011 | 122,160,888 |
+| 4 | 10,139 / 11,177 / 11,411 | 936–1,042 | 122,166,296 |
+| 6 | 10,006 / 11,416 / 12,268 | 969–1,160 | 122,171,704 |
+| 8 | 10,122 / 11,150 / 12,284 | 973–1,056 | 122,177,112 |
+
+A smaller 901-file comparison with five samples showed all two-through-eight
+worker modes close: eight workers had the lowest p95 (1,791 us), two workers
+had the lowest p99 (1,924 us), and four workers had the lowest median
+(1,255 us). One worker was slower at 1,563/2,037/2,451 us. This prevents the
+large-corpus result from being read as a universal engine optimum. The sample
+CLI caps only its search pool at two so discovery, one reading worker, and UI
+work retain CPU time. `EngineConfig::default()` continues to use available
+parallelism for library callers, who can set `worker_count` explicitly.
+
+## Mutable posting layout comparison
+
+I04 compared the current `BTreeSet<u32>` posting with two drop-in layouts on
+the same 100,000-candidate indexed runtime workload. The direct layout kept
+every posting as one sorted `Vec<u32>`. The hybrid layout kept up to 32 slots
+in a sorted vector and promoted larger postings to a `BTreeSet`. All modes
+used the same 32-bit candidate slots and produced the same complete results.
+
+| Layout | Ingest p50 / p95 us | Update 256 p50 / p95 us | Atomic replace p50 / p95 us | Complete search p50 / p95 us |
+| --- | ---: | ---: | ---: | ---: |
+| BTreeSet | 563,577 / 587,630 | 2,668 / 2,724 | 125,999 / 127,181 | 105,162 / 109,453 |
+| sorted Vec | 495,681 / 521,347 | 49,953 / 51,435 | 4,858,817 / 4,919,532 | 106,649 / 116,968 |
+| 32-slot hybrid | 554,760 / 584,099 | 2,710 / 2,781 | 122,104 / 124,526 | 107,514 / 109,666 |
+
+The direct vector reduced the first after-ingest RSS checkpoint from 381,456
+to 369,120 KiB, but shifting common-character postings made ordinary updates
+about 19 times slower and full replacement about 39 times slower. The hybrid
+kept update time near the baseline but its first RSS checkpoint was 381,792
+KiB and it did not reduce the engine's counted payload. Neither layout was
+adopted. A compressed immutable base needs a separate mutable delta and rebuild
+policy; it is not a drop-in replacement for the live posting container.
+
+I05 also compared retaining a candidate slot and diffing every old/new posting
+set against the existing remove-and-insert update. It left memory unchanged.
+Atomic replacement improved from 125,999 to 120,846 us at the median, while a
+provider switch regressed from 656 to 772 us and reading deletion from 55 to
+69 us. Search and ingest did not improve. Rebuilding all key sets merely to
+discover that original fields were unchanged loses the intended benefit, so
+this version was not adopted. A future split must carry an explicit
+original-versus-derived mutation kind from Store rather than infer it inside
+the index.

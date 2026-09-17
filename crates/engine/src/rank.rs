@@ -398,7 +398,7 @@ where
                 continue;
             }
             let corrected =
-                match_romaji_typo_cancellable(&term.original, &value.original, config, || {
+                match_romaji_typo_cancellable(&term.original, value.original(), config, || {
                     cancellation.is_cancelled()
                 });
             let Some(corrected) = (match corrected {
@@ -557,7 +557,7 @@ where
         }
         let corrected = match_romaji_typo_cancellable(
             &term.original,
-            &representation.text.original,
+            representation.text.original(),
             config,
             || cancellation.is_cancelled(),
         );
@@ -640,10 +640,10 @@ fn pure_romanized_key_could_match(
 ) -> bool {
     if !term.key_ascii_literal_only
         || representation.kind != RepresentationKind::ReadingRomaji
-        || !original.original.chars().all(is_han)
+        || !original.original().chars().all(is_han)
         || !representation
             .text
-            .original
+            .original()
             .bytes()
             .all(|byte| byte.is_ascii_alphabetic())
     {
@@ -655,7 +655,7 @@ fn pure_romanized_key_could_match(
         .filter(u8::is_ascii_alphabetic)
         .map(|byte| byte.to_ascii_lowercase());
     let mut required = input.next();
-    for byte in representation.text.original.bytes() {
+    for byte in representation.text.original().bytes() {
         if required == Some(byte.to_ascii_lowercase()) {
             required = input.next();
         }
@@ -675,23 +675,23 @@ fn literal_reading_match(
             .chars()
             .all(|character| character.is_ascii_alphabetic())
         || !candidate
-            .original
+            .original()
             .bytes()
             .all(|byte| byte.is_ascii_alphabetic())
         || !candidate
-            .chars
+            .chars()
             .iter()
             .all(|prepared| prepared.ch.is_ascii_alphabetic())
-        || query_len > candidate.chars.len()
+        || query_len > candidate.chars().len()
         || !term
             .normalized
             .chars()
-            .zip(candidate.chars.iter().map(|prepared| prepared.ch))
+            .zip(candidate.chars().iter().map(|prepared| prepared.ch))
             .all(|(query, candidate)| query == candidate)
     {
         return None;
     }
-    let quality = if query_len == candidate.chars.len() {
+    let quality = if query_len == candidate.chars().len() {
         AlignmentQuality::Exact
     } else {
         AlignmentQuality::Prefix
@@ -717,16 +717,16 @@ fn literal_mixed_reading_match(
 ) -> Option<AlignmentSummary> {
     let query_len = term.normalized.chars().count();
     if query_len == 0
-        || query_len > candidate.chars.len()
+        || query_len > candidate.chars().len()
         || !term
             .normalized
             .chars()
-            .zip(candidate.chars.iter().map(|prepared| prepared.ch))
+            .zip(candidate.chars().iter().map(|prepared| prepared.ch))
             .all(|(query, candidate)| query == candidate)
     {
         return None;
     }
-    let quality = if query_len == candidate.chars.len() {
+    let quality = if query_len == candidate.chars().len() {
         AlignmentQuality::Exact
     } else {
         AlignmentQuality::Prefix
@@ -788,7 +788,7 @@ fn eligible_typo(
 ) -> bool {
     eligible_ascii_typo_pair(
         term.original.as_bytes(),
-        representation.text.original.as_bytes(),
+        representation.text.original().as_bytes(),
         config,
         false,
     )
@@ -802,7 +802,7 @@ fn eligible_identifier_typo(
     term.match_kind == TermMatch::Fuzzy
         && eligible_ascii_typo_pair(
             term.original.as_bytes(),
-            candidate.original.as_bytes(),
+            candidate.original().as_bytes(),
             config,
             true,
         )
@@ -872,7 +872,7 @@ fn rank_tier(
 ) -> RankTier {
     if allow_protected_tier
         && profile.protects_original_exact(field)
-        && term.original == value.original
+        && term.original == value.original()
     {
         RankTier::ORIGINAL_EXACT
     } else if is_correction_reason(alignment.reason) {
@@ -1126,7 +1126,7 @@ fn trace_choice<C: Cancellation>(
                         }
                         let Some(corrected) = match_romaji_typo_cancellable(
                             &term.original,
-                            &value.original,
+                            value.original(),
                             config,
                             || cancellation.is_cancelled(),
                         )?
@@ -1309,7 +1309,7 @@ fn trace_choice<C: Cancellation>(
                     };
                     let Some(corrected) = match_romaji_typo_cancellable(
                         &term.original,
-                        &representation.text.original,
+                        representation.text.original(),
                         config,
                         || cancellation.is_cancelled(),
                     )?

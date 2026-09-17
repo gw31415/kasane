@@ -456,7 +456,7 @@ impl CandidateIndex {
                 extend_characters(
                     &mut entry.characters,
                     value
-                        .chars
+                        .chars()
                         .iter()
                         .filter(|prepared| prepared.boundary != Boundary::None)
                         .map(|prepared| prepared.ch),
@@ -467,11 +467,11 @@ impl CandidateIndex {
             for value in &field.values {
                 extend_characters(
                     &mut entry.characters,
-                    value.chars.iter().map(|prepared| prepared.ch),
+                    value.chars().iter().map(|prepared| prepared.ch),
                 );
                 if entry.boundary_signatures.len() < MAX_BOUNDARY_SIGNATURES_PER_ITEM {
                     let signature: String = value
-                        .chars
+                        .chars()
                         .iter()
                         .filter(|prepared| prepared.boundary != Boundary::None)
                         .take(MAX_SIGNATURE_CHARS)
@@ -482,17 +482,17 @@ impl CandidateIndex {
                     }
                 }
                 if field.id.as_str() == "stem" {
-                    entry.original_stems.insert(value.original.clone());
+                    entry.original_stems.insert(value.original().to_owned());
                     entry
                         .normalized_stems
-                        .insert(value.chars.iter().map(|prepared| prepared.ch).collect());
-                    for window in value.chars.windows(2) {
+                        .insert(value.chars().iter().map(|prepared| prepared.ch).collect());
+                    for window in value.chars().windows(2) {
                         if entry.bigrams.len() == MAX_BIGRAMS_PER_ITEM {
                             break;
                         }
                         entry.bigrams.insert([window[0].ch, window[1].ch]);
                     }
-                    for window in value.chars.windows(3) {
+                    for window in value.chars().windows(3) {
                         if entry.trigrams.len() == MAX_TRIGRAMS_PER_ITEM {
                             break;
                         }
@@ -516,7 +516,11 @@ impl CandidateIndex {
             }
             extend_characters(
                 &mut entry.characters,
-                representation.text.chars.iter().map(|prepared| prepared.ch),
+                representation
+                    .text
+                    .chars()
+                    .iter()
+                    .map(|prepared| prepared.ch),
             );
             if matches!(
                 representation.kind,
@@ -527,7 +531,7 @@ impl CandidateIndex {
             ) {
                 let text: String = representation
                     .text
-                    .chars
+                    .chars()
                     .iter()
                     .map(|prepared| prepared.ch)
                     .collect();
@@ -547,7 +551,7 @@ impl CandidateIndex {
             } else if representation.kind == RepresentationKind::Alias {
                 let text: String = representation
                     .text
-                    .chars
+                    .chars()
                     .iter()
                     .map(|prepared| prepared.ch)
                     .collect();

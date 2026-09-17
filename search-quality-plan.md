@@ -1,6 +1,6 @@
 # 日本語・ローマ字・英数字混在検索の改善実行計画
 
-更新日: 2026-09-15
+更新日: 2026-09-17
 
 ## 利用者価値と観測方法
 
@@ -23,9 +23,9 @@
 
 | 構成 | この計画での役割 | 現時点の扱い |
 |---|---|---|
-| A: 入力側の辞書・クエリグラフ | 既存 RustMigemo を使い、長音候補と順序付き辞書分割をクエリ解釈として追加する | 二語分割を実装済み |
-| B: 候補側の読み・別名 | 候補へ信頼できるかな・ローマ字読みを付け、literal クエリと照合する | provider interface、別キュー、複数読み、手で保証した fixture を実装。自動読み付与は provider の採否実験まで CLI へ入れない |
-| C: ハイブリッド | A と B の候補 ID を共通スコアで評価する | fixture で和集合・補正の相互作用を確認済み。増分 Recall と誤一致、登録費用を測ってから本番採否を決める |
+| A: 入力側の辞書・クエリグラフ | RustMigemo と有界な打鍵補正を使い、長音候補と順序付き辞書分割をクエリ解釈として追加する | 二語分割を実装し、任意の分割ラティスは比較用opt-in。辞書指定時のCLIで有効 |
+| B: 候補側の読み・別名 | 候補へ出典・版・原文範囲付きのかな・ローマ字・混在読みを付け、literal クエリと照合する | provider interface、非同期queue、複数表現、Lindera/IPADIC自動読みを実装。辞書指定の有無にかかわらずCLIで有効 |
+| C: ハイブリッド | A と B の候補 ID を共通スコアで評価する | 辞書指定時のCLIで稼働。固定A/B/C/D fixtureで増分到達と順位を比較し、最終候補は同じ全走査で確認 |
 
 A の最初の辞書分割は、左右とも二文字以上の「ちょうど二語」に限定する。実 compact 辞書で `しょうかきないか` を全分割すると、二分割は9完成形だが、三分割は36,303、四分割は38,820,897完成形になり、長音候補と組み合わせた一般的な全分割は既存の4,096経路上限を大幅に越えることを確認したためである。さらに短入力では二分割だけでも候補が広がるため、既定では変換後の読みが Unicode scalar 七文字以上の場合だけ試し、閾値は設定可能にする。左右の辞書値は独立した上限内で取得し、直積は遅延して既存 callback へ渡す。callback が `false` を返したら直ちに停止し、内部上限へ達した場合は ExpansionError として明示する。入力途中では、RomajiTable が補完した読みに同じ二語分割を適用し、既存の前方一致コストを課す。
 
@@ -82,7 +82,7 @@ CLI の各候補を `stem`、`name`、`path` に分けた。CLI 用 SearchProfil
 
 ## 続く改善スライス
 
-以下は比較可能な小スライスとして実装した。外部解析器、圧縮索引、学習型補正の採用は、同じ正解付き corpus に対する品質差と費用を測って判断する。
+以下は比較可能な小スライスとして実装した。Lindera/IPADICは候補側読みproviderとしてCLIへ接続済みである。圧縮索引と学習型順位は、同じ正解付きcorpusに対する品質差と費用を測れる条件が揃うまで採用していない。
 
 ### M6: P0 の検索契約と原文保持 — implemented for the current file search
 
@@ -103,7 +103,7 @@ CLI の各候補を `stem`、`name`、`path` に分けた。CLI 用 SearchProfil
 
 完了条件は、A と同じ候補・評価器で B の Candidate Recall@M、Recall@K、登録 p95、候補当たりメモリを測り、`syokakinaika`、複数読み、人名・地名・医学語、読み未知語の群別結果を出せることである。
 
-`RepresentationProvider` と手入力の provider、語の原文範囲付き派生表現、8表現/候補の登録上限、独立した1024件キューを実装した。原文を先に登録し、遅れた仕事は候補 revision・source epoch・provider identity の条件付き更新で拒否する。探索状態と読み付与状態を snapshot で別に確認できる。管理中の provider を変更・無効化したときは、表示中と Atomic 置換の待機領域の旧読みを外し、commit 時にも現在の identity を確認する。通常の登録にも同じ identity 制約を適用する。provider 未登録の手保証読みは epoch 更新や Atomic 置換開始で維持し、旧候補を commit まで検索できる。キュー投入後は worker に渡す前から `Building`、投入失敗後は `Failed` と表示する。失敗した全 ticket の回復を追跡する台帳がないため、再投入後も `Failed` は保守的に残り得る。手保証読みの A/B/C fixture は M4 の同一評価器で比較した。CLI には Lindera/IPADIC の候補側読みを辞書モードで非同期登録する実装を加えた。登録 p95、群別 Recall、候補当たりメモリと B の内部 Candidate Recall@M は引き続き未測定であり、解析器の読み精度は小さな回帰 fixture から一般化しない。
+`RepresentationProvider` と手入力provider、語の原文範囲付き派生表現、16表現/候補の登録上限、独立した1024件queueを実装した。原文を先に登録し、遅れた仕事は候補revision・source epoch・provider identityの条件付き更新で拒否する。探索状態と読み付与状態をsnapshotで別に確認できる。管理中のproviderを変更・無効化したときは、表示中とAtomic置換の待機領域の旧読みを外し、commit時にも現在のidentityを確認する。通常の登録にも同じidentity制約を適用する。provider未登録の手保証読みはepoch更新やAtomic置換開始で維持し、旧候補をcommitまで検索できる。queue投入後はworkerに渡す前から`Building`、投入失敗後は`Failed`と表示する。ticket ledgerはAdded、UnknownReading、Ineligible、Stale、Limited、RegistrationRejected、ProviderFailed、Cancelledを区別し、重複終端や未解決ticketをReadyへ数えない。手保証読みのA/B/C fixtureはM4の同一評価器で比較した。CLIは辞書指定の有無にかかわらずLindera/IPADICの候補側読みを非同期登録する。登録p95、provider小corpus、候補当たりメモリは測定済みだが、実利用者の大規模な群別Recallや未知固有名詞の正読率は未測定であり、小さな回帰fixtureから一般化しない。
 
 Rust 1.85.1 を workspace 要件としたのはこの計画の作成時に私が置いた制約で、ユーザー指定ではなかったため撤回した。CLI の読み付与には Lindera 6 と組込み IPADIC を採用した。未知の固有名詞・医学語の読み精度や実際の辞書 asset の利用条件、登録遅延は別途評価する。Sudachi 系との比較もこれらの同じ評価条件で行う。
 

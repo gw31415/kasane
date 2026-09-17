@@ -2178,7 +2178,7 @@ impl Coordinator {
                     id,
                     origin.field_id(),
                     origin.value_index(),
-                    &original.original,
+                    original.original(),
                 ),
                 RepresentationLimits {
                     max_text_bytes: self.config.store_limits.max_value_bytes,

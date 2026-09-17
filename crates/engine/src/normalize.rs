@@ -1,9 +1,13 @@
 use std::ops::Range;
+use std::sync::Arc;
 
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::model::Normalization;
+
+const RELATED_VIEW_SEARCH_WORK_LIMIT: usize = 1024 * 1024;
+const RELATED_VIEW_MATCH_LIMIT: usize = 16;
 
 /// A character in the normalized search representation.
 ///
@@ -25,11 +29,105 @@ pub(crate) enum Boundary {
 }
 
 /// Search representation of one original string.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedText {
-    pub(crate) original: String,
-    pub(crate) chars: Vec<PreparedChar>,
+    storage: Arc<PreparedTextStorage>,
+    original_range: Range<usize>,
+    char_range: Range<usize>,
     pub(crate) ascii_mask: u128,
+}
+
+#[derive(Debug)]
+struct PreparedTextStorage {
+    original: String,
+    chars: Vec<PreparedChar>,
+}
+
+impl PartialEq for PreparedText {
+    fn eq(&self, other: &Self) -> bool {
+        self.original() == other.original()
+            && self.ascii_mask == other.ascii_mask
+            && self.chars().len() == other.chars().len()
+            && self.chars().iter().zip(other.chars()).all(|(left, right)| {
+                left.ch == right.ch
+                    && left.boundary == right.boundary
+                    && self.local_source(left) == other.local_source(right)
+            })
+    }
+}
+
+impl Eq for PreparedText {}
+
+impl PreparedText {
+    pub(crate) fn original(&self) -> &str {
+        &self.storage.original[self.original_range.clone()]
+    }
+
+    pub(crate) fn chars(&self) -> &[PreparedChar] {
+        &self.storage.chars[self.char_range.clone()]
+    }
+
+    pub(crate) fn local_source(&self, ch: &PreparedChar) -> Range<usize> {
+        ch.source.start - self.original_range.start..ch.source.end - self.original_range.start
+    }
+
+    pub(crate) fn absolute_source(&self, local: &Range<usize>) -> Range<usize> {
+        self.original_range.start + local.start..self.original_range.start + local.end
+    }
+
+    pub(crate) fn storage_id(&self) -> usize {
+        Arc::as_ptr(&self.storage) as usize
+    }
+
+    pub(crate) fn storage_original_capacity(&self) -> usize {
+        self.storage.original.capacity()
+    }
+
+    pub(crate) fn storage_char_capacity(&self) -> usize {
+        self.storage.chars.capacity()
+    }
+
+    pub(crate) const fn storage_header_bytes(&self) -> usize {
+        std::mem::size_of::<PreparedTextStorage>()
+    }
+
+    fn view(&self, local_range: Range<usize>) -> Option<Self> {
+        if local_range.start > local_range.end
+            || local_range.end > self.original().len()
+            || !self.original().is_char_boundary(local_range.start)
+            || !self.original().is_char_boundary(local_range.end)
+        {
+            return None;
+        }
+        let absolute = self.original_range.start + local_range.start
+            ..self.original_range.start + local_range.end;
+        let start = self
+            .storage
+            .chars
+            .partition_point(|ch| ch.source.end <= absolute.start);
+        let end = self
+            .storage
+            .chars
+            .partition_point(|ch| ch.source.start < absolute.end);
+        if start < self.char_range.start
+            || end > self.char_range.end
+            || self.storage.chars[start..end]
+                .iter()
+                .any(|ch| ch.source.start < absolute.start || ch.source.end > absolute.end)
+        {
+            return None;
+        }
+        let ascii_mask = self.storage.chars[start..end]
+            .iter()
+            .filter(|ch| ch.ch.is_ascii())
+            .fold(0u128, |mask, ch| mask | (1u128 << (ch.ch as u32)));
+        Some(Self {
+            storage: Arc::clone(&self.storage),
+            original_range: absolute,
+            char_range: start..end,
+            ascii_mask,
+        })
+    }
 }
 
 /// Prepare an owned string for matching and retain source positions for every
@@ -66,11 +164,73 @@ pub(crate) fn prepare(original: String, config: Normalization) -> PreparedText {
         previous_cluster = Some(cluster);
     }
 
+    let original_len = original.len();
+    let char_len = chars.len();
     PreparedText {
-        original,
-        chars,
+        storage: Arc::new(PreparedTextStorage { original, chars }),
+        original_range: 0..original_len,
+        char_range: 0..char_len,
         ascii_mask,
     }
+}
+
+/// Prepares related field values and shares immutable original/normalized
+/// storage only when an offset view has exactly the same local search meaning
+/// as preparing that value independently.
+pub(crate) fn prepare_related(values: Vec<String>, config: Normalization) -> Vec<PreparedText> {
+    let mut values = values.into_iter().map(Some).collect::<Vec<_>>();
+    let mut order = (0..values.len()).collect::<Vec<_>>();
+    order.sort_by_key(|&index| {
+        (
+            std::cmp::Reverse(values[index].as_ref().map_or(0, String::len)),
+            index,
+        )
+    });
+    let mut prepared: Vec<Option<PreparedText>> = vec![None; values.len()];
+    let mut remaining_search_work = RELATED_VIEW_SEARCH_WORK_LIMIT;
+
+    for index in order {
+        let standalone = prepare(
+            values[index]
+                .take()
+                .expect("related value is consumed once"),
+            config,
+        );
+        let mut shared = None;
+        for base in prepared.iter().filter_map(Option::as_ref) {
+            if base.original().len() < standalone.original().len() {
+                continue;
+            }
+            let search_work = base.original().len();
+            if search_work > remaining_search_work {
+                continue;
+            }
+            remaining_search_work -= search_work;
+            for (start, _) in base
+                .original()
+                .match_indices(standalone.original())
+                .take(RELATED_VIEW_MATCH_LIMIT)
+            {
+                let end = start + standalone.original().len();
+                let Some(view) = base.view(start..end) else {
+                    continue;
+                };
+                if view == standalone {
+                    shared = Some(view);
+                    break;
+                }
+            }
+            if shared.is_some() {
+                break;
+            }
+        }
+        prepared[index] = Some(shared.unwrap_or(standalone));
+    }
+
+    prepared
+        .into_iter()
+        .map(|value| value.expect("every related value is prepared"))
+        .collect()
 }
 
 /// Normalize a query with the same rules used for candidate text.
@@ -99,8 +259,8 @@ pub(crate) fn normalize_query_into(query: &str, config: Normalization, normalize
 pub(crate) fn highlight_ranges(text: &PreparedText, positions: &[usize]) -> Vec<Range<usize>> {
     let mut ranges: Vec<Range<usize>> = positions
         .iter()
-        .filter_map(|&position| text.chars.get(position))
-        .map(|prepared| prepared.source.start..prepared.source.end)
+        .filter_map(|&position| text.chars().get(position))
+        .map(|prepared| text.local_source(prepared))
         .collect();
 
     if ranges.len() < 2 {
@@ -238,33 +398,33 @@ mod tests {
 
         assert_eq!(
             prepared
-                .chars
+                .chars()
                 .iter()
                 .map(|item| item.ch)
                 .collect::<String>(),
             "é 👩‍💻 ﬃ"
         );
-        assert_eq!(prepared.chars[0].source, 0..3);
-        assert_eq!(prepared.chars[2].source, 4..15);
+        assert_eq!(prepared.chars()[0].source, 0..3);
+        assert_eq!(prepared.chars()[2].source, 4..15);
         assert_eq!(
             prepared
-                .chars
+                .chars()
                 .iter()
                 .find(|item| item.ch == 'ﬃ')
                 .expect("ligature")
                 .source,
             16..19
         );
-        assert_eq!(prepared.chars[0].boundary, Boundary::Word);
-        assert_eq!(prepared.chars[1].boundary, Boundary::None);
-        assert_eq!(prepared.chars[2].boundary, Boundary::Word);
+        assert_eq!(prepared.chars()[0].boundary, Boundary::Word);
+        assert_eq!(prepared.chars()[1].boundary, Boundary::None);
+        assert_eq!(prepared.chars()[2].boundary, Boundary::Word);
     }
 
     #[test]
     fn records_word_camel_and_path_boundaries() {
         let prepared = prepare("foo bar/bazQux".to_owned(), config());
         let boundaries: Vec<char> = prepared
-            .chars
+            .chars()
             .iter()
             .filter(|item| item.boundary != Boundary::None)
             .map(|item| item.ch)
@@ -273,7 +433,7 @@ mod tests {
         assert_eq!(boundaries, ['f', 'b', 'b', 'q']);
         assert_eq!(
             prepared
-                .chars
+                .chars()
                 .iter()
                 .find(|item| item.ch == 'q')
                 .expect("camel boundary")
@@ -286,7 +446,7 @@ mod tests {
     fn records_the_word_after_an_uppercase_acronym() {
         let prepared = prepare("HTTPServer snake_case".to_owned(), config());
         let boundaries: Vec<(char, Boundary)> = prepared
-            .chars
+            .chars()
             .iter()
             .filter(|item| item.boundary != Boundary::None)
             .map(|item| (item.ch, item.boundary))
@@ -309,5 +469,40 @@ mod tests {
 
         assert_eq!(highlight_ranges(&prepared, &[3, 0, 1, 2, 99]), vec![0..6]);
         assert_eq!(highlight_ranges(&prepared, &[0]), vec![0..3]);
+    }
+
+    #[test]
+    fn related_file_values_share_storage_and_keep_local_search_semantics() {
+        let values = [
+            "root/000001/project-000001-検索-report.tar.gz",
+            "project-000001-検索-report.tar.gz",
+            "project-000001-検索-report",
+            "000001",
+            "gz",
+            "tar.gz",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let prepared = prepare_related(values.clone(), config());
+        let storage = prepared[0].storage_id();
+
+        assert!(prepared.iter().all(|value| value.storage_id() == storage));
+        for (shared, original) in prepared.iter().zip(values) {
+            assert_eq!(shared.original(), original);
+            assert_eq!(shared, &prepare(original, config()));
+            let positions = (0..shared.chars().len()).collect::<Vec<_>>();
+            assert_eq!(
+                highlight_ranges(shared, &positions),
+                vec![0..shared.original().len()]
+            );
+        }
+    }
+
+    #[test]
+    fn related_values_do_not_share_when_the_offset_changes_a_word_boundary() {
+        let prepared = prepare_related(vec!["xfoobar".to_owned(), "foobar".to_owned()], config());
+
+        assert_ne!(prepared[0].storage_id(), prepared[1].storage_id());
+        assert_eq!(prepared[1], prepare("foobar".to_owned(), config()));
     }
 }

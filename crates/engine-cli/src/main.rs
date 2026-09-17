@@ -37,6 +37,7 @@ use rustyline::{
 
 const DISPLAY_LIMIT: usize = 10;
 const INITIAL_RESULT_LIMIT: usize = DISPLAY_LIMIT * 2;
+const MAX_CLI_SEARCH_WORKERS: usize = 2;
 const DISCOVERY_BATCH_SIZE: usize = 256;
 const MIN_MIGEMO_TERM_SCALARS: usize = 3;
 const SOURCE_ID: &str = "files";
@@ -148,6 +149,9 @@ where
 fn cli_engine_config() -> EngineConfig {
     EngineConfig {
         result_limit: NonZeroUsize::new(INITIAL_RESULT_LIMIT).expect("non-zero result limit"),
+        worker_count: cli_search_worker_count(
+            thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
+        ),
         profile: SearchProfile::default()
             .field_cost(STEM_FIELD, 0)
             .field_cost(NAME_FIELD, 2)
@@ -160,6 +164,11 @@ fn cli_engine_config() -> EngineConfig {
             .default_field_cost(8),
         ..EngineConfig::default()
     }
+}
+
+fn cli_search_worker_count(available: NonZeroUsize) -> NonZeroUsize {
+    NonZeroUsize::new(available.get().min(MAX_CLI_SEARCH_WORKERS))
+        .expect("available parallelism and the CLI worker limit are non-zero")
 }
 
 fn run_editor(engine: &Engine, root: PathBuf) -> Result<RunOutcome, String> {
@@ -2761,6 +2770,20 @@ mod tests {
         StaticExpander, TypoOperation,
     };
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cli_reserves_parallelism_for_discovery_reading_and_repaint() {
+        assert_eq!(
+            cli_search_worker_count(NonZeroUsize::new(1).expect("one")),
+            NonZeroUsize::new(1).expect("one")
+        );
+        for available in [2, 4, 8, 64] {
+            assert_eq!(
+                cli_search_worker_count(NonZeroUsize::new(available).expect("positive")),
+                NonZeroUsize::new(2).expect("two")
+            );
+        }
+    }
 
     #[derive(Clone)]
     struct HeldReadingProvider {
