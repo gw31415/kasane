@@ -295,12 +295,12 @@ impl JapaneseExpander for RomanKanaExpander {
     ) -> Result<(), ExpansionError> {
         let character_count = term.chars().count();
         let pending_moraic_n = term.eq_ignore_ascii_case("n");
-        if character_count < 2 && !pending_moraic_n {
+        let standalone_long_mark = term == "-";
+        if character_count < 2 && !pending_moraic_n && !standalone_long_mark {
             return Ok(());
         }
         if !term.char_indices().all(|(position, ch)| {
-            ch.is_ascii_alphabetic()
-                || (ch == '\'' && crate::romaji::ime_n_apostrophe_at(term.as_bytes(), position))
+            (ch.is_ascii() && crate::romaji::ime_romaji_byte_at(term.as_bytes(), position))
                 || is_marked_long_vowel(ch)
         }) {
             visit_mixed_roman_kana(&self.table, term, emit)?;
@@ -312,7 +312,7 @@ impl JapaneseExpander for RomanKanaExpander {
             Cow::Owned(term.to_lowercase())
         };
         let variants = standalone_bounded_variants(&lower, self.reading_variants);
-        let exact = character_count >= 3 || matches!(lower.as_ref(), "nn" | "n'");
+        let exact = character_count >= 3 || matches!(lower.as_ref(), "nn" | "n'" | "-");
         let spelling_bound = spelling_variant_bound(&lower, variants).max(usize::from(exact));
         let kana_mora_budget = MAX_KANA_MORA_VARIANTS.min(
             variants
@@ -867,6 +867,8 @@ mod mixed_input_tests {
         }
         assert_eq!(expansions(&expander, "nn"), vec!["ん"]);
         assert_eq!(expansions(&expander, "n'"), vec!["ん"]);
+        assert_eq!(expansions(&expander, "-"), vec!["ー"]);
+        assert_eq!(expansions(&expander, "bi-ru"), vec!["びーる"]);
         assert!(expansions(&expander, "go").is_empty());
     }
 

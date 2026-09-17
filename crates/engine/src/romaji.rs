@@ -335,7 +335,9 @@ pub(crate) fn ime_n_apostrophe_at(input: &[u8], position: usize) -> bool {
 }
 
 pub(crate) fn ime_romaji_byte_at(input: &[u8], position: usize) -> bool {
-    input[position].is_ascii_alphabetic() || ime_n_apostrophe_at(input, position)
+    input[position].is_ascii_alphabetic()
+        || input[position] == b'-'
+        || ime_n_apostrophe_at(input, position)
 }
 
 /// One standard IME spelling of a candidate reading. The spans map each

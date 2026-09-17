@@ -290,6 +290,7 @@ fn protected_term(term: &str) -> TermMatch {
     if term.as_bytes().iter().enumerate().any(|(position, byte)| {
         byte.is_ascii_digit()
             || (byte.is_ascii_punctuation()
+                && *byte != b'-'
                 && !crate::romaji::ime_n_apostrophe_at(term.as_bytes(), position))
     }) {
         TermMatch::Contiguous
@@ -1722,6 +1723,10 @@ mod tests {
                 .iter()
                 .all(|term| term.match_kind() == TermMatch::Contiguous)
         );
+        let long_mark = QueryPlan::parse("- bi-ru v1-2").expect("IME long mark key");
+        assert_eq!(long_mark.terms()[0].match_kind(), TermMatch::Fuzzy);
+        assert_eq!(long_mark.terms()[1].match_kind(), TermMatch::Fuzzy);
+        assert_eq!(long_mark.terms()[2].match_kind(), TermMatch::Contiguous);
         let program = compiler.compile("v1.2").expect("protected compile");
         assert_eq!(
             program.terms()[0]

@@ -243,9 +243,16 @@ fn kana_long_mark_path_prefers_biiru_without_equating_it_to_biru() {
         .apply_batch(
             Batch::new()
                 .upsert(Item::new("building").field("stem", "ビル"))
-                .upsert(Item::new("beer").field("stem", "ビール")),
+                .upsert(Item::new("beer").field("stem", "ビール"))
+                .upsert(Item::new("long-mark").field("stem", "ー")),
         )
         .expect("long-vowel fixtures");
+
+    let standalone_mark = complete(&engine, "-");
+    assert_eq!(
+        standalone_mark.results()[0].item_id().key_utf8(),
+        Some("long-mark")
+    );
 
     let short = complete(&engine, "biru");
     assert_eq!(short.results()[0].item_id().key_utf8(), Some("building"));
