@@ -1320,6 +1320,38 @@ fn compare_candidates(
         .then_with(|| left.id.cmp(&right.id))
 }
 
+fn is_append_only_query_extension(previous: &QueryProgram, next: &QueryProgram) -> bool {
+    if previous.dictionary_generation() != next.dictionary_generation() {
+        return false;
+    }
+    let previous_terms = previous.terms();
+    let next_terms = next.terms();
+    if previous_terms.is_empty() || next_terms.len() < previous_terms.len() {
+        return false;
+    }
+    if next_terms.len() > previous_terms.len() {
+        return previous_terms.iter().zip(next_terms).all(|(old, new)| {
+            old.match_kind == new.match_kind && old.normalized == new.normalized
+        });
+    }
+
+    let Some((previous_last, previous_prefix)) = previous_terms.split_last() else {
+        return false;
+    };
+    let Some((next_last, next_prefix)) = next_terms.split_last() else {
+        return false;
+    };
+    previous_prefix
+        .iter()
+        .zip(next_prefix)
+        .all(|(old, new)| old.match_kind == new.match_kind && old.normalized == new.normalized)
+        && previous_last.match_kind == next_last.match_kind
+        && next_last.normalized.len() > previous_last.normalized.len()
+        && next_last
+            .normalized
+            .starts_with(previous_last.normalized.as_ref())
+}
+
 fn counterfactual_probe<C: Cancellation>(
     scratch: &mut ScoreScratch,
     program: &QueryProgram,
@@ -2261,6 +2293,21 @@ impl Coordinator {
 
     fn start_query_requested(&mut self, program: QueryProgram, request: u64) -> QueryRevision {
         let started_at = Instant::now();
+        let query_extension_priority = self
+            .active
+            .as_ref()
+            .filter(|active| {
+                self.config.query_extension_priority_limit > 0
+                    && is_append_only_query_extension(&active.program, &program)
+            })
+            .map(|_| {
+                self.ranked_cache
+                    .iter()
+                    .take(self.config.query_extension_priority_limit)
+                    .map(|entry| entry.id.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         if let Some(active) = &self.active {
             active.token.cancelled.store(true, Ordering::Release);
         }
@@ -2302,7 +2349,7 @@ impl Coordinator {
         if let Some(active) = &mut self.active {
             active.diagnostics.item_snapshot = snapshot_started.elapsed();
         }
-        self.schedule_indexed_query(items);
+        self.schedule_indexed_query(items, query_extension_priority);
         if let Some(active) = &mut self.active
             && let Some(timing) = &mut active.target_timing
             && timing.item_revision.is_some()
@@ -2536,17 +2583,24 @@ impl Coordinator {
         self.publish();
     }
 
-    fn schedule_indexed_query(&mut self, items: Arc<ItemChunks>) {
-        let Some(index) = &self.index else {
-            self.schedule_chunks(items, None);
-            return;
-        };
+    fn schedule_indexed_query(
+        &mut self,
+        items: Arc<ItemChunks>,
+        query_extension_priority: Vec<ItemId>,
+    ) {
         let Some(active) = &self.active else {
             return;
         };
         let priority_started = Instant::now();
-        let priority_selection = index.priority_selection(&active.program);
-        if priority_selection.ids.is_empty() {
+        let priority_selection = self
+            .index
+            .as_ref()
+            .map(|index| index.priority_selection(&active.program));
+        let index_priority_empty = match &priority_selection {
+            Some(selection) => selection.ids.is_empty(),
+            None => true,
+        };
+        if index_priority_empty && query_extension_priority.is_empty() {
             if let Some(active) = &mut self.active {
                 active.diagnostics.priority_selection = priority_started.elapsed();
             }
@@ -2559,23 +2613,42 @@ impl Coordinator {
         // of the complete scan but do not delay that selective Snapshot.
         // Even if a posting were stale, only live prepared items enter a job.
         let mut selected = std::collections::BTreeSet::new();
-        let mut publish_priority = Vec::with_capacity(priority_selection.publish_len);
-        let mut remaining_priority = Vec::with_capacity(
-            priority_selection
-                .ids
-                .len()
-                .saturating_sub(priority_selection.publish_len),
-        );
-        for (position, id) in priority_selection.ids.into_iter().enumerate() {
-            if let Some(item) = self.store.get(&id) {
-                selected.insert(id);
-                if position < priority_selection.publish_len {
-                    publish_priority.push(Arc::clone(item));
-                } else {
-                    remaining_priority.push(Arc::clone(item));
+        let mut extension_items = Vec::with_capacity(query_extension_priority.len());
+        for id in query_extension_priority {
+            if let Some(item) = self.store.get(&id)
+                && selected.insert(id)
+            {
+                extension_items.push(Arc::clone(item));
+            }
+        }
+        let extension_len = extension_items.len();
+        let mut publish_priority = Vec::new();
+        let mut remaining_priority = Vec::new();
+        if let Some(priority_selection) = priority_selection {
+            publish_priority.reserve(priority_selection.publish_len);
+            remaining_priority.reserve(
+                priority_selection
+                    .ids
+                    .len()
+                    .saturating_sub(priority_selection.publish_len),
+            );
+            for (position, id) in priority_selection.ids.into_iter().enumerate() {
+                if let Some(item) = self.store.get(&id)
+                    && selected.insert(id)
+                {
+                    if position < priority_selection.publish_len {
+                        publish_priority.push(Arc::clone(item));
+                    } else {
+                        remaining_priority.push(Arc::clone(item));
+                    }
                 }
             }
         }
+        if publish_priority.is_empty() && !extension_items.is_empty() {
+            publish_priority.push(extension_items.remove(0));
+        }
+        extension_items.append(&mut remaining_priority);
+        remaining_priority = extension_items;
         let publish_priority: Arc<[Arc<PreparedItem>]> = Arc::from(publish_priority);
         let remaining_priority: Arc<[Arc<PreparedItem>]> = Arc::from(remaining_priority);
         let publish_priority_len = publish_priority.len();
@@ -2585,6 +2658,7 @@ impl Coordinator {
         if let Some(active) = &mut self.active {
             active.diagnostics.priority_selection = priority_started.elapsed();
             active.diagnostics.priority_items = priority_len;
+            active.diagnostics.query_extension_priority_items = extension_len;
         }
         self.schedule_priority(publish_priority, 0..publish_priority_len);
         self.schedule(remaining_priority, 0..remaining_priority_len);
@@ -3285,7 +3359,7 @@ mod tests {
             .begin_replace(ReplaceMode::Atomic)
             .expect("begin atomic");
         replacement
-            .upsert(Item::new("new").field("stem", "new"))
+            .upsert(Item::new("new").field("stem", "a-new-value"))
             .expect("stage replacement");
         let staged = engine.memory_diagnostics().expect("memory while staged");
         assert_eq!(staged.corpus_items, 1);
@@ -4038,6 +4112,156 @@ mod tests {
         let full = ranked_keys(10);
         let limited = ranked_keys(2);
         assert_eq!(limited, full[..2]);
+    }
+
+    #[test]
+    fn rank_hint_breaks_only_equal_score_ties() {
+        fn ranked_keys(items: impl IntoIterator<Item = Item>, query: &str) -> Vec<String> {
+            let engine = Engine::new(
+                EngineConfig {
+                    result_limit: NonZeroUsize::new(10).expect("non-zero"),
+                    ..EngineConfig::default()
+                },
+                StaticExpander::new(),
+            )
+            .expect("engine");
+            let source = engine.create_source("rank-hint").expect("source");
+            source
+                .apply_batch(items.into_iter().fold(Batch::new(), Batch::upsert))
+                .expect("batch");
+            source.set_state(SourceState::Ready).expect("source ready");
+            let revision = engine.set_query(query).expect("query");
+            let keys = wait_complete(&engine, revision)
+                .results()
+                .iter()
+                .map(|result| {
+                    result
+                        .item_id()
+                        .key_utf8()
+                        .expect("UTF-8 fixture key")
+                        .to_owned()
+                })
+                .collect();
+            engine.shutdown().expect("shutdown");
+            keys
+        }
+
+        let baseline = ranked_keys(
+            [
+                Item::new("a").field("title", "target"),
+                Item::new("z").field("title", "target"),
+            ],
+            "target",
+        );
+        assert_eq!(baseline, ["a", "z"]);
+
+        let contextual = ranked_keys(
+            [
+                Item::new("a").field("title", "target"),
+                Item::new("z").field("title", "target").rank_hint(i64::MAX),
+            ],
+            "target",
+        );
+        assert_eq!(contextual, ["z", "a"]);
+
+        let tier_guard = ranked_keys(
+            [
+                Item::new("a-prefix")
+                    .field("title", "target report")
+                    .rank_hint(i64::MAX),
+                Item::new("z-exact")
+                    .field("title", "target")
+                    .rank_hint(i64::MIN),
+            ],
+            "target",
+        );
+        assert_eq!(tier_guard, ["z-exact", "a-prefix"]);
+
+        let numeric_guard = ranked_keys(
+            [
+                Item::new("a-wrong")
+                    .field("title", "20mg")
+                    .rank_hint(i64::MAX),
+                Item::new("z-exact")
+                    .field("title", "2mg")
+                    .rank_hint(i64::MIN),
+            ],
+            "2mg",
+        );
+        assert_eq!(numeric_guard, ["z-exact"]);
+    }
+
+    #[test]
+    fn query_extension_reuses_previous_matches_only_as_bounded_priority() {
+        let engine = Engine::new(
+            EngineConfig {
+                result_limit: NonZeroUsize::new(10).expect("non-zero"),
+                worker_count: NonZeroUsize::new(1).expect("non-zero"),
+                snapshot_batch: NonZeroUsize::new(1_024).expect("non-zero"),
+                query_extension_priority_limit: 1,
+                ..EngineConfig::default()
+            },
+            StaticExpander::new(),
+        )
+        .expect("engine");
+        let source = engine.create_source("query-reuse").expect("source");
+        let mut batch = Batch::new();
+        for index in 0..2_000 {
+            batch = batch.upsert(
+                Item::new(format!("noise-{index:05}"))
+                    .field("title", format!("unrelated-{index:05}")),
+            );
+        }
+        batch = batch.upsert(Item::new("zz-target").field("title", "needlex"));
+        source.apply_batch(batch).expect("batch");
+        source.set_state(SourceState::Ready).expect("source ready");
+
+        let prefix = engine.set_query("needle").expect("prefix query");
+        let prefix_complete = wait_complete(&engine, prefix);
+        assert_eq!(prefix_complete.results().len(), 1);
+
+        let subscription = engine.subscribe().expect("subscription");
+        let extension = engine.set_query("needlex").expect("extension query");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_priority_snapshot = false;
+        let extension_complete = loop {
+            let snapshot = engine.latest_snapshot().expect("snapshot");
+            if snapshot.query_revision() == extension {
+                if matches!(snapshot.coverage(), Coverage::Partial { .. })
+                    && snapshot
+                        .results()
+                        .first()
+                        .is_some_and(|result| result.item_id().key_utf8() == Some("zz-target"))
+                {
+                    saw_priority_snapshot = true;
+                }
+                if snapshot.coverage() == Coverage::Complete {
+                    break snapshot;
+                }
+            }
+            assert!(Instant::now() < deadline, "extension search timed out");
+            subscription
+                .recv_timeout(Duration::from_millis(100))
+                .expect("notification");
+        };
+        assert!(saw_priority_snapshot);
+        assert_eq!(extension_complete.results().len(), 1);
+        assert_eq!(
+            extension_complete
+                .diagnostics()
+                .query_extension_priority_items,
+            1
+        );
+
+        let unrelated = engine.set_query("other").expect("unrelated query");
+        let unrelated_complete = wait_complete(&engine, unrelated);
+        assert_eq!(
+            unrelated_complete
+                .diagnostics()
+                .query_extension_priority_items,
+            0
+        );
+        engine.shutdown().expect("shutdown");
     }
 
     #[test]

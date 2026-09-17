@@ -130,15 +130,39 @@ pub(crate) fn score_item_cancellable<C>(
 where
     C: Cancellation,
 {
+    score_item_in_order(
+        scratch,
+        program,
+        item,
+        profile,
+        cancellation,
+        program.scoring_order().iter().copied(),
+    )
+}
+
+fn score_item_in_order<C, I>(
+    scratch: &mut ScoreScratch,
+    program: &QueryProgram,
+    item: &PreparedItem,
+    profile: &SearchProfile,
+    cancellation: &C,
+    order: I,
+) -> Result<Option<Score>, RankError>
+where
+    C: Cancellation,
+    I: IntoIterator<Item = usize>,
+{
     let mut total = 0u32;
     let single_term = program.terms().len() == 1;
     let mut score_tier = RankTier::ORIGINAL_EXACT;
     let mut bindings = BTreeSet::new();
-    for term in program.terms() {
+    let mut deferred_error = None;
+    for term_index in order {
         if cancellation.is_cancelled() {
             return Err(AlignError::Cancelled.into());
         }
-        let Some((term_cost, choice)) = best_field(
+        let term = &program.terms()[term_index];
+        let Some((term_cost, choice)) = (match best_field(
             scratch,
             term,
             program,
@@ -146,23 +170,60 @@ where
             profile,
             single_term,
             cancellation,
-        )?
-        else {
+        ) {
+            Ok(choice) => choice,
+            Err(error @ RankError::Alignment(AlignError::Cancelled)) => return Err(error),
+            Err(error) => {
+                deferred_error.get_or_insert(error);
+                continue;
+            }
+        }) else {
             return Ok(None);
         };
         if single_term {
             score_tier = choice.tier;
         } else {
             score_tier = score_tier.max(choice.tier);
-            bindings.insert(choice_binding(item, &choice)?);
+            match choice_binding(item, &choice) {
+                Ok(binding) => {
+                    bindings.insert(binding);
+                }
+                Err(error) => {
+                    deferred_error.get_or_insert(error);
+                    continue;
+                }
+            }
         }
-        total = total
-            .checked_add(term_cost)
-            .ok_or(RankError::ScoreOverflow)?;
+        match total.checked_add(term_cost) {
+            Some(next) => total = next,
+            None => {
+                deferred_error.get_or_insert(RankError::ScoreOverflow);
+            }
+        }
+    }
+    if let Some(error) = deferred_error {
+        return Err(error);
     }
     let (score_tier, total) =
         finish_and_aggregation(score_tier, total, &bindings, profile, single_term)?;
     Ok(Some(Score::ranked(score_tier, total)))
+}
+
+#[cfg(test)]
+fn score_item_input_order(
+    scratch: &mut ScoreScratch,
+    program: &QueryProgram,
+    item: &PreparedItem,
+    profile: &SearchProfile,
+) -> Result<Option<Score>, RankError> {
+    score_item_in_order(
+        scratch,
+        program,
+        item,
+        profile,
+        &NeverCancelled,
+        0..program.terms().len(),
+    )
 }
 
 fn choice_binding(
@@ -1446,6 +1507,106 @@ mod tests {
     use crate::typo::{TypoConfig, TypoOperation, match_romaji_typo};
 
     use super::*;
+
+    #[test]
+    fn and_scoring_order_matches_input_order_and_keeps_input_evidence_order() {
+        let program = QueryCompiler::literal_only()
+            .compile("common needlemark")
+            .expect("compile");
+        assert_eq!(program.scoring_order(), [1, 0]);
+
+        let source = SourceId::new("and-order");
+        let mut store = Store::default();
+        let epoch = store.create_source(source.clone()).expect("source");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new()
+                    .upsert(Item::new("both").field("stem", "common needlemark"))
+                    .upsert(Item::new("common-only").field("stem", "common unrelated"))
+                    .upsert(Item::new("rare-only").field("stem", "needlemark"))
+                    .upsert(
+                        Item::new("split")
+                            .field("stem", "common")
+                            .field("parent", "needlemark"),
+                    ),
+                Normalization::default(),
+            )
+            .expect("items");
+        let profile = SearchProfile::default();
+        for key in ["both", "common-only", "rare-only", "split"] {
+            let item = store
+                .get(&crate::model::ItemId::new(source.clone(), key))
+                .expect("item");
+            let reordered = score_item(&mut ScoreScratch::default(), &program, item, &profile);
+            let input_order =
+                score_item_input_order(&mut ScoreScratch::default(), &program, item, &profile);
+            assert_eq!(reordered, input_order, "candidate {key}");
+            if let Some(score) = reordered.expect("score") {
+                let evidence = trace_result(&program, item, score, &profile).expect("trace");
+                assert_eq!(evidence.evidence.len(), 2);
+                assert_eq!(evidence.evidence[0].query_range(), &(0..6));
+                assert_eq!(evidence.evidence[1].query_range(), &(7..17));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release-only AND scoring order comparison"]
+    fn and_scoring_order_release_probe() {
+        let iterations = std::env::var("KASANE_AND_ORDER_ITERATIONS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(250_000);
+        let program = QueryCompiler::literal_only()
+            .compile("common needlemark")
+            .expect("compile");
+        let source = SourceId::new("and-order-probe");
+        let mut store = Store::default();
+        let epoch = store.create_source(source.clone()).expect("source");
+        store
+            .apply_batch(
+                &source,
+                epoch,
+                None,
+                Batch::new().upsert(
+                    Item::new("candidate").field("stem", "common but otherwise unrelated material"),
+                ),
+                Normalization::default(),
+            )
+            .expect("item");
+        let item = store
+            .get(&crate::model::ItemId::new(source, "candidate"))
+            .expect("item");
+        let profile = SearchProfile::default();
+
+        let mut reordered_scratch = ScoreScratch::default();
+        let reordered_started = std::time::Instant::now();
+        for _ in 0..iterations {
+            std::hint::black_box(
+                score_item(&mut reordered_scratch, &program, item, &profile)
+                    .expect("reordered score"),
+            );
+        }
+        let reordered_ns = reordered_started.elapsed().as_nanos();
+
+        let mut input_scratch = ScoreScratch::default();
+        let input_started = std::time::Instant::now();
+        for _ in 0..iterations {
+            std::hint::black_box(
+                score_item_input_order(&mut input_scratch, &program, item, &profile)
+                    .expect("input-order score"),
+            );
+        }
+        let input_ns = input_started.elapsed().as_nanos();
+        println!(
+            "iterations={iterations} reordered_total_ns={reordered_ns} input_total_ns={input_ns} reordered_ns_per_call={} input_ns_per_call={}",
+            reordered_ns / iterations as u128,
+            input_ns / iterations as u128,
+        );
+    }
 
     #[test]
     fn terms_may_match_different_fields_with_a_bounded_cohesion_cost() {

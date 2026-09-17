@@ -1596,6 +1596,9 @@ fn match_detail_annotation(result: &SearchResult) -> Option<String> {
     (!details.is_empty()).then(|| format!("[match: {}]", details.join("; ")))
 }
 
+// Keep the arithmetic form until the project declares a Rust version that
+// guarantees the integer `is_multiple_of` API.
+#[allow(clippy::manual_is_multiple_of)]
 fn format_confidence(basis_points: u16) -> String {
     if basis_points % 100 == 0 {
         format!("{}%", basis_points / 100)

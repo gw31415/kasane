@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
@@ -469,8 +470,11 @@ impl QueryCompiler {
                 self.compile_term(term, normalized, match_kind, is_cancelled)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mut scoring_order = (0..compiled.len()).collect::<Vec<_>>();
+        scoring_order.sort_by_key(|index| compiled[*index].scoring_order_key(*index));
         Ok(QueryProgram(Arc::new(QueryProgramData {
             terms: compiled,
+            scoring_order,
             dictionary_generation: self.dictionary_generation,
             limits: self.limits,
             limitations: Vec::new(),
@@ -796,6 +800,10 @@ impl QueryProgram {
         &self.0.terms
     }
 
+    pub(crate) fn scoring_order(&self) -> &[usize] {
+        &self.0.scoring_order
+    }
+
     /// Interpretation kinds retained by each AND term after graph deduplication.
     pub(crate) fn diagnostic_interpretations(&self) -> Vec<Vec<InterpretationKind>> {
         self.0
@@ -827,6 +835,7 @@ impl QueryProgram {
 #[derive(Debug)]
 pub(crate) struct QueryProgramData {
     terms: Vec<TermProgram>,
+    scoring_order: Vec<usize>,
     dictionary_generation: u64,
     limits: QueryLimits,
     limitations: Vec<Limitation>,
@@ -841,6 +850,24 @@ pub(crate) struct TermProgram {
     pub source: Range<usize>,
     pub match_kind: TermMatch,
     pub key_ascii_literal_only: bool,
+}
+
+impl TermProgram {
+    fn scoring_order_key(&self, input_index: usize) -> (u8, Reverse<usize>, usize, usize) {
+        let matcher_cost = if self.match_kind == TermMatch::Contiguous {
+            0
+        } else if self.graph.single_path().is_some() {
+            1
+        } else {
+            2
+        };
+        (
+            matcher_cost,
+            Reverse(self.normalized.chars().count()),
+            self.graph.states.len(),
+            input_index,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

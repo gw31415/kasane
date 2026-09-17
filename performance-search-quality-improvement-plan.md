@@ -685,3 +685,45 @@ Engineは各AND語についてquery範囲、field/value、解釈、品質、変�
 固定試験では、入力側Kana、DictionaryExact、候補側Reading、ConsonantAbbreviation、通常Typo、Aliasのprovider/confidence、parentのliteral一致をそれぞれ表示できることを確認した。詳細は保存済みEvidenceから作るためscoreや候補集合を変えない。Highlightは従来の元書記素範囲だけを使い、別名文字列そのものを原文へ偽投影しない。
 
 R06は任意詳細表示を採用する。これは検索速度改善ではないため新しい時間値は主張しない。次はR07として利用履歴・ディレクトリ文脈の補助scoreを検討するが、実利用履歴と期待順位がない場合は製品経路へ推測値を追加しない。
+
+## 45. R07利用履歴・ディレクトリ文脈の構造的な上限（2026-09-17）
+
+現行Engineには候補ごとの`rank_hint: i64`があり、順位比較は`Score`、大きい`rank_hint`、`ItemId`の順である。したがってhintの数値範囲自体は広いが、影響範囲は同じ順位区分・同じcostの候補間に構造的に限定される。履歴が完全一致を部分一致より上げる、数字・記号の不一致を候補へ復活させる、候補生成で落ちたIDを追加するといった作用は持たない。hintが同じなら最終`ItemId`順も変わらない。この契約を公開APIの説明と固定試験へ追加した。
+
+2,007候補、20標本/課題/方式のrelease比較では、全候補のhintが0の目的候補はID順どおりrank 2,000だった。合成した利用履歴hint=100とディレクトリ文脈hint=50の各目的候補は、同一Scoreの候補内でrank 0になった。`i64::MAX`のprefixは`i64::MIN`の原文完全一致を越えず、`20mg`へ最大hintを付けても`2mg`の候補にならなかった。full/indexedの各課題で同じ順位契約を満たした。完了p50/p95は、履歴なしfull 2,400/3,528 μs・indexed 2,049/2,158 μs、利用履歴1,866/1,983・1,963/2,106、ディレクトリ1,826/1,898・2,032/2,080だった。課題ごとに一致件数が異なるため、文脈方式間の速度比較には使わない。
+
+実利用履歴、期待順位、保持期間、ユーザー同意がないため、CLIはhintを設定せず既定0のままとする。履歴や現在ディレクトリから推測した重みを製品へ追加せず、既存の呼び出し側priorを「同一Score内だけ」という安全な接続点として採用する。ホストが利用する場合は、入力となる履歴・文脈の版と上限をホスト側で管理し、履歴なしを必ず基準にする。これによりR07の構造上の安全性は確認できたが、検索選好の改善率は未評価である。
+
+## 46. R08学習順位は関連度付き実課題待ち（2026-09-17）
+
+リポジトリには、観測query、提示時の固定候補集合、選択または人手関連度、正解なし判断、入力方式、ユーザー/セッション境界を結び付けたデータがない。合成fixtureを教師と評価の両方に使うと、現在の手書き規則を再現するだけで汎化性能を測れない。候補生成も同時に変えると、再順位付けの改善と第一段Recallの変化を分離できない。
+
+このため線形、木、pairwise、ニューラルのいずれも製品・依存・モデルassetへ追加しない。`rank_hint`は明示的な呼び出し側priorであり、学習済み順位器とは扱わない。R08はdeferredとし、導入条件を、同意済みの関連度付き実課題、同一対象の別名・派生誤入力・同一ユーザー/セッションを跨がせない分割、固定した第一段候補集合、履歴なし規則とのRecall@K/MRR/nDCG・正解なし誤提示・群別退行・推論p95/RAM比較とする。条件を満たすまではR01–R06の説明可能な順位と、R07の同一Score内priorをM6の採用範囲とする。
+
+## 47. P14入力延長時の候補ID優先再評価（2026-09-17）
+
+query世代が変わるとScore、Evidence、評価cacheを全て破棄する契約は維持する。`n`、`sh`、辞書prefix、長音・補正経路は追加入力で意味と最良経路が変わるため、前世代のScoreや不一致を新世代へコピーしない。一方、末尾の一語だけが延長された場合、または既存AND語を変えず新しい語を末尾へ追加した場合は、直前世代で一致した候補IDを新世代の優先評価に使える。これは候補集合の除外ではなくschedule順だけの再利用である。
+
+`EngineConfig::query_extension_priority_limit`を追加し、既定64件、0で無効とした。辞書世代、既存termのmatch mode、既存termの正規化値が同じで、最後のtermだけが延長されるか、新しいAND termが追加された場合に限る。直前の全一致cacheを順位順に上限まで取り、新しいqueryで再照合する。indexedの選択的な既存priority barrierがあればそれを先に保ち、なければ再利用候補の先頭一件で部分Snapshotを公開する。残りの不変chunk全件を必ず評価し、再利用IDは二重評価だけを避ける。backspace、置換、match mode変更、辞書交換では再利用件数0となる。
+
+10,001候補、一worker、20標本/方式のrelease比較では、末尾IDの`needlemark`を`needle→needlemark`で探した。完成結果は全方式・全標本で同じ一件だった。full scanの初回目的候補p50/p95は再利用なし4,730/6,192 μs、あり74/87 μs、完了は4,730/6,192と4,811/5,033 μsだった。indexedは既存索引が既に目的候補を先行させ、初回202/237と202/226 μs、完了5,032/5,181と5,072/5,152 μsで差は小さかった。合成上の末尾ID一件なので一般的な改善率は主張しないが、完成結果を変えずfull scanの初回表示を改善する安全なscheduleとして採用する。
+
+P14で採用するのは候補IDの有界priority再評価だけである。確定AND節のScore、辞書照会結果、DP frontierの再利用は、候補版・query graph・未完入力の同値条件と保持メモリをまだ証明していないためdeferredとする。前回Top-Kを次回の全候補集合として使う案は引き続きrejectする。次はP15として、完全一致・連続literal・ASCIIの専用fast pathが一般DAGと同じScore/Evidenceを返すか比較する。
+
+## 48. P15単一路の完全一致fast path（2026-09-17）
+
+保護された数字・記号・引用句の`TermMatch::Contiguous`は、既に一般DAG DPではなく単一路の連続走査を使っていた。また一般Fuzzy DPにも単一路のASCII maskと部分列必要条件があった。一方、単一路のqueryと候補値が正規化後に完全一致する場合も、状態数×候補長×3 modeのscratchを初期化していた。
+
+query graphが単一路で、path長と候補のPreparedChar数が同じで、全PreparedCharが一致する場合だけ`AlignmentQuality::Exact`を直接返す。従来と同じDP cell上限を先に計算し、上限超過を高速化で隠さない。キャンセル、単一路の採用Interpretation、cost、kind、TransformationReasonも同じ値を使う。trace時は同じ判定から0..lenの原文対応位置を作る。複数経路、prefix、語境界、部分列、候補読み、typo、joint照合は従来経路を維持する。
+
+`a/b`の長さ0–4の全候補と長さ1–4の全query、Unicodeの`É/é`、`東京`、かな種fold、DP上限について、fast pathと一般DPの`Option<AlignmentSummary>`またはerrorを比較し全て同一だった。既存のScore/trace、数字・記号保護、複数AND、読み・誤字契約も全suiteで検証する。
+
+release-only microprobeで`needlemark`完全一致を100万回照合した結果、fast pathは合計42,963,625 ns・42 ns/call、一般DPは339,733,584 ns・339 ns/callだった。この約8.1倍は一つの固定長alignment関数だけの値であり、候補走査、field選択、順位、trace、Snapshot、端末表示を含むend-to-end改善率ではない。P15ではこの限定fast pathを採用し、prefixやASCII一般部分列へ専用実装を広げるのは、同じ最良経路・境界bonus・Evidenceを証明するまでdeferredとする。次はP16として、AND節の評価順を変えても順位とEvidence束縛が同じか比較する。
+
+## 49. P16 AND節の選択的なscore順（2026-09-17）
+
+QueryProgramは入力順のterm配列を維持したまま、最大32件のindexだけを持つscore順を追加した。順序は、保護された`Contiguous`、単一路Fuzzy、複数経路graphの順とし、同じ分類では正規化文字数が長いterm、状態数が少ないterm、入力indexの順にする。候補ごとの並べ替えや統計収集は行わない。Score計算だけがこの順を使い、traceとMatchEvidenceは従来どおり入力順なのでquery rangeと表示順は変わらない。
+
+ANDのいずれかが明確に不一致なら候補全体は不一致である。一方、先に評価したtermがDP上限等の非cancel errorになっても、別termが不一致なら候補は不一致と確定できる。このため最初の非cancel errorを一時保持し、残りに不一致がなければ最後にerrorを返す。cancelは直ちに返す。全termが一致した場合の最悪RankTier、cost合計、field/value束縛集合と切替costは可換なので従来値を保つ。入力順とscore順で、同一値一致、別field一致、一部だけ一致、完全不一致のScoreを比較し、MatchEvidenceのquery rangeが入力順の`0..6, 7..17`であることを固定した。
+
+release-only microprobeでは`common needlemark`に対して`common`だけを含む候補を25万回評価した。選択的な順序は合計4,399,833 ns・17 ns/call、入力順は355,159,875 ns・1,420 ns/callだった。これは長い稀語の必要条件で直ちに落ちるよう作った約83倍のmicrocaseであり、全候補走査、成功するAND、trace、Snapshot、UIを含む実corpusの改善率ではない。P16は固定heuristicとして採用し、実ログ頻度や学習したselectivityで順序を変える案はR08と同じ関連度・分布データが得られるまで追加しない。次はP17として、原文と正規化文字列の重複保持を計測し、原文offset viewへ移せる範囲を比較する。

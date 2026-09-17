@@ -68,3 +68,11 @@ harness = false
 [[bench]]
 name = "mixed_protected"
 harness = false
+
+[[bench]]
+name = "context_ranking"
+harness = false
+
+[[bench]]
+name = "query_extension_priority"
+harness = false

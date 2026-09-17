@@ -301,6 +301,16 @@ Snapshot と Item revision は後続更新で変更されません。Compiler �
 前処理より先に検証され、DP 上限などに達した Item は Snapshot の `limitations`
 に理由を残します。`Coverage` と Source の `Loading`/`Ready`/`Failed` は独立です。
 
+`Item::rank_hint` は、検索の `Score` が完全に同じ候補だけを並べ替える任意の事前値です。
+大きな値でも完全一致・接頭辞・補正などの順位区分やcostを越えず、最後は `ItemId` 順で
+決定します。利用履歴やディレクトリ文脈を使うホストは値の上限・版・保存方針を管理して
+ください。サンプルCLIは利用履歴を収集・保存せず、全候補の既定値0を使います。
+
+入力末尾を伸ばした次のqueryでは、直前に一致した候補を最大
+`EngineConfig::query_extension_priority_limit`件だけ先に再評価します。Scoreや一致根拠は
+再利用せず、新しいqueryで再計算し、残りの候補も必ず全件評価します。既定は64件、0で
+無効化できます。削除・置換・backspace・match mode変更・辞書世代変更では再利用しません。
+
 ## 構成
 
 - `crates/engine`: 正規化、Compiler、DAG、Aligner、Store、Runtime

@@ -218,6 +218,14 @@ impl Item {
         self
     }
 
+    /// Sets a caller-provided prior used only after two candidates have the
+    /// same search [`Score`](crate::Score).
+    ///
+    /// Larger values sort first. The default is zero, and the value cannot
+    /// move a weaker match ahead of a stronger tier or lower-cost match. This
+    /// makes the hint suitable for optional usage or directory-context
+    /// signals while preserving the search-quality ordering. Callers remain
+    /// responsible for bounding and versioning the signal they supply.
     #[must_use]
     pub const fn rank_hint(mut self, rank_hint: i64) -> Self {
         self.rank_hint = rank_hint;
@@ -443,6 +451,10 @@ pub struct EngineConfig {
     pub command_capacity: NonZeroUsize,
     pub worker_count: NonZeroUsize,
     pub snapshot_batch: NonZeroUsize,
+    /// Maximum previous-query matches scheduled before the complete scan when
+    /// the new query only appends to the existing terms. Zero disables this
+    /// priority hint. Every candidate is still evaluated for the new query.
+    pub query_extension_priority_limit: usize,
     pub query_limits: QueryLimits,
     pub shutdown_timeout: Duration,
 }
@@ -458,6 +470,7 @@ impl Default for EngineConfig {
             command_capacity: NonZeroUsize::new(256).expect("256 is non-zero"),
             worker_count,
             snapshot_batch: NonZeroUsize::new(256).expect("256 is non-zero"),
+            query_extension_priority_limit: 64,
             query_limits: QueryLimits::default(),
             shutdown_timeout: Duration::from_secs(5),
         }
@@ -873,6 +886,9 @@ pub struct SearchDiagnostics {
     pub item_snapshot: std::time::Duration,
     pub priority_selection: std::time::Duration,
     pub priority_items: usize,
+    /// Previous-query matches scheduled early for an append-only query edit.
+    /// These are priority hints only and are rescored under the new query.
+    pub query_extension_priority_items: usize,
     pub worker_score: std::time::Duration,
     pub cache_scan: std::time::Duration,
     pub top_k_selection: std::time::Duration,

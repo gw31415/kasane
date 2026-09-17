@@ -268,23 +268,14 @@ where
     C: Cancellation,
 {
     match match_kind {
-        TermMatch::Fuzzy => run(
-            &mut scratch.inner,
-            &mut ScoreTrace,
-            graph,
-            candidate,
-            costs,
-            max_cells,
-            cancellation,
-        )
-        .map(|best| {
-            best.map(|value| AlignmentSummary {
-                cost: value.cost,
-                interpretation: value.interpretation.kind,
-                reason: value.interpretation.reason,
-                quality: mark_quality(candidate, value.mark),
-            })
-        }),
+        TermMatch::Fuzzy => {
+            if let Some(exact) =
+                exact_single_path_summary(graph, candidate, max_cells, cancellation)?
+            {
+                return Ok(Some(exact));
+            }
+            fuzzy_match_reference(scratch, graph, candidate, costs, max_cells, cancellation)
+        }
         TermMatch::Contiguous => contiguous_match(graph, candidate, costs, max_cells, cancellation)
             .map(|best| best.map(|value| value.summary)),
     }
@@ -322,6 +313,12 @@ where
     if match_kind == TermMatch::Contiguous {
         return contiguous_match(graph, candidate, costs, max_cells, cancellation);
     }
+    if let Some(summary) = exact_single_path_summary(graph, candidate, max_cells, cancellation)? {
+        return Ok(Some(AlignmentTrace {
+            summary,
+            positions: (0..candidate.chars.len()).collect(),
+        }));
+    }
     let mut scratch = Scratch::default();
     let mut traces = TraceArena::default();
     run(
@@ -347,6 +344,81 @@ where
             }
         })
     })
+}
+
+fn fuzzy_match_reference<C>(
+    scratch: &mut ScoreScratch,
+    graph: &QueryGraph,
+    candidate: &PreparedText,
+    costs: AlignmentCosts,
+    max_cells: usize,
+    cancellation: &C,
+) -> Result<Option<AlignmentSummary>, AlignError>
+where
+    C: Cancellation,
+{
+    run(
+        &mut scratch.inner,
+        &mut ScoreTrace,
+        graph,
+        candidate,
+        costs,
+        max_cells,
+        cancellation,
+    )
+    .map(|best| {
+        best.map(|value| AlignmentSummary {
+            cost: value.cost,
+            interpretation: value.interpretation.kind,
+            reason: value.interpretation.reason,
+            quality: mark_quality(candidate, value.mark),
+        })
+    })
+}
+
+fn exact_single_path_summary<C>(
+    graph: &QueryGraph,
+    candidate: &PreparedText,
+    max_cells: usize,
+    cancellation: &C,
+) -> Result<Option<AlignmentSummary>, AlignError>
+where
+    C: Cancellation,
+{
+    let Some(path) = graph.single_path() else {
+        return Ok(None);
+    };
+    if path.len() != candidate.chars.len()
+        || !path
+            .iter()
+            .zip(&candidate.chars)
+            .all(|(left, right)| *left == right.ch)
+    {
+        return Ok(None);
+    }
+    let required = graph
+        .states
+        .len()
+        .saturating_mul(candidate.chars.len())
+        .saturating_mul(MODE_COUNT);
+    if required > max_cells {
+        return Err(AlignError::ResourceLimit {
+            actual: required,
+            limit: max_cells,
+        });
+    }
+    if cancellation.is_cancelled() {
+        return Err(AlignError::Cancelled);
+    }
+    let Some(interpretation) = graph.single_path_interpretation() else {
+        return Ok(None);
+    };
+    Ok(Some(AlignmentSummary {
+        cost: interpretation.cost,
+        interpretation: interpretation.kind,
+        reason: interpretation.reason,
+        quality: AlignmentQuality::Exact,
+    }))
 }
 
 fn run<P, C>(
@@ -790,6 +862,162 @@ mod tests {
                 assert_eq!(actual, expected);
             }
         }
+    }
+
+    #[test]
+    fn exact_single_path_fast_path_matches_the_general_dynamic_program() {
+        let alphabet = ['a', 'b'];
+        let mut values = vec![String::new()];
+        for length in 1usize..=4 {
+            let count = alphabet.len().pow(length as u32);
+            for mut encoded in 0..count {
+                let mut value = String::with_capacity(length);
+                for _ in 0..length {
+                    value.push(alphabet[encoded % alphabet.len()]);
+                    encoded /= alphabet.len();
+                }
+                values.push(value);
+            }
+        }
+
+        for query in values.iter().filter(|value| !value.is_empty()) {
+            let program = QueryCompiler::literal_only()
+                .compile(query)
+                .expect("compile");
+            let graph = &program.terms()[0].graph;
+            for candidate in &values {
+                let prepared = prepare(candidate.clone(), Normalization::default());
+                let mut fast_scratch = ScoreScratch::default();
+                let fast = match_cancellable(
+                    &mut fast_scratch,
+                    graph,
+                    &prepared,
+                    AlignmentCosts::default(),
+                    usize::MAX,
+                    TermMatch::Fuzzy,
+                    &NeverCancelled,
+                )
+                .expect("fast match");
+                let mut reference_scratch = ScoreScratch::default();
+                let reference = fuzzy_match_reference(
+                    &mut reference_scratch,
+                    graph,
+                    &prepared,
+                    AlignmentCosts::default(),
+                    usize::MAX,
+                    &NeverCancelled,
+                )
+                .expect("reference match");
+                assert_eq!(fast, reference, "query={query:?} candidate={candidate:?}");
+            }
+
+            let prepared = prepare(query.clone(), Normalization::default());
+            let mut fast_scratch = ScoreScratch::default();
+            let fast = match_cancellable(
+                &mut fast_scratch,
+                graph,
+                &prepared,
+                AlignmentCosts::default(),
+                1,
+                TermMatch::Fuzzy,
+                &NeverCancelled,
+            );
+            let mut reference_scratch = ScoreScratch::default();
+            let reference = fuzzy_match_reference(
+                &mut reference_scratch,
+                graph,
+                &prepared,
+                AlignmentCosts::default(),
+                1,
+                &NeverCancelled,
+            );
+            assert_eq!(fast, reference, "resource limit changed for {query:?}");
+        }
+
+        for (query, candidate) in [("É", "é"), ("東京", "東京"), ("カナ", "かな")] {
+            let program = QueryCompiler::literal_only()
+                .compile(query)
+                .expect("compile Unicode query");
+            let graph = &program.terms()[0].graph;
+            let prepared = prepare(candidate.to_owned(), Normalization::default());
+            let mut fast_scratch = ScoreScratch::default();
+            let fast = match_cancellable(
+                &mut fast_scratch,
+                graph,
+                &prepared,
+                AlignmentCosts::default(),
+                usize::MAX,
+                TermMatch::Fuzzy,
+                &NeverCancelled,
+            )
+            .expect("fast Unicode match");
+            let mut reference_scratch = ScoreScratch::default();
+            let reference = fuzzy_match_reference(
+                &mut reference_scratch,
+                graph,
+                &prepared,
+                AlignmentCosts::default(),
+                usize::MAX,
+                &NeverCancelled,
+            )
+            .expect("reference Unicode match");
+            assert_eq!(fast, reference, "query={query:?} candidate={candidate:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release-only exact single-path scorer comparison"]
+    fn exact_single_path_release_probe() {
+        let iterations = std::env::var("KASANE_EXACT_FAST_PATH_ITERATIONS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1_000_000);
+        let program = QueryCompiler::literal_only()
+            .compile("needlemark")
+            .expect("compile");
+        let graph = &program.terms()[0].graph;
+        let candidate = prepare("needlemark".to_owned(), Normalization::default());
+        let costs = AlignmentCosts::default();
+
+        let mut fast_scratch = ScoreScratch::default();
+        let fast_started = std::time::Instant::now();
+        for _ in 0..iterations {
+            std::hint::black_box(
+                match_cancellable(
+                    &mut fast_scratch,
+                    graph,
+                    &candidate,
+                    costs,
+                    usize::MAX,
+                    TermMatch::Fuzzy,
+                    &NeverCancelled,
+                )
+                .expect("fast match"),
+            );
+        }
+        let fast_ns = fast_started.elapsed().as_nanos();
+
+        let mut reference_scratch = ScoreScratch::default();
+        let reference_started = std::time::Instant::now();
+        for _ in 0..iterations {
+            std::hint::black_box(
+                fuzzy_match_reference(
+                    &mut reference_scratch,
+                    graph,
+                    &candidate,
+                    costs,
+                    usize::MAX,
+                    &NeverCancelled,
+                )
+                .expect("reference match"),
+            );
+        }
+        let reference_ns = reference_started.elapsed().as_nanos();
+        println!(
+            "iterations={iterations} fast_total_ns={fast_ns} reference_total_ns={reference_ns} fast_ns_per_call={} reference_ns_per_call={}",
+            fast_ns / iterations as u128,
+            reference_ns / iterations as u128,
+        );
     }
 
     fn exhaustive_cost(

@@ -1211,3 +1211,123 @@ default path does not format these details; alias and generated-reading
 disclosures remain mandatory in both modes. This work changes presentation of
 already-scored results and does not add a search benchmark or claim a latency
 improvement.
+
+## Bounded contextual ranking
+
+`crates/engine/benches/context_ranking.rs` verifies the structural boundary of
+the caller-provided `Item::rank_hint`. Candidate order is `Score`, descending
+rank hint, then stable `ItemId`; therefore even `i64::MAX` cannot move a prefix
+ahead of an exact match, and a hint cannot make a protected numeric mismatch
+eligible. A zero hint preserves the existing score-and-ID baseline.
+
+```sh
+KASANE_CONTEXT_RANKING_SAMPLES=20 \
+KASANE_CONTEXT_RANKING_NOISE=2000 \
+  cargo bench -p kasane-engine --bench context_ranking --no-default-features
+```
+
+The 2026-09-17 local run used 2,007 candidates and 20 samples per task and
+mode. The synthetic no-signal target remained at rank 2,000. Targets carrying
+synthetic usage and directory-context hints ranked first only among otherwise
+equal matches. An exact candidate with `i64::MIN` still preceded a prefix with
+`i64::MAX`, and `20mg` remained unmatched for `2mg` despite the maximum hint.
+
+| task | full p50 / p95 us | indexed p50 / p95 us | target rank |
+| --- | ---: | ---: | ---: |
+| no signal | 2,400 / 3,528 | 2,049 / 2,158 | 2,000 |
+| synthetic usage | 1,866 / 1,983 | 1,963 / 2,106 | 0 |
+| synthetic directory | 1,826 / 1,898 | 2,032 / 2,080 | 0 |
+| exact-tier guard | 1,126 / 1,151 | 1,221 / 1,254 | 0 |
+| numeric guard | 1,099 / 1,132 | 1,126 / 1,144 | 0 |
+
+The tasks have different match counts, so the timings are reproducibility data,
+not a performance comparison between context sources. The sample CLI supplies
+no hints and does not collect or persist usage history. No learned reranker is
+evaluated because the repository has no consented query-to-candidate relevance
+judgements or user/session-safe train/evaluation split.
+
+## Append-only query candidate priority
+
+`crates/engine/benches/query_extension_priority.rs` compares a cold complete
+scan with bounded reuse of candidate IDs that matched the immediately preceding
+query. Reused candidates are rescored under the new query and only scheduled
+early; the immutable corpus chunks are still scanned in full, with reused IDs
+skipped on their second encounter. Backspace, replacement, changed match mode,
+and changed dictionary generation do not reuse the prior set.
+
+```sh
+KASANE_QUERY_REUSE_SAMPLES=20 \
+KASANE_QUERY_REUSE_NOISE=10000 \
+  cargo bench -p kasane-engine --bench query_extension_priority \
+  --no-default-features
+```
+
+The 2026-09-17 release run used 10,001 candidates, one worker, and the literal
+sequence `needle` to `needlemark`. Every completed result was the same singleton
+target. The enabled mode scheduled one previous match against a limit of 64.
+
+| mode | reuse | first target p50 / p95 us | complete p50 / p95 us |
+| --- | --- | ---: | ---: |
+| full | off | 4,730 / 6,192 | 4,730 / 6,192 |
+| full | on | 74 / 87 | 4,811 / 5,033 |
+| indexed | off | 202 / 237 | 5,032 / 5,181 |
+| indexed | on | 202 / 226 | 5,072 / 5,152 |
+
+The full-scan first-target latency improved sharply in this deliberately
+last-ID fixture while completion stayed in the same range. The existing index
+already found the target early, so reuse added no visible benefit there. This
+is a scheduling optimization, not a cached-score or candidate-exclusion rule;
+pending IME and dictionary paths are recomputed for every query generation.
+
+## Exact single-path alignment fast path
+
+The fuzzy aligner now returns a whole-value exact result directly when the
+compiled query graph has one path and every normalized candidate character is
+identical. It checks the same DP-cell limit, cancellation token, interpretation
+cost, reason, and kind before returning. Protected contiguous terms continue to
+use the pre-existing contiguous scanner; multi-path, prefix, boundary,
+subsequence, reading, typo, and joint routes continue through their existing
+matchers.
+
+An exhaustive unit fixture compares the fast matcher with the general dynamic
+program for every `a`/`b` query and candidate through length four, plus Unicode
+case and kana folding and the resource-limit result. The release-only probe can
+be rerun with:
+
+```sh
+KASANE_EXACT_FAST_PATH_ITERATIONS=1000000 \
+  cargo test -p kasane-engine --release --no-default-features \
+  align::tests::exact_single_path_release_probe -- --ignored --exact --nocapture
+```
+
+The 2026-09-17 local run measured 1,000,000 exact `needlemark` alignments at
+42 ns/call through the fast path and 339 ns/call through the retained general
+DP reference, about 8.1 times apart in this microprobe. This excludes candidate
+iteration, field selection, ranking, trace construction, publication, and UI,
+so it is not an end-to-end speedup claim.
+
+## AND-term scoring order
+
+`QueryProgram` retains input-order terms for evidence and adds a bounded index
+vector for scoring. Strict contiguous terms run first, then single-path terms,
+then multi-path graphs; longer terms precede shorter terms within each class.
+The scorer stops on the first definite mismatch. A non-cancellation resource
+error is deferred until the other terms have ruled out a definite mismatch, so
+reordering cannot turn a known non-match into a limitation.
+
+The unit fixture compares reordered and input-order Score values for same-value,
+split-field, partial, and absent AND matches, then verifies that evidence ranges
+remain in the original query order. The release-only probe is:
+
+```sh
+KASANE_AND_ORDER_ITERATIONS=250000 \
+  cargo test -p kasane-engine --release --no-default-features \
+  rank::tests::and_scoring_order_release_probe -- --ignored --exact --nocapture
+```
+
+The 2026-09-17 probe used `common needlemark` against a candidate containing
+only the common term. Reordered scoring took 17 ns/call and input-order scoring
+1,420 ns/call across 250,000 iterations. The 83-times gap is an intentionally
+easy rejection microcase and excludes candidate iteration, successful AND
+matches, trace construction, publication, and UI. It demonstrates the avoided
+work without predicting corpus-level latency.
