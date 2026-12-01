@@ -17,6 +17,17 @@ mise exec -- cargo clippy --workspace --all-targets --all-features -- -D warning
 標準ローマ字表と CLI に組み込む IPADIC のライセンス表示は
 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) にあります。
 
+## C ABI (`kasane-ffi`)
+
+`crates/ffi` は検索エンジンを C ABI の静的ライブラリ `libkasane_ffi.a` として
+公開します。関数と所有権の決まりは
+[crates/ffi/include/kasane.h](crates/ffi/include/kasane.h) にあります。
+Go からは [goda-kasane](https://github.com/gw31415/goda-kasane) 経由で使えます。
+
+```sh
+mise exec -- cargo rustc -p kasane-ffi --release --crate-type staticlib -- --print native-static-libs
+```
+
 ## CLI
 
 `kasane` CLI は、カレントディレクトリ配下のファイルを入力中に絞り込む

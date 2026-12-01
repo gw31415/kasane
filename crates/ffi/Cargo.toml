@@ -1,0 +1,25 @@
+[package]
+name = "kasane-ffi"
+description = "C ABI for the kasane search engine, built as a static library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "kasane_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["migemo"]
+migemo = ["kasane-engine/migemo"]
+
+[dependencies]
+kasane-engine = { path = "../engine", default-features = false }
+
+# The workspace forbids unsafe code; a C ABI cannot be written without it, so
+# this crate keeps the other workspace lints and allows unsafe here only.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
