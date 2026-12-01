@@ -197,6 +197,20 @@ int32_t kasane_options_use_readings(struct KasaneOptions *options,
                                     char **err);
 
 /**
+ * Edits the table that reads romaji as kana (with RomanKana and Migemo),
+ * which starts as the standard one; the edits apply in the order made. An
+ * input method's table, such as skkeleton's, is a Replace for each of its
+ * rules.
+ */
+int32_t kasane_options_romaji_rule(struct KasaneOptions *options,
+                                   int32_t op,
+                                   const uint8_t *key,
+                                   size_t key_len,
+                                   const uint8_t *kana,
+                                   size_t kana_len,
+                                   char **err);
+
+/**
  * Romaji is also read as kana (the default).
  */
 int32_t kasane_options_use_roman_kana(struct KasaneOptions *options, char **err);

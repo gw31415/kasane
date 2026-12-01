@@ -27,8 +27,9 @@ use std::time::Duration;
 
 use kasane_engine::{
     Batch, CompileError, Coverage, Engine, EngineConfig, EngineError, Expansion, ExpansionError,
-    Item, JapaneseExpander, LiteralOnly, ReplaceMode, ReplaceSession, RomanKanaExpander,
-    SharedExpansion, Snapshot, Source, SourceState, Subscription, TypoConfig,
+    Item, JapaneseExpander, LiteralOnly, ReplaceMode, ReplaceSession, RomajiTable,
+    RomajiTableBuilder, RomanKanaExpander, SharedExpansion, Snapshot, Source, SourceState,
+    Subscription, TypoConfig,
 };
 #[cfg(feature = "reading")]
 use kasane_engine::{CandidateText, FieldId, RepresentationProvider};
@@ -196,10 +197,10 @@ enum FfiExpander {
 }
 
 impl FfiExpander {
-    fn load(choice: &ExpanderChoice) -> Result<Self, String> {
+    fn load(choice: &ExpanderChoice, table: RomajiTable) -> Result<Self, String> {
         Ok(match choice {
             ExpanderChoice::Literal => Self::Literal(LiteralOnly),
-            ExpanderChoice::RomanKana => Self::RomanKana(RomanKanaExpander::standard()),
+            ExpanderChoice::RomanKana => Self::RomanKana(RomanKanaExpander::with_table(table)),
             #[cfg(feature = "migemo")]
             ExpanderChoice::Migemo {
                 dictionary,
@@ -208,6 +209,7 @@ impl FfiExpander {
                 let path = std::path::PathBuf::from(dictionary);
                 let expander = RustMigemo::load(&path)
                     .map_err(|error| format!("cannot load dictionary {}: {error}", path.display()))?
+                    .with_romaji_table(table)
                     .with_dictionary_segmentation(DictionarySegmentation::TWO_PART);
                 Self::Migemo {
                     expander: Box::new(TypoExpanding::new(expander)),
@@ -303,6 +305,28 @@ pub struct KasaneOptions {
     expander: ExpanderChoice,
     /// The IPADIC dictionary for kana readings, if readings are on.
     readings: Option<String>,
+    /// Edits of the standard romaji table, in order (RomajiTableBuilder).
+    romaji_rules: Vec<(RomajiRuleOp, String, String)>,
+}
+
+impl KasaneOptions {
+    fn romaji_table(&self) -> Result<RomajiTable, String> {
+        if self.romaji_rules.is_empty() {
+            return Ok(RomajiTable::standard());
+        }
+        self.romaji_rules
+            .iter()
+            .fold(
+                RomajiTableBuilder::standard(),
+                |b, (op, key, kana)| match op {
+                    RomajiRuleOp::Add => b.add(key.as_str(), [kana.as_str()]),
+                    RomajiRuleOp::Replace => b.replace(key.as_str(), [kana.as_str()]),
+                    RomajiRuleOp::Remove => b.remove(key.as_str()),
+                },
+            )
+            .build()
+            .map_err(|error| format!("invalid romaji rule: {error}"))
+    }
 }
 
 impl Default for KasaneOptions {
@@ -312,6 +336,7 @@ impl Default for KasaneOptions {
             indexed: true,
             expander: ExpanderChoice::RomanKana,
             readings: None,
+            romaji_rules: Vec::new(),
         }
     }
 }
@@ -441,6 +466,58 @@ pub unsafe extern "C" fn kasane_options_use_readings(
             }
             o.readings = (!dictionary.is_empty()).then(|| dictionary.to_owned());
             Ok(())
+        })
+    }
+}
+
+/// How `kasane_options_romaji_rule()` edits the romaji table
+/// (`RomajiTableBuilder` of kasane-engine).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RomajiRuleOp {
+    /// KEY also gives KANA, besides what it gave.
+    Add = 0,
+    /// KEY gives KANA only (an input method's own rule, as `ca` -> `か`).
+    Replace = 1,
+    /// KEY gives nothing (KANA is ignored).
+    Remove = 2,
+}
+
+/// Edits the table that reads romaji as kana (with RomanKana and Migemo),
+/// which starts as the standard one; the edits apply in the order made. An
+/// input method's table, such as skkeleton's, is a Replace for each of its
+/// rules.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kasane_options_romaji_rule(
+    options: *mut KasaneOptions,
+    op: i32,
+    key: *const u8,
+    key_len: usize,
+    kana: *const u8,
+    kana_len: usize,
+    err: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        with_options(options, err, |o| {
+            let op = match op {
+                0 => RomajiRuleOp::Add,
+                1 => RomajiRuleOp::Replace,
+                2 => RomajiRuleOp::Remove,
+                _ => return Err(format!("unknown romaji rule op {op}")),
+            };
+            let key = text(key, key_len, "romaji key")?;
+            let kana = if kana_len == 0 {
+                ""
+            } else {
+                text(kana, kana_len, "kana")?
+            };
+            if key.is_empty() || (op != RomajiRuleOp::Remove && kana.is_empty()) {
+                return Err("romaji rule needs a key and kana".to_owned());
+            }
+            o.romaji_rules.push((op, key.to_owned(), kana.to_owned()));
+            // Fail here, not at kasane_engine_new(), for a rule the table refuses.
+            o.romaji_table().map(|_| ())
         })
     }
 }
@@ -628,7 +705,7 @@ pub unsafe extern "C" fn kasane_engine_new(
             } else {
                 handle(options, "options")?
             };
-            let expander = FfiExpander::load(&options.expander)?;
+            let expander = FfiExpander::load(&options.expander, options.romaji_table()?)?;
             let config = options.config.clone();
             let max_batch = config.store_limits.max_batch_mutations.max(1);
             #[cfg(feature = "reading")]

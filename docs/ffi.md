@@ -20,6 +20,14 @@ mise exec -- cargo rustc -p kasane-ffi --release --crate-type staticlib -- --pri
 辞書はライブラリに含めません。`embed-ipadic` feature で組み込むと
 `embedded://ipadic` で使えますが、ライブラリが約 47MB 大きくなります。
 
+## ローマ字表
+
+`kasane_options_romaji_rule()` は、ローマ字をかなとして読む表(RomanKana と
+Migemo で使う)を標準の表から編集します。`RomajiTableBuilder` の `add`(0)・
+`replace`(1)・`remove`(2)に当たり、呼んだ順に適用します。skkeleton などの
+入力メソッドの表は、規則ごとに `replace` で渡すとその表どおりに読みます。
+不正な規則はその呼び出しで失敗します。
+
 ## ヘッダの生成
 
 `kasane.h` は `crates/ffi/src/lib.rs` から cbindgen で生成します(設定は
