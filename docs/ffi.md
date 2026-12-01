@@ -9,6 +9,17 @@ Go からは [goda-kasane](https://github.com/gw31415/goda-kasane) 経由で使�
 mise exec -- cargo rustc -p kasane-ffi --release --crate-type staticlib -- --print native-static-libs
 ```
 
+## 本文の読み (`reading` feature、既定で有効)
+
+`kasane_options_use_readings()` に Lindera の IPADIC 辞書のディレクトリ
+([lindera の Release](https://github.com/lindera/lindera/releases) の
+`lindera-ipadic-*.zip` を展開したもの)を渡すと、登録した項目の漢字に
+形態素解析で読みを付けます(`crates/reading`)。クエリ側の展開と違い本文に
+ある語だけを読むので、`ke`・`kens`・`kensa` のどの途中までの入力でも
+「検索」に届き、`atukai` は送り仮名を含む「扱い」全体をハイライトします。
+辞書はライブラリに含めません。`embed-ipadic` feature で組み込むと
+`embedded://ipadic` で使えますが、ライブラリが約 47MB 大きくなります。
+
 ## ヘッダの生成
 
 `kasane.h` は `crates/ffi/src/lib.rs` から cbindgen で生成します(設定は

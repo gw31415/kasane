@@ -1,0 +1,20 @@
+[package]
+name = "kasane-reading"
+description = "Kana readings of Japanese text for kasane, from morphological analysis with Lindera and IPADIC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kasane-engine = { path = "../engine", default-features = false }
+lindera = { version = "7.2.0", default-features = false, features = ["mmap"] }
+
+[features]
+# Builds IPADIC (about 47 MB) into the binary as `embedded://ipadic`.
+embed-ipadic = ["lindera/embed-ipadic"]
+
+[dev-dependencies]
+lindera = { version = "7.2.0", default-features = false, features = ["mmap", "embed-ipadic"] }
+
+[lints]
+workspace = true

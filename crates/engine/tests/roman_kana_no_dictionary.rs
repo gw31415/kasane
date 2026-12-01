@@ -46,7 +46,7 @@ fn keys(snapshot: &Snapshot) -> Vec<&str> {
 }
 
 #[test]
-fn dictionary_free_ime_connects_konkai_without_changing_literal_and_short_terms() {
+fn dictionary_free_ime_connects_konkai_and_keeps_literals_first() {
     let provider = ProviderIdentity::new("manual-reading", "1", 1).expect("provider");
     let engine = Engine::new(
         EngineConfig {
@@ -97,9 +97,9 @@ fn dictionary_free_ime_connects_konkai_without_changing_literal_and_short_terms(
     assert_eq!(keys(&sushi).first(), Some(&"sushi-exact"));
     assert!(keys(&sushi).contains(&"sushi-kana"));
 
+    // A complete two-letter syllable is read as kana too, after the literal.
     let short = complete(&engine, "to");
-    assert_eq!(keys(&short).first(), Some(&"to-exact"));
-    assert!(!keys(&short).contains(&"to-kana"));
+    assert_eq!(keys(&short), vec!["to-exact", "to-kana"]);
 
     let dose = complete(&engine, "2mg");
     assert_eq!(keys(&dose).first(), Some(&"2mg"));

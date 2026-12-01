@@ -22,6 +22,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::slice;
+use std::sync::Arc;
 use std::time::Duration;
 
 use kasane_engine::{
@@ -29,8 +30,12 @@ use kasane_engine::{
     Item, JapaneseExpander, LiteralOnly, ReplaceMode, ReplaceSession, RomanKanaExpander,
     SharedExpansion, Snapshot, Source, SourceState, Subscription, TypoConfig,
 };
+#[cfg(feature = "reading")]
+use kasane_engine::{CandidateText, FieldId, RepresentationProvider};
 #[cfg(feature = "migemo")]
 use kasane_engine::{DictionarySegmentation, RustMigemo, TypoExpanding};
+#[cfg(feature = "reading")]
+use kasane_reading::TextReadingProvider;
 
 /// The call succeeded.
 pub const KASANE_OK: i32 = 0;
@@ -42,7 +47,7 @@ pub const KASANE_TIMEOUT: i32 = 1;
 pub const KASANE_SUPERSEDED: i32 = 2;
 
 /// Bumped whenever a function or a struct of `kasane.h` changes.
-pub const KASANE_ABI_VERSION: u32 = 1;
+pub const KASANE_ABI_VERSION: u32 = 2;
 
 /// Source state for `kasane_source_set_state()`: items are still arriving.
 pub const KASANE_SOURCE_LOADING: u32 = 0;
@@ -296,6 +301,19 @@ pub struct KasaneOptions {
     config: EngineConfig,
     indexed: bool,
     expander: ExpanderChoice,
+    /// The IPADIC dictionary for kana readings, if readings are on.
+    readings: Option<String>,
+}
+
+impl Default for KasaneOptions {
+    fn default() -> Self {
+        Self {
+            config: EngineConfig::default(),
+            indexed: true,
+            expander: ExpanderChoice::RomanKana,
+            readings: None,
+        }
+    }
 }
 
 /// Creates options with the defaults: indexed engine, romaji-to-kana expansion
@@ -303,11 +321,7 @@ pub struct KasaneOptions {
 /// default search profile.
 #[unsafe(no_mangle)]
 pub extern "C" fn kasane_options_new() -> *mut KasaneOptions {
-    Box::into_raw(Box::new(KasaneOptions {
-        config: EngineConfig::default(),
-        indexed: true,
-        expander: ExpanderChoice::RomanKana,
-    }))
+    Box::into_raw(Box::new(KasaneOptions::default()))
 }
 
 #[unsafe(no_mangle)]
@@ -394,6 +408,38 @@ pub unsafe extern "C" fn kasane_options_use_literal(
     unsafe {
         with_options(options, err, |o| {
             o.expander = ExpanderChoice::Literal;
+            Ok(())
+        })
+    }
+}
+
+/// Gives items the kana reading of their kanji, from morphological analysis
+/// with the Lindera IPADIC dictionary at DICTIONARY (loaded by
+/// `kasane_engine_new()`): the directory of an unpacked `lindera-ipadic-*.zip`
+/// release, or `embedded://ipadic` for a library built with it. A kana or
+/// romaji query then matches the words of the text by their reading: `kensa`
+/// reaches 検索 and `atukai` all of 扱い, without a Migemo dictionary. An
+/// empty DICTIONARY turns readings off (the default). Fails for a library
+/// built without the `reading` feature.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kasane_options_use_readings(
+    options: *mut KasaneOptions,
+    dictionary: *const u8,
+    dictionary_len: usize,
+    err: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        with_options(options, err, |o| {
+            let dictionary = if dictionary_len == 0 {
+                ""
+            } else {
+                text(dictionary, dictionary_len, "dictionary")?
+            };
+            if !dictionary.is_empty() && !cfg!(feature = "reading") {
+                return Err("readings need kasane-ffi built with the `reading` feature".to_owned());
+            }
+            o.readings = (!dictionary.is_empty()).then(|| dictionary.to_owned());
             Ok(())
         })
     }
@@ -547,7 +593,14 @@ pub unsafe extern "C" fn kasane_options_enable_identifier_typo(
 pub struct KasaneEngine {
     engine: Engine,
     max_batch: usize,
+    readings: Readings,
 }
+
+/// The reading provider shared by an engine's sources, if readings are on.
+#[cfg(feature = "reading")]
+type Readings = Option<Arc<TextReadingProvider>>;
+#[cfg(not(feature = "reading"))]
+type Readings = Option<Arc<()>>;
 
 impl Drop for KasaneEngine {
     fn drop(&mut self) {
@@ -570,11 +623,7 @@ pub unsafe extern "C" fn kasane_engine_new(
         guard(err, || {
             let default;
             let options = if options.is_null() {
-                default = KasaneOptions {
-                    config: EngineConfig::default(),
-                    indexed: true,
-                    expander: ExpanderChoice::RomanKana,
-                };
+                default = KasaneOptions::default();
                 &default
             } else {
                 handle(options, "options")?
@@ -582,13 +631,28 @@ pub unsafe extern "C" fn kasane_engine_new(
             let expander = FfiExpander::load(&options.expander)?;
             let config = options.config.clone();
             let max_batch = config.store_limits.max_batch_mutations.max(1);
+            #[cfg(feature = "reading")]
+            let readings = match &options.readings {
+                Some(dictionary) => Some(Arc::new(TextReadingProvider::load(dictionary)?)),
+                None => None,
+            };
+            #[cfg(not(feature = "reading"))]
+            let readings = None;
             let engine = if options.indexed {
                 Engine::new_indexed(config, expander)
             } else {
                 Engine::new(config, expander)
             }
             .map_err(|error| format!("cannot start search engine: {error}"))?;
-            give(out, KasaneEngine { engine, max_batch }, "engine")
+            give(
+                out,
+                KasaneEngine {
+                    engine,
+                    max_batch,
+                    readings,
+                },
+                "engine",
+            )
         })
     }
 }
@@ -681,6 +745,7 @@ pub unsafe extern "C" fn kasane_engine_latest_snapshot(
 pub struct KasaneSource {
     source: Source,
     max_batch: usize,
+    readings: Readings,
 }
 
 /// Creates a source named ID. Items live in named sources; an item is
@@ -704,6 +769,7 @@ pub unsafe extern "C" fn kasane_engine_create_source(
                 KasaneSource {
                     source,
                     max_batch: engine.max_batch,
+                    readings: engine.readings.clone(),
                 },
                 "source",
             )
@@ -763,7 +829,7 @@ pub struct KasaneBatch {
 }
 
 impl KasaneBatch {
-    fn take_batches(&mut self, chunk: usize) -> Vec<Batch> {
+    fn take_batches(&mut self, chunk: usize, readings: &Readings) -> Vec<Batch> {
         let mutations = std::mem::take(&mut self.mutations);
         let mut batches = Vec::with_capacity(mutations.len().div_ceil(chunk));
         let mut current = Batch::new();
@@ -772,10 +838,10 @@ impl KasaneBatch {
             current = match mutation {
                 PendingMutation::Upsert(pending) => {
                     let mut item = Item::new(pending.key).rank_hint(pending.rank_hint);
-                    for (field, values) in pending.fields {
-                        item = item.field_values(field, values);
+                    for (field, values) in &pending.fields {
+                        item = item.field_values(field.as_str(), values.iter().cloned());
                     }
-                    current.upsert(item)
+                    current.upsert(with_readings(item, &pending.fields, readings))
                 }
                 PendingMutation::Remove(key) => current.remove(key),
             };
@@ -927,7 +993,7 @@ pub unsafe extern "C" fn kasane_source_apply(
             let source = handle(source, "source")?;
             let batch = handle_mut(batch, "batch")?;
             let mut revision = 0;
-            for chunk in batch.take_batches(source.max_batch) {
+            for chunk in batch.take_batches(source.max_batch, &source.readings) {
                 revision = source
                     .source
                     .apply_batch(chunk)
@@ -941,12 +1007,48 @@ pub unsafe extern "C" fn kasane_source_apply(
     }
 }
 
+/// The kana readings of the item's field values. A value the analyzer cannot
+/// read stays searchable as written, so a failure here is not an error.
+#[cfg(feature = "reading")]
+fn with_readings(mut item: Item, fields: &[(String, Vec<String>)], readings: &Readings) -> Item {
+    // The store admits at most this many derived representations per item.
+    const MAX_READINGS: usize = 16;
+    let Some(provider) = readings else {
+        return item;
+    };
+    let mut count = 0;
+    for (field, values) in fields {
+        let field = FieldId::new(field.as_str());
+        for (index, value) in values.iter().enumerate() {
+            let Ok(representations) =
+                provider.representations(CandidateText::new(&field, index, value))
+            else {
+                continue;
+            };
+            for representation in representations {
+                if count == MAX_READINGS {
+                    return item;
+                }
+                item = item.representation(representation);
+                count += 1;
+            }
+        }
+    }
+    item
+}
+
+#[cfg(not(feature = "reading"))]
+fn with_readings(item: Item, _: &[(String, Vec<String>)], _: &Readings) -> Item {
+    item
+}
+
 // ---------------------------------------------------------------------------
 // Replace
 
 pub struct KasaneReplace {
     session: Option<ReplaceSession>,
     max_batch: usize,
+    readings: Readings,
 }
 
 /// Begins replacing the whole content of SOURCE: the items given between
@@ -978,6 +1080,7 @@ pub unsafe extern "C" fn kasane_source_begin_replace(
                 KasaneReplace {
                     session: Some(session),
                     max_batch: source.max_batch,
+                    readings: source.readings.clone(),
                 },
                 "replace",
             )
@@ -1002,7 +1105,7 @@ pub unsafe extern "C" fn kasane_replace_apply(
                 .as_ref()
                 .ok_or("replace is already finished")?;
             let mut revision = 0;
-            for chunk in batch.take_batches(replace.max_batch) {
+            for chunk in batch.take_batches(replace.max_batch, &replace.readings) {
                 revision = session
                     .apply_batch(chunk)
                     .map_err(|e| e.to_string())?

@@ -312,7 +312,7 @@ impl JapaneseExpander for RomanKanaExpander {
             Cow::Owned(term.to_lowercase())
         };
         let variants = standalone_bounded_variants(&lower, self.reading_variants);
-        let exact = character_count >= 3 || matches!(lower.as_ref(), "nn" | "n'" | "-");
+        let exact = character_count >= 2 || matches!(lower.as_ref(), "nn" | "n'" | "-");
         let spelling_bound = spelling_variant_bound(&lower, variants).max(usize::from(exact));
         let kana_mora_budget = MAX_KANA_MORA_VARIANTS.min(
             variants
@@ -869,7 +869,9 @@ mod mixed_input_tests {
         assert_eq!(expansions(&expander, "n'"), vec!["ん"]);
         assert_eq!(expansions(&expander, "-"), vec!["ー"]);
         assert_eq!(expansions(&expander, "bi-ru"), vec!["びーる"]);
-        assert!(expansions(&expander, "go").is_empty());
+        // A complete two-letter syllable is read as kana like a longer one, so
+        // typing `ho`, `hoz`, `hozo` keeps reaching ほぞん at every step.
+        assert_eq!(expansions(&expander, "go"), vec!["ご"]);
     }
 
     #[test]

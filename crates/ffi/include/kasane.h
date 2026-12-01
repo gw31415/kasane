@@ -55,7 +55,7 @@
 /**
  * Bumped whenever a function or a struct of `kasane.h` changes.
  */
-#define KASANE_ABI_VERSION 1
+#define KASANE_ABI_VERSION 2
 
 /**
  * Source state for `kasane_source_set_state()`: items are still arriving.
@@ -180,6 +180,21 @@ int32_t kasane_options_set_indexed(struct KasaneOptions *options, bool indexed, 
  * The original text only: no romaji or dictionary expansion.
  */
 int32_t kasane_options_use_literal(struct KasaneOptions *options, char **err);
+
+/**
+ * Gives items the kana reading of their kanji, from morphological analysis
+ * with the Lindera IPADIC dictionary at DICTIONARY (loaded by
+ * `kasane_engine_new()`): the directory of an unpacked `lindera-ipadic-*.zip`
+ * release, or `embedded://ipadic` for a library built with it. A kana or
+ * romaji query then matches the words of the text by their reading: `kensa`
+ * reaches 検索 and `atukai` all of 扱い, without a Migemo dictionary. An
+ * empty DICTIONARY turns readings off (the default). Fails for a library
+ * built without the `reading` feature.
+ */
+int32_t kasane_options_use_readings(struct KasaneOptions *options,
+                                    const uint8_t *dictionary,
+                                    size_t dictionary_len,
+                                    char **err);
 
 /**
  * Romaji is also read as kana (the default).
