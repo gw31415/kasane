@@ -8,7 +8,10 @@ mise exec -- cargo clippy --workspace --all-targets --all-features -- -D warning
 ```
 
 `rustmigemo` は upstream の特定 revision に固定され、
-既定 feature `migemo` で有効です。Migemo の compact 辞書は同梱しません。
+feature `migemo` で有効になります (既定では無効)。漢字には本文の読み
+(`crates/reading`、Lindera IPADIC) を使う方針で、Migemo は外していく予定です。
+CLI は Migemo 辞書のオプションのために `migemo` を有効にしています。
+Migemo の compact 辞書は同梱しません。
 標準ローマ字表と CLI に組み込む IPADIC のライセンス表示は
 [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md) にあります。
 
