@@ -10,12 +10,12 @@ migemo = ["dep:rustmigemo"]
 bench-heap-profile = ["dep:dhat"]
 
 [dependencies]
-crossbeam-channel = "0.5.15"
+crossbeam-channel = "0.5.17"
 dhat = { version = "0.3.3", optional = true }
 rustmigemo = { git = "https://github.com/oguna/rustmigemo.git", rev = "121101dfcfd9465c998ba53fabe43773b14bf868", default-features = false, optional = true }
-thiserror = "2.0.16"
-unicode-normalization = "0.1.24"
-unicode-segmentation = "1.12.0"
+thiserror = "2.0.21"
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.13.3"
 
 [lints]
 workspace = true
