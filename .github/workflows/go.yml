@@ -1,0 +1,138 @@
+# Builds libkasane_ffi.a for each platform, tests the Go package in go/
+# against it, and, when the engine changed since go/lib/REVISION, commits the
+# libraries, the header, the license notices and go/lib/REVISION to main.
+#
+# Runs on a push to main that touches the engine or go/, or by hand
+# ("Run workflow"; force rebuilds and commits even if the engine is unchanged).
+name: Go bindings
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/engine/**
+      - crates/ffi/**
+      - crates/reading/**
+      - Cargo.toml
+      - Cargo.lock
+      - go/**
+      - "!go/lib/**"
+      - .github/workflows/go.yml
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Commit the libraries even if the engine is unchanged
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: go-bindings
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, dir: linux_amd64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, dir: linux_arm64 }
+          - { runner: macos-15, target: aarch64-apple-darwin, dir: darwin_arm64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      DIR: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component llvm-tools
+          rustup default stable
+          rustup target add "$TARGET"
+      - name: Build
+        run: >
+          cargo rustc -p kasane-ffi --release --locked --target "$TARGET"
+          --crate-type staticlib -- --print native-static-libs
+      - name: Strip
+        run: |
+          # Go refuses an archive with LLVM bitcode (cgo LDFLAGS check), and
+          # the prebuilt compiler_builtins objects carry it; debug info only
+          # makes the committed file bigger.
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          objcopy="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy"
+          lib="go/lib/$DIR/libkasane_ffi.a"
+          mkdir -p "go/lib/$DIR"
+          cp "target/$TARGET/release/libkasane_ffi.a" "$lib"
+          case "$TARGET" in
+            *apple*) "$objcopy" --strip-debug --remove-section=__LLVM,__bitcode --remove-section=__LLVM,__cmdline "$lib"
+                     ranlib "$lib" ;;
+            *)       "$objcopy" --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd "$lib" ;;
+          esac
+          cp crates/ffi/include/kasane.h go/include/kasane.h
+          ls -l "$lib"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Test
+        working-directory: go
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.dir }}
+          path: go/lib/${{ matrix.dir }}/libkasane_ffi.a
+          if-no-files-found: error
+
+  commit:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check whether the engine changed
+        id: changed
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          built="$(cat go/lib/REVISION)"
+          if [ "$FORCE" = true ] || ! git diff --quiet "$built" "$GITHUB_SHA" -- \
+              crates/engine crates/ffi crates/reading Cargo.toml Cargo.lock; then
+            echo "commit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "The engine is unchanged since $built: the committed libraries stay."
+          fi
+      - uses: actions/download-artifact@v4
+        if: steps.changed.outputs.commit == 'true'
+        with:
+          path: artifacts
+      - name: Commit
+        if: steps.changed.outputs.commit == 'true'
+        run: |
+          for dir in artifacts/*/; do
+            name="$(basename "$dir")"
+            mkdir -p "go/lib/$name"
+            cp "$dir/libkasane_ffi.a" "go/lib/$name/libkasane_ffi.a"
+          done
+          rm -rf artifacts
+          cp crates/ffi/include/kasane.h go/include/kasane.h
+          cp THIRD_PARTY_LICENSES.md go/THIRD_PARTY_LICENSES.md
+          echo "$GITHUB_SHA" > go/lib/REVISION
+          git add go/lib go/include go/THIRD_PARTY_LICENSES.md
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "build(go): update libkasane_ffi.a to ${GITHUB_SHA:0:12}"
+          # main may have moved while building: these files are only written
+          # by this job, so a rebase does not conflict.
+          for i in 1 2 3; do
+            git pull -q --rebase origin main && git push origin HEAD:main && exit 0
+            sleep 5
+          done
+          exit 1

@@ -54,7 +54,7 @@ flowchart LR
 | [`crates/engine-cli`](crates/engine-cli) | ファイルを絞り込む対話型 CLI(`kasane`) |
 | [`crates/ffi`](crates/ffi) | C から呼べる静的ライブラリ(`kasane-ffi`) |
 
-Go からは [goda-kasane](https://github.com/gw31415/goda-kasane) 経由で使えます。
+Go からは [`go/`](go)(`github.com/gw31415/kasane/go`)で使えます。各プラットフォームの静的ライブラリを同梱しているので、Rust のツールチェーンは要りません。
 
 ## 試す
 
