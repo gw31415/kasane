@@ -1049,14 +1049,25 @@ pub(crate) fn trace_result_cancellable<C: Cancellation>(
         } else {
             score_tier = score_tier.max(choice.tier);
         }
+        let target = choice.target;
         let traced = trace_choice(term, program, item, profile, choice, cancellation)?;
         if !single_term {
             bindings.insert((traced.field_id.clone(), traced.value_index));
         }
-        grouped
+        let ranges = grouped
             .entry((traced.field_id.clone(), traced.value_index))
-            .or_default()
-            .extend(traced.ranges.iter().cloned());
+            .or_default();
+        ranges.extend(traced.ranges.iter().cloned());
+        if program.highlights_all_occurrences() {
+            ranges.extend(other_occurrences(
+                term,
+                program,
+                item,
+                profile,
+                target,
+                cancellation,
+            )?);
+        }
         let mut match_evidence = MatchEvidence::new(
             term.original.as_str(),
             term.source.clone(),
@@ -1105,6 +1116,86 @@ pub(crate) fn trace_result_cancellable<C: Cancellation>(
     Ok(TracedResult {
         highlights: output,
         evidence,
+    })
+}
+
+/// Bounds the occurrences one term highlights in one text, and the searches
+/// spent finding them.
+const MAX_OCCURRENCES: usize = 64;
+const MAX_OCCURRENCE_SEARCHES: usize = 4 * MAX_OCCURRENCES;
+
+/// The contiguous occurrences of TERM in the text its best match is in, as
+/// source byte ranges of that field value: the text is searched again from
+/// the end of each occurrence, as with the `g` flag of a regular expression.
+/// A scattered alignment is not an occurrence; the search goes on after its
+/// first character. The ranges may include the best match itself.
+fn other_occurrences<C: Cancellation>(
+    term: &TermProgram,
+    program: &QueryProgram,
+    item: &PreparedItem,
+    profile: &SearchProfile,
+    target: ChoiceTarget,
+    cancellation: &C,
+) -> Result<Vec<Range<usize>>, RankError> {
+    let (text, origins) = match target {
+        ChoiceTarget::Original {
+            field_index,
+            value_index,
+        } => (&item.fields[field_index].values[value_index], None),
+        ChoiceTarget::Representation {
+            representation_index,
+        } => {
+            let representation = &item.representations[representation_index];
+            (
+                &representation.text,
+                Some(representation.origins.as_slice()),
+            )
+        }
+    };
+    let len = text.original().len();
+    let mut found = Vec::new();
+    let mut start = 0;
+    let mut searches = 0;
+    // Each round moves START forward by at least one character.
+    while start < len && found.len() < MAX_OCCURRENCES && searches < MAX_OCCURRENCE_SEARCHES {
+        searches += 1;
+        if cancellation.is_cancelled() {
+            return Err(AlignError::Cancelled.into());
+        }
+        let Some(rest) = text.view(start..len) else {
+            // START splits a normalized character: try the next one.
+            start += 1;
+            while start < len && !text.original().is_char_boundary(start) {
+                start += 1;
+            }
+            continue;
+        };
+        let Some(alignment) = trace_cancellable(
+            &term.graph,
+            &rest,
+            profile.costs(),
+            program.limits().max_dp_cells,
+            term.match_kind,
+            cancellation,
+        )?
+        else {
+            break;
+        };
+        let ranges = highlight_ranges(&rest, &alignment.positions);
+        let Some(first) = ranges.first() else {
+            break;
+        };
+        if ranges.len() == 1 {
+            found.push(start + first.start..start + first.end);
+        }
+        start += first.end.max(1);
+        while start < len && !text.original().is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    Ok(match origins {
+        None => found,
+        Some(origins) => map_representation_ranges(&found, origins),
     })
 }
 

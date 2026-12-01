@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use kasane_engine::{
     Batch, CompileError, Coverage, Engine, EngineConfig, EngineError, Expansion, ExpansionError,
-    Item, JapaneseExpander, LiteralOnly, ReplaceMode, ReplaceSession, RomajiTable,
+    Item, JapaneseExpander, LiteralOnly, QueryOptions, ReplaceMode, ReplaceSession, RomajiTable,
     RomajiTableBuilder, RomanKanaExpander, SharedExpansion, Snapshot, Source, SourceState,
     Subscription, TypoConfig,
 };
@@ -742,18 +742,29 @@ pub unsafe extern "C" fn kasane_engine_free(engine: *mut KasaneEngine) {
     unsafe { free(engine) };
 }
 
+/// `kasane_engine_set_query()` flag: keep spaces in the term instead of
+/// splitting it into AND terms.
+pub const KASANE_QUERY_SINGLE_TERM: u32 = 1;
+/// `kasane_engine_set_query()` flag: highlight every non-overlapping
+/// occurrence of each term in the text its best match is in (its kana
+/// reading included), like the `g` flag of a regular expression: `kensa` in
+/// 検索と検索とけんさく highlights all three. Without it only the best match
+/// of a term is highlighted, which is cheaper; ranking and results are the
+/// same either way.
+pub const KASANE_QUERY_ALL_OCCURRENCES: u32 = 2;
+
 /// Sets the query and waits until it is compiled and its first snapshot is
 /// published; earlier queries are superseded (their search work stops).
-/// SINGLE_TERM keeps spaces in the term instead of splitting it into AND
-/// terms. *OUT_REVISION (may be NULL) is the query revision of the
-/// snapshots that answer it. Returns `KASANE_SUPERSEDED` (and leaves
-/// *OUT_REVISION unset) when a newer query replaced this one first.
+/// FLAGS is a bitwise OR of `KASANE_QUERY_*` (0 for none). *OUT_REVISION
+/// (may be NULL) is the query revision of the snapshots that answer it.
+/// Returns `KASANE_SUPERSEDED` (and leaves *OUT_REVISION unset) when a newer
+/// query replaced this one first.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_engine_set_query(
     engine: *const KasaneEngine,
     query: *const u8,
     query_len: usize,
-    single_term: bool,
+    flags: u32,
     out_revision: *mut u64,
     err: *mut *mut c_char,
 ) -> i32 {
@@ -762,12 +773,14 @@ pub unsafe extern "C" fn kasane_engine_set_query(
         guard(err, || {
             let engine = &handle(engine, "engine")?.engine;
             let query = text(query, query_len, "query")?.to_owned();
-            let revision = if single_term {
-                engine.set_single_term(query)
-            } else {
-                engine.set_query(query)
-            };
-            match revision {
+            let known = KASANE_QUERY_SINGLE_TERM | KASANE_QUERY_ALL_OCCURRENCES;
+            if flags & !known != 0 {
+                return Err(format!("unknown query flags {:#x}", flags & !known));
+            }
+            let options = QueryOptions::default()
+                .single_term(flags & KASANE_QUERY_SINGLE_TERM != 0)
+                .all_occurrences(flags & KASANE_QUERY_ALL_OCCURRENCES != 0);
+            match engine.set_query_with(query, options) {
                 Ok(revision) => {
                     write_out(out_revision, revision.get());
                     Ok(KASANE_OK)

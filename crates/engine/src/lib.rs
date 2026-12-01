@@ -56,7 +56,7 @@ pub use runtime::{
     CandidateCounterfactual, CandidateCounterfactualDiagnostic, CandidateDiagnostic,
     CandidateEvaluation, CandidateProbeOutcome, CandidateSurface, CandidateTermDiagnostic,
     CandidateTermOutcome, CandidateTiming, Engine, EngineError, PendingQuery, Producer,
-    ReplaceSession, Source, Subscription,
+    QueryOptions, ReplaceSession, Source, Subscription,
 };
 pub use store::StoreError;
 pub use typo::{

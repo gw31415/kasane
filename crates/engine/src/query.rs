@@ -480,6 +480,7 @@ impl QueryCompiler {
             limits: self.limits,
             limitations: Vec::new(),
             input_state: plan.state(),
+            all_occurrences: false,
         })))
     }
 
@@ -760,6 +761,24 @@ impl fmt::Debug for QueryProgram {
 }
 
 impl QueryProgram {
+    /// Highlights every non-overlapping occurrence of each term in the text
+    /// its best match is in, like the `g` flag of a regular expression,
+    /// instead of the best match only. Only a program not yet shared (fresh
+    /// from the compiler) takes it; returns whether it did.
+    pub(crate) fn set_all_occurrences(&mut self, enabled: bool) -> bool {
+        match Arc::get_mut(&mut self.0) {
+            Some(data) => {
+                data.all_occurrences = enabled;
+                true
+            }
+            None => self.0.all_occurrences == enabled,
+        }
+    }
+
+    pub(crate) fn highlights_all_occurrences(&self) -> bool {
+        self.0.all_occurrences
+    }
+
     #[must_use]
     pub fn term_count(&self) -> usize {
         self.0.terms.len()
@@ -841,6 +860,7 @@ pub(crate) struct QueryProgramData {
     limits: QueryLimits,
     limitations: Vec<Limitation>,
     input_state: QueryInputState,
+    all_occurrences: bool,
 }
 
 #[derive(Debug)]

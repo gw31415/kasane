@@ -91,7 +91,7 @@ impl PreparedText {
         std::mem::size_of::<PreparedTextStorage>()
     }
 
-    fn view(&self, local_range: Range<usize>) -> Option<Self> {
+    pub(crate) fn view(&self, local_range: Range<usize>) -> Option<Self> {
         if local_range.start > local_range.end
             || local_range.end > self.original().len()
             || !self.original().is_char_boundary(local_range.start)

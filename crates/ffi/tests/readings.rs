@@ -28,6 +28,8 @@ struct Fixture {
     sub: *mut KasaneSubscription,
     source: *mut KasaneSource,
     lines: Vec<&'static str>,
+    /// KASANE_QUERY_* flags of every search.
+    flags: u32,
 }
 
 impl Fixture {
@@ -65,6 +67,7 @@ impl Fixture {
                 sub,
                 source,
                 lines: lines.to_vec(),
+                flags: 0,
             }
         }
     }
@@ -77,7 +80,7 @@ impl Fixture {
         let mut found = BTreeMap::new();
         unsafe {
             check(
-                kasane_engine_set_query(self.engine, q, ql, false, &mut revision, &mut err),
+                kasane_engine_set_query(self.engine, q, ql, self.flags, &mut revision, &mut err),
                 err,
             );
             let mut snapshot = ptr::null_mut();
@@ -208,4 +211,44 @@ fn readings_are_off_unless_given_a_dictionary() {
         kasane_options_free(options);
         assert!(fixture.search("kensa").is_empty());
     }
+}
+
+#[test]
+fn all_occurrences_highlights_every_occurrence() {
+    let mut fixture = unsafe {
+        let options = with_readings();
+        let fixture = Fixture::new(
+            options,
+            &[
+                "検索と検索とけんさく",
+                "かんたんな foo かんたんに bar かんたん",
+                "kantan and kantan",
+            ],
+        );
+        kasane_options_free(options);
+        fixture
+    };
+    // Off by default: the best match of a term only.
+    assert_eq!(fixture.search("kensa")["検索と検索とけんさく"].len(), 1);
+
+    fixture.flags = KASANE_QUERY_ALL_OCCURRENCES;
+    // けんさく is matched (and highlighted) as far as the query goes.
+    assert_highlights(
+        &fixture,
+        "kensa",
+        "検索と検索とけんさく",
+        &["検索", "検索", "けんさ"],
+    );
+    assert_highlights(
+        &fixture,
+        "kantan",
+        "かんたんな foo かんたんに bar かんたん",
+        &["かんたん", "かんたん", "かんたん"],
+    );
+    assert_highlights(
+        &fixture,
+        "kantan",
+        "kantan and kantan",
+        &["kantan", "kantan"],
+    );
 }

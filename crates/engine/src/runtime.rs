@@ -233,6 +233,34 @@ pub struct CandidateDiagnostic {
     pub limitations: Vec<Limitation>,
 }
 
+/// Per-query options of [`Engine::set_query_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct QueryOptions {
+    /// Keep whitespace in the term instead of splitting AND terms.
+    pub single_term: bool,
+    /// Highlight every non-overlapping occurrence of each term in the text
+    /// its best match is in, like the `g` flag of a regular expression,
+    /// instead of the best match only. Ranking and results do not change;
+    /// highlighting costs more, so a filter that only lists results can
+    /// leave it off.
+    pub all_occurrences: bool,
+}
+
+impl QueryOptions {
+    #[must_use]
+    pub const fn single_term(mut self, enabled: bool) -> Self {
+        self.single_term = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn all_occurrences(mut self, enabled: bool) -> Self {
+        self.all_occurrences = enabled;
+        self
+    }
+}
+
 #[derive(Clone)]
 pub struct Engine {
     inner: Arc<EngineInner>,
@@ -390,19 +418,44 @@ impl Engine {
         self.submit_query_inner(query.into(), true)
     }
 
+    /// Sets a query with per-query options and waits until it is compiled.
+    pub fn set_query_with(
+        &self,
+        query: impl Into<String>,
+        options: QueryOptions,
+    ) -> Result<QueryRevision, EngineError> {
+        self.submit_query_with(query, options)?.wait()
+    }
+
+    /// Enqueues a query with per-query options without waiting.
+    pub fn submit_query_with(
+        &self,
+        query: impl Into<String>,
+        options: QueryOptions,
+    ) -> Result<PendingQuery, EngineError> {
+        let request = self.supersede_query()?;
+        let query = query.into();
+        let reply = self.submit(|reply| Command::SetQuery {
+            query,
+            options,
+            request,
+            reply,
+        })?;
+        Ok(PendingQuery { reply })
+    }
+
     fn submit_query_inner(
         &self,
         query: String,
         single_term: bool,
     ) -> Result<PendingQuery, EngineError> {
-        let request = self.supersede_query()?;
-        let reply = self.submit(|reply| Command::SetQuery {
+        self.submit_query_with(
             query,
-            single_term,
-            request,
-            reply,
-        })?;
-        Ok(PendingQuery { reply })
+            QueryOptions {
+                single_term,
+                ..QueryOptions::default()
+            },
+        )
     }
 
     /// Serialize request invalidation with the last snapshot assignment. A
@@ -1134,7 +1187,7 @@ enum Command {
     },
     SetQuery {
         query: String,
-        single_term: bool,
+        options: QueryOptions,
         request: u64,
         reply: Reply<QueryRevision>,
     },
@@ -1381,6 +1434,8 @@ struct Coordinator {
     session_id: SessionId,
     query_revision: u64,
     current_query: Option<(String, bool)>,
+    /// QueryOptions::all_occurrences of the current query.
+    current_all_occurrences: bool,
     snapshot_sequence: u64,
     active: Option<ActiveSearch>,
     watched_candidate: Option<ItemId>,
@@ -1450,6 +1505,7 @@ impl Coordinator {
             session_id: SessionId::new(1),
             query_revision: 0,
             current_query: None,
+            current_all_occurrences: false,
             snapshot_sequence: 0,
             active: None,
             watched_candidate: None,
@@ -1844,15 +1900,18 @@ impl Coordinator {
             }
             Command::SetQuery {
                 query,
-                single_term,
+                options,
                 request,
                 reply,
             } => {
+                let single_term = options.single_term;
                 let compiled = self.compiler.compile_cancellable(&query, single_term, &|| {
                     self.query_requests.load(Ordering::Acquire) != request
                 });
                 let result = match compiled {
-                    Ok(program) if self.query_requests.load(Ordering::Acquire) == request => {
+                    Ok(mut program) if self.query_requests.load(Ordering::Acquire) == request => {
+                        program.set_all_occurrences(options.all_occurrences);
+                        self.current_all_occurrences = options.all_occurrences;
                         self.current_query = Some((query, single_term));
                         Ok(self.start_query_requested(program, request))
                     }
@@ -1872,7 +1931,12 @@ impl Coordinator {
                     Some(Err(CompileError::Cancelled))
                 } else {
                     self.current_query.as_ref().map(|(query, single_term)| {
-                        replacement.compile_cancellable(query, *single_term, &superseded)
+                        replacement
+                            .compile_cancellable(query, *single_term, &superseded)
+                            .map(|mut program| {
+                                program.set_all_occurrences(self.current_all_occurrences);
+                                program
+                            })
                     })
                 };
                 let result = match compiled {

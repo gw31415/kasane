@@ -40,7 +40,7 @@ unsafe fn search(
     let (q, ql) = s(query);
     unsafe {
         check(
-            kasane_engine_set_query(engine, q, ql, false, &mut revision, &mut err),
+            kasane_engine_set_query(engine, q, ql, 0, &mut revision, &mut err),
             err,
         )
     };

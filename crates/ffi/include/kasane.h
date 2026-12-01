@@ -82,6 +82,22 @@
  */
 #define KASANE_REPLACE_ATOMIC 1
 
+/**
+ * `kasane_engine_set_query()` flag: keep spaces in the term instead of
+ * splitting it into AND terms.
+ */
+#define KASANE_QUERY_SINGLE_TERM 1
+
+/**
+ * `kasane_engine_set_query()` flag: highlight every non-overlapping
+ * occurrence of each term in the text its best match is in (its kana
+ * reading included), like the `g` flag of a regular expression: `kensa` in
+ * 検索と検索とけんさく highlights all three. Without it only the best match
+ * of a term is highlighted, which is cheaper; ranking and results are the
+ * same either way.
+ */
+#define KASANE_QUERY_ALL_OCCURRENCES 2
+
 typedef struct KasaneBatch KasaneBatch;
 
 typedef struct KasaneEngine KasaneEngine;
@@ -280,15 +296,15 @@ void kasane_engine_free(struct KasaneEngine *engine);
 /**
  * Sets the query and waits until it is compiled and its first snapshot is
  * published; earlier queries are superseded (their search work stops).
- * SINGLE_TERM keeps spaces in the term instead of splitting it into AND
- * terms. *OUT_REVISION (may be NULL) is the query revision of the
- * snapshots that answer it. Returns `KASANE_SUPERSEDED` (and leaves
- * *OUT_REVISION unset) when a newer query replaced this one first.
+ * FLAGS is a bitwise OR of `KASANE_QUERY_*` (0 for none). *OUT_REVISION
+ * (may be NULL) is the query revision of the snapshots that answer it.
+ * Returns `KASANE_SUPERSEDED` (and leaves *OUT_REVISION unset) when a newer
+ * query replaced this one first.
  */
 int32_t kasane_engine_set_query(const struct KasaneEngine *engine,
                                 const uint8_t *query,
                                 size_t query_len,
-                                bool single_term,
+                                uint32_t flags,
                                 uint64_t *out_revision,
                                 char **err);
 
