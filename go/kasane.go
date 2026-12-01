@@ -32,6 +32,7 @@ const (
 	cError      = -1
 	cTimeout    = 1
 	cSuperseded = 2
+	cTooMany    = 3
 )
 
 // ErrClosed is returned by a method of a closed Engine, Source or
@@ -41,6 +42,10 @@ var ErrClosed = errors.New("kasane: closed")
 // ErrSuperseded is returned by [Engine.SetQuery] and [Engine.Search] when a
 // newer query was set before this one was answered.
 var ErrSuperseded = errors.New("kasane: query superseded by a newer one")
+
+// ErrTooManyExpansions is returned by [Engine.SetQuery] and [Engine.Search]
+// when a term of the query has more readings than the engine expands.
+var ErrTooManyExpansions = errors.New("kasane: a term of the query expands to too many readings")
 
 // cstr passes the bytes of S to C without copying; C does not keep them.
 func cstr(s string) (*C.uint8_t, C.size_t) {
@@ -312,8 +317,11 @@ func (e *Engine) SetQueryWith(query string, flags QueryFlags) (uint64, error) {
 		q, qn := cstr(query)
 		var cerr *C.char
 		code := C.kasane_engine_set_query(p, q, qn, C.uint32_t(flags), &rev, &cerr)
-		if code == cSuperseded {
+		switch code {
+		case cSuperseded:
 			return ErrSuperseded
+		case cTooMany:
+			return ErrTooManyExpansions
 		}
 		return check(code, cerr)
 	})

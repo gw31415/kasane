@@ -7,7 +7,7 @@
 //! - Strings go in as a pointer and a byte length and need no NUL. A null
 //!   pointer is accepted for an empty string.
 //! - A function that can fail returns [`KASANE_OK`] (or [`KASANE_TIMEOUT`] /
-//!   [`KASANE_SUPERSEDED`]), or [`KASANE_ERROR`] after writing a message that the caller frees with
+//!   [`KASANE_SUPERSEDED`] / [`KASANE_TOO_MANY_EXPANSIONS`]), or [`KASANE_ERROR`] after writing a message that the caller frees with
 //!   `kasane_string_free` to its `err` argument (when that is not null).
 //! - Every handle is created by a `kasane_*_new` or `kasane_*_create_*`
 //!   function and released by its `kasane_*_free` function.
@@ -46,9 +46,12 @@ pub const KASANE_ERROR: i32 = -1;
 pub const KASANE_TIMEOUT: i32 = 1;
 /// A newer query replaced this one before its first snapshot was published.
 pub const KASANE_SUPERSEDED: i32 = 2;
+/// A term of the query has more readings than the engine expands (a short
+/// romaji with a large Migemo dictionary, say); no snapshot answers it.
+pub const KASANE_TOO_MANY_EXPANSIONS: i32 = 3;
 
 /// Bumped whenever a function or a struct of `kasane.h` changes.
-pub const KASANE_ABI_VERSION: u32 = 2;
+pub const KASANE_ABI_VERSION: u32 = 3;
 
 /// Source state for `kasane_source_set_state()`: items are still arriving.
 pub const KASANE_SOURCE_LOADING: u32 = 0;
@@ -758,7 +761,8 @@ pub const KASANE_QUERY_ALL_OCCURRENCES: u32 = 2;
 /// FLAGS is a bitwise OR of `KASANE_QUERY_*` (0 for none). *OUT_REVISION
 /// (may be NULL) is the query revision of the snapshots that answer it.
 /// Returns `KASANE_SUPERSEDED` (and leaves *OUT_REVISION unset) when a newer
-/// query replaced this one first.
+/// query replaced this one first, and `KASANE_TOO_MANY_EXPANSIONS` when a
+/// term expands to more readings than the engine takes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_engine_set_query(
     engine: *const KasaneEngine,
@@ -789,6 +793,9 @@ pub unsafe extern "C" fn kasane_engine_set_query(
                     EngineError::Compile(CompileError::Cancelled)
                     | EngineError::StaleQueryRevision { .. },
                 ) => Ok(KASANE_SUPERSEDED),
+                Err(EngineError::Compile(CompileError::Expansions { .. })) => {
+                    Ok(KASANE_TOO_MANY_EXPANSIONS)
+                }
                 Err(error) => Err(error.to_string()),
             }
         })

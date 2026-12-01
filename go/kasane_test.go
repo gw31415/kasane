@@ -42,7 +42,7 @@ func search(t *testing.T, e *Engine, q string) *Snapshot {
 }
 
 func TestSearch(t *testing.T) {
-	if v := ABIVersion(); v != 2 {
+	if v := ABIVersion(); v != 3 {
 		t.Fatalf("ABI version %d", v)
 	}
 	e := newEngine(t, Options{})

@@ -53,9 +53,15 @@
 #define KASANE_SUPERSEDED 2
 
 /**
+ * A term of the query has more readings than the engine expands (a short
+ * romaji with a large Migemo dictionary, say); no snapshot answers it.
+ */
+#define KASANE_TOO_MANY_EXPANSIONS 3
+
+/**
  * Bumped whenever a function or a struct of `kasane.h` changes.
  */
-#define KASANE_ABI_VERSION 2
+#define KASANE_ABI_VERSION 3
 
 /**
  * Source state for `kasane_source_set_state()`: items are still arriving.
@@ -299,7 +305,8 @@ void kasane_engine_free(struct KasaneEngine *engine);
  * FLAGS is a bitwise OR of `KASANE_QUERY_*` (0 for none). *OUT_REVISION
  * (may be NULL) is the query revision of the snapshots that answer it.
  * Returns `KASANE_SUPERSEDED` (and leaves *OUT_REVISION unset) when a newer
- * query replaced this one first.
+ * query replaced this one first, and `KASANE_TOO_MANY_EXPANSIONS` when a
+ * term expands to more readings than the engine takes.
  */
 int32_t kasane_engine_set_query(const struct KasaneEngine *engine,
                                 const uint8_t *query,
