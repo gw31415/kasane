@@ -1,7 +1,8 @@
 //! C ABI for the kasane search engine.
 //!
-//! The contract, ownership rules and the meaning of every function are in
-//! `include/kasane.h`; this file only implements it. In short:
+//! `include/kasane.h` is generated from this file by cbindgen (see
+//! `cbindgen.toml` and `tests/header.rs`), so the doc comments here are the
+//! C documentation. In short:
 //!
 //! - Strings go in as a pointer and a byte length and need no NUL. A null
 //!   pointer is accepted for an empty string.
@@ -42,6 +43,18 @@ pub const KASANE_SUPERSEDED: i32 = 2;
 
 /// Bumped whenever a function or a struct of `kasane.h` changes.
 pub const KASANE_ABI_VERSION: u32 = 1;
+
+/// Source state for `kasane_source_set_state()`: items are still arriving.
+pub const KASANE_SOURCE_LOADING: u32 = 0;
+/// Source state for `kasane_source_set_state()`: all items have arrived.
+pub const KASANE_SOURCE_READY: u32 = 1;
+/// Source state for `kasane_source_set_state()`: loading failed (give a message).
+pub const KASANE_SOURCE_FAILED: u32 = 2;
+
+/// Replace mode for `kasane_source_begin_replace()`: changes show as they come.
+pub const KASANE_REPLACE_LIVE: u32 = 0;
+/// Replace mode for `kasane_source_begin_replace()`: changes show at commit.
+pub const KASANE_REPLACE_ATOMIC: u32 = 1;
 
 /// Terms shorter than this many Unicode scalars skip Migemo by default, as in
 /// the kasane CLI: short input stays on the literal path while it is typed.
@@ -137,11 +150,13 @@ unsafe fn free<T>(ptr: *mut T) {
     }
 }
 
+/// The `KASANE_ABI_VERSION` this library was built with.
 #[unsafe(no_mangle)]
 pub extern "C" fn kasane_abi_version() -> u32 {
     KASANE_ABI_VERSION
 }
 
+/// Frees a message written to an ERR argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_string_free(s: *mut c_char) {
     if !s.is_null() {
@@ -283,6 +298,9 @@ pub struct KasaneOptions {
     expander: ExpanderChoice,
 }
 
+/// Creates options with the defaults: indexed engine, romaji-to-kana expansion
+/// without a dictionary, 50 results, one search worker per CPU, kasane's
+/// default search profile.
 #[unsafe(no_mangle)]
 pub extern "C" fn kasane_options_new() -> *mut KasaneOptions {
     Box::into_raw(Box::new(KasaneOptions {
@@ -349,6 +367,8 @@ pub unsafe extern "C" fn kasane_options_set_result_limit(
     }
 }
 
+/// An indexed engine evaluates likely candidates first, then completes the
+/// same full scan.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_options_set_indexed(
     options: *mut KasaneOptions,
@@ -364,6 +384,7 @@ pub unsafe extern "C" fn kasane_options_set_indexed(
     }
 }
 
+/// The original text only: no romaji or dictionary expansion.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_options_use_literal(
     options: *mut KasaneOptions,
@@ -378,6 +399,7 @@ pub unsafe extern "C" fn kasane_options_use_literal(
     }
 }
 
+/// Romaji is also read as kana (the default).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_options_use_roman_kana(
     options: *mut KasaneOptions,
@@ -392,6 +414,9 @@ pub unsafe extern "C" fn kasane_options_use_roman_kana(
     }
 }
 
+/// Migemo with the compact dictionary at DICTIONARY (loaded by
+/// `kasane_engine_new()`). Terms of fewer than MIN_TERM_CHARS Unicode scalars
+/// skip the dictionary; 0 means 3.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_options_use_migemo(
     options: *mut KasaneOptions,
@@ -428,6 +453,7 @@ pub unsafe extern "C" fn kasane_options_use_migemo(
     }
 }
 
+/// Ranking cost added to a match in FIELD (lower ranks higher).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_options_set_field_cost(
     options: *mut KasaneOptions,
@@ -446,6 +472,7 @@ pub unsafe extern "C" fn kasane_options_set_field_cost(
     }
 }
 
+/// Cost of fields without `kasane_options_set_field_cost()`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_options_set_default_field_cost(
     options: *mut KasaneOptions,
@@ -461,6 +488,7 @@ pub unsafe extern "C" fn kasane_options_set_default_field_cost(
     }
 }
 
+/// A single-term byte-exact match in FIELD ranks first.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_options_protect_original_exact(
     options: *mut KasaneOptions,
@@ -478,6 +506,7 @@ pub unsafe extern "C" fn kasane_options_protect_original_exact(
     }
 }
 
+/// Bounded typo correction of romaji readings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_options_enable_romaji_typo(
     options: *mut KasaneOptions,
@@ -493,6 +522,7 @@ pub unsafe extern "C" fn kasane_options_enable_romaji_typo(
     }
 }
 
+/// One-edit typo correction of long ASCII identifiers in FIELD.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_options_enable_identifier_typo(
     options: *mut KasaneOptions,
@@ -527,6 +557,8 @@ impl Drop for KasaneEngine {
     }
 }
 
+/// Creates an engine. OPTIONS may be NULL for the defaults; it is not taken
+/// over.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_engine_new(
     options: *const KasaneOptions,
@@ -561,12 +593,20 @@ pub unsafe extern "C" fn kasane_engine_new(
     }
 }
 
+/// Shuts the engine down (bounded wait) and frees it. Free its sources,
+/// subscriptions and snapshots too; they keep no thread of their own.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_engine_free(engine: *mut KasaneEngine) {
     // SAFETY: forwarded from the caller.
     unsafe { free(engine) };
 }
 
+/// Sets the query and waits until it is compiled and its first snapshot is
+/// published; earlier queries are superseded (their search work stops).
+/// SINGLE_TERM keeps spaces in the term instead of splitting it into AND
+/// terms. *OUT_REVISION (may be NULL) is the query revision of the
+/// snapshots that answer it. Returns `KASANE_SUPERSEDED` (and leaves
+/// *OUT_REVISION unset) when a newer query replaced this one first.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_engine_set_query(
     engine: *const KasaneEngine,
@@ -643,6 +683,8 @@ pub struct KasaneSource {
     max_batch: usize,
 }
 
+/// Creates a source named ID. Items live in named sources; an item is
+/// identified by (source, key).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_engine_create_source(
     engine: *const KasaneEngine,
@@ -675,7 +717,7 @@ pub unsafe extern "C" fn kasane_source_free(source: *mut KasaneSource) {
     unsafe { free(source) };
 }
 
-/// 0 loading, 1 ready, 2 failed (with MESSAGE).
+/// STATE is `KASANE_SOURCE_*`; MESSAGE is used with `KASANE_SOURCE_FAILED`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_source_set_state(
     source: *const KasaneSource,
@@ -690,9 +732,11 @@ pub unsafe extern "C" fn kasane_source_set_state(
         guard(err, || {
             let source = &handle(source, "source")?.source;
             let state = match state {
-                0 => SourceState::Loading,
-                1 => SourceState::Ready,
-                2 => SourceState::Failed(text(message, message_len, "message")?.to_owned()),
+                KASANE_SOURCE_LOADING => SourceState::Loading,
+                KASANE_SOURCE_READY => SourceState::Ready,
+                KASANE_SOURCE_FAILED => {
+                    SourceState::Failed(text(message, message_len, "message")?.to_owned())
+                }
                 other => return Err(format!("unknown source state {other}")),
             };
             let revision = source.set_state(state).map_err(|e| e.to_string())?;
@@ -748,6 +792,10 @@ impl KasaneBatch {
     }
 }
 
+/// Creates an empty batch, a list of changes: `kasane_batch_upsert()` starts
+/// an item (replacing one of the same key), `kasane_batch_field()` and
+/// `kasane_batch_rank_hint()` fill the item started last. Repeating a field
+/// adds another value to it.
 #[unsafe(no_mangle)]
 pub extern "C" fn kasane_batch_new() -> *mut KasaneBatch {
     Box::into_raw(Box::default())
@@ -862,9 +910,10 @@ pub unsafe extern "C" fn kasane_batch_remove(
     }
 }
 
-/// Applies BATCH to SOURCE and empties it. Batches larger than the engine's
-/// limit go in several steps, so a reader can see part of them; use an Atomic
-/// replace to publish many changes at once.
+/// Applies BATCH and empties it (it can be filled again). A batch larger
+/// than the engine's limit (4096 changes) is applied in several steps that
+/// searches can see one by one; an atomic replace publishes all at once.
+/// *OUT_STORE_REVISION is 0 for an empty batch.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_source_apply(
     source: *const KasaneSource,
@@ -900,7 +949,10 @@ pub struct KasaneReplace {
     max_batch: usize,
 }
 
-/// MODE: 0 live (changes show as they come), 1 atomic (shown at commit).
+/// Begins replacing the whole content of SOURCE: the items given between
+/// begin and commit stay, the others are removed at commit. MODE is
+/// `KASANE_REPLACE_*`: live shows the changes as they come, atomic only at
+/// commit.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_source_begin_replace(
     source: *const KasaneSource,
@@ -913,8 +965,8 @@ pub unsafe extern "C" fn kasane_source_begin_replace(
         guard(err, || {
             let source = handle(source, "source")?;
             let mode = match mode {
-                0 => ReplaceMode::Live,
-                1 => ReplaceMode::Atomic,
+                KASANE_REPLACE_LIVE => ReplaceMode::Live,
+                KASANE_REPLACE_ATOMIC => ReplaceMode::Atomic,
                 other => return Err(format!("unknown replace mode {other}")),
             };
             let session = source
@@ -1023,6 +1075,7 @@ pub struct KasaneSubscription(Subscription);
 
 pub struct KasaneSnapshot(Snapshot);
 
+/// Subscribes to the snapshots that ENGINE publishes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_engine_subscribe(
     engine: *const KasaneEngine,
@@ -1091,6 +1144,8 @@ pub struct KasaneSnapshotInfo {
     pub complete: bool,
 }
 
+/// Copies the counters of SNAPSHOT to *OUT. Returns false for a NULL
+/// argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_snapshot_info(
     snapshot: *const KasaneSnapshot,
@@ -1136,6 +1191,8 @@ pub struct KasaneResult {
     pub highlight_count: usize,
 }
 
+/// Copies result INDEX to *OUT. Returns false for a NULL argument or an
+/// index out of range.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_snapshot_result(
     snapshot: *const KasaneSnapshot,
@@ -1179,6 +1236,8 @@ pub struct KasaneHighlight {
     pub end: usize,
 }
 
+/// Copies highlight INDEX of result RESULT to *OUT. Returns false for a
+/// NULL argument or an index out of range.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_snapshot_highlight(
     snapshot: *const KasaneSnapshot,
@@ -1213,6 +1272,7 @@ pub unsafe extern "C" fn kasane_snapshot_highlight(
 }
 
 /// The text of value VALUE_INDEX of FIELD of result RESULT, as indexed.
+/// Returns false for a NULL argument or an index out of range.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kasane_snapshot_field_value(
     snapshot: *const KasaneSnapshot,
