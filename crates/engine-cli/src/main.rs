@@ -3476,8 +3476,9 @@ mod tests {
         }
         let short = complete("shk");
         assert!(target(&short, "medical").is_none());
+        // Two letters are read as kana too (ho reaches 保存), below the literal.
         let two_letters = complete("to");
-        assert!(target(&two_letters, "short-kana").is_none());
+        assert!(target(&two_letters, "short-kana").is_some());
         assert_eq!(
             two_letters.results()[0].item_id().key_utf8(),
             Some("to-exact")

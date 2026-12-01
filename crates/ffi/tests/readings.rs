@@ -252,3 +252,70 @@ fn all_occurrences_highlights_every_occurrence() {
         &["kantan", "kantan"],
     );
 }
+
+/// The rules of a Dvorak JP table (skkeleton), as Replace edits.
+const DVORAK: &[(&str, &str)] = &[
+    ("ca", "か"),
+    ("ci", "き"),
+    ("cu", "く"),
+    ("ce", "け"),
+    ("co", "こ"),
+    ("cna", "きゃ"),
+    ("cnu", "きゅ"),
+    ("cno", "きょ"),
+    ("gna", "ぎゃ"),
+    ("gnu", "ぎゅ"),
+    ("gno", "ぎょ"),
+    ("hna", "ひゃ"),
+    ("hnu", "ひゅ"),
+    ("hno", "ひょ"),
+    ("nha", "にゃ"),
+    ("nhu", "にゅ"),
+    ("nho", "にょ"),
+    ("sha", "しゃ"),
+    ("shu", "しゅ"),
+    ("sho", "しょ"),
+    ("zha", "じゃ"),
+    ("zhu", "じゅ"),
+    ("zho", "じょ"),
+];
+
+#[test]
+fn ascii_followed_by_a_kanji_word_is_highlighted_whole() {
+    let lines = ["GNU形式", "Go標準", "形式", "標準"];
+    let standard = fixture_of(&lines, &[]);
+    for query in ["gnuk", "gnukei", "gnukeisiki", "gnuけいしき"] {
+        assert_highlights(&standard, query, "GNU形式", &["GNU形式"]);
+    }
+    for query in ["goh", "gohyou", "gohyoujun", "gohyoujunn"] {
+        assert_highlights(&standard, query, "Go標準", &["Go標準"]);
+    }
+    assert_highlights(&standard, "gnu", "GNU形式", &["GNU"]);
+
+    // gnu is ぎゅ in this table, and still the ASCII of GNU.
+    let dvorak = fixture_of(&lines, DVORAK);
+    for query in ["gnuc", "gnuce", "gnucei", "gnuceisici"] {
+        assert_highlights(&dvorak, query, "GNU形式", &["GNU形式"]);
+    }
+    for query in ["goh", "gohn", "gohnou", "gohnouzhun"] {
+        assert_highlights(&dvorak, query, "Go標準", &["Go標準"]);
+    }
+}
+
+fn fixture_of(lines: &[&'static str], rules: &[(&str, &str)]) -> Fixture {
+    unsafe {
+        let options = with_readings();
+        let mut err = ptr::null_mut();
+        for (key, kana) in rules {
+            let (k, kl) = s(key);
+            let (v, vl) = s(kana);
+            check(
+                kasane_options_romaji_rule(options, 1, k, kl, v, vl, &mut err),
+                err,
+            );
+        }
+        let fixture = Fixture::new(options, lines);
+        kasane_options_free(options);
+        fixture
+    }
+}

@@ -378,6 +378,7 @@ impl JapaneseExpander for RomanKanaExpander {
         if flow == SpellingFlow::LimitReached {
             return Err(spelling_limit_error(variants));
         }
+        visit_ascii_prefixed_kana(&self.table, &lower, emit)?;
         Ok(())
     }
 
@@ -386,7 +387,7 @@ impl JapaneseExpander for RomanKanaExpander {
     }
 
     fn generation(&self) -> u64 {
-        4
+        5
     }
 
     fn retained_payload_bytes(&self) -> Option<usize> {
@@ -622,6 +623,68 @@ fn visit_kana_mora_variants(
     true
 }
 
+/// Longest pure-ASCII term read as an English word followed by romaji.
+const MAX_ASCII_PREFIXED_TERM_BYTES: usize = 32;
+/// Bounds the readings of all splits of one term.
+const MAX_ASCII_PREFIXED_EXPANSIONS: usize = 128;
+/// A split reading ranks after reading the whole term as romaji.
+const ASCII_PREFIXED_COST: u32 = 1;
+
+/// Reads a pure-ASCII term as Latin letters followed by romaji, for text
+/// that writes a word in Latin letters right before Japanese: `gnukeisiki`
+/// as `gnuけいしき` (GNU形式 read as GNUけいしき) and `gohyoujun` as
+/// `goひょうじゅん`. Every split leaves at least one letter on each side; the
+/// romaji side goes through TABLE (exact readings, then the readings of an
+/// unfinished last syllable), so a custom table applies to it too.
+fn visit_ascii_prefixed_kana(
+    table: &RomajiTable,
+    term: &str,
+    emit: &mut dyn for<'expansion> FnMut(Expansion<'expansion>) -> bool,
+) -> Result<bool, ExpansionError> {
+    if term.len() < 3
+        || term.len() > MAX_ASCII_PREFIXED_TERM_BYTES
+        || !term.bytes().all(|byte| byte.is_ascii_alphabetic())
+    {
+        return Ok(true);
+    }
+    let lower = term.to_ascii_lowercase();
+    let mut scratch = RomajiScratch::default();
+    let mut text = String::with_capacity(lower.len() * 3);
+    let mut emitted = 0usize;
+    for split in 1..lower.len() {
+        let (prefix, rest) = lower.split_at(split);
+        let mut push = |reading: &str, kind: InterpretationKind| -> Result<bool, ExpansionError> {
+            if reading.is_empty() || !reading.chars().all(is_hiragana_mora_char) {
+                return Ok(true);
+            }
+            if emitted == MAX_ASCII_PREFIXED_EXPANSIONS {
+                return Ok(false);
+            }
+            emitted += 1;
+            text.clear();
+            text.push_str(prefix);
+            text.push_str(reading);
+            Ok(emit(
+                Expansion::borrowed(&text, kind).additional_cost(ASCII_PREFIXED_COST),
+            ))
+        };
+        if !table.visit_exact(rest, &mut scratch, &mut |reading| {
+            push(reading, InterpretationKind::Kana)
+        })? {
+            return Ok(emitted < MAX_ASCII_PREFIXED_EXPANSIONS);
+        }
+        if !table.visit_predictive(rest, &mut scratch, &mut |reading, prediction| {
+            if prediction == PredictionKind::Exact {
+                return Ok(true);
+            }
+            push(reading, InterpretationKind::DictionaryPrefix)
+        })? {
+            return Ok(emitted < MAX_ASCII_PREFIXED_EXPANSIONS);
+        }
+    }
+    Ok(true)
+}
+
 fn is_hiragana_mora_char(ch: char) -> bool {
     matches!(ch as u32, 0x3041..=0x3096 | 0x30FC)
 }
@@ -811,7 +874,15 @@ mod mixed_input_tests {
     use super::*;
     use crate::romaji::RomajiTableBuilder;
 
+    /// The readings of QUERY, without those that keep an ASCII prefix.
     fn expansions(expander: &impl JapaneseExpander, query: &str) -> Vec<String> {
+        all_expansions(expander, query)
+            .into_iter()
+            .filter(|text| !text.starts_with(|ch: char| ch.is_ascii_alphabetic()))
+            .collect()
+    }
+
+    fn all_expansions(expander: &impl JapaneseExpander, query: &str) -> Vec<String> {
         let mut result = Vec::new();
         expander
             .expand(query, &mut |value| {
@@ -820,6 +891,30 @@ mod mixed_input_tests {
             })
             .expect("mixed input expansion");
         result
+    }
+
+    #[test]
+    fn an_ascii_word_may_run_into_the_reading_of_the_next() {
+        // GNU形式 reads GNUけいしき, Go標準 Goひょうじゅん.
+        let expander = RomanKanaExpander::standard();
+        let all = all_expansions(&expander, "gnukeisiki");
+        assert!(all.iter().any(|text| text == "gnuけいしき"), "{all:?}");
+        let all = all_expansions(&expander, "gohyou");
+        assert!(all.iter().any(|text| text == "goひょう"), "{all:?}");
+        // Every prefix: the last letter is a kana in progress.
+        let all = all_expansions(&expander, "gnuk");
+        assert!(all.iter().any(|text| text == "gnuけ"), "{all:?}");
+        // Neither short words nor ones with other characters are split.
+        assert!(
+            all_expansions(&expander, "go")
+                .iter()
+                .all(|text| text == "ご")
+        );
+        assert!(
+            !all_expansions(&expander, "gnu2kei")
+                .iter()
+                .any(|text| text.starts_with("gnu"))
+        );
     }
 
     #[test]
@@ -2087,6 +2182,7 @@ mod migemo {
                     return Err(spelling_limit_error(reading_variants));
                 }
             }
+            visit_ascii_prefixed_kana(romaji, lower, emit)?;
             Ok(())
         }
     }
