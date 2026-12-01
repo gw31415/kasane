@@ -20,6 +20,23 @@ mise exec -- cargo rustc -p kasane-ffi --release --crate-type staticlib -- --pri
 辞書はライブラリに含めません。`embed-ipadic` feature で組み込むと
 `embedded://ipadic` で使えますが、ライブラリが約 47MB 大きくなります。
 
+## Migemo (`migemo` feature、既定で無効)
+
+`kasane_options_use_migemo()` は、`migemo` feature を付けてビルドしたライブラリ
+でだけ使えます。既定のビルド(Go バインディングに同梱するもの)には含めず、
+呼ぶとエラーになります。使うときは次のようにビルドします。
+
+```sh
+mise exec -- cargo rustc -p kasane-ffi --release --features migemo --crate-type staticlib
+```
+
+## 展開しすぎたクエリ
+
+`kasane_engine_set_query()` は、クエリの語が読みを展開しすぎたとき(大きな
+Migemo 辞書で短いローマ字を打ったときなど)、エラーではなく
+`KASANE_TOO_MANY_EXPANSIONS` を返します。その語には結果がありません。呼び出し側は
+辞書を使わない設定で引き直すなどができます。
+
 ## ローマ字表
 
 `kasane_options_romaji_rule()` は、ローマ字をかなとして読む表(RomanKana と

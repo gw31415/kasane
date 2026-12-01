@@ -1,6 +1,6 @@
 # kasane for Go
 
-[kasane](https://github.com/gw31415/kasane)(Migemo とローマ字読みに対応した
+[kasane](https://github.com/gw31415/kasane)(ローマ字読みと本文の読みに対応した
 Rust の日本語 fuzzy 検索エンジン)を Go から呼ぶためのパッケージです。
 Go でビルドする 1 つのバイナリに検索エンジンを組み込みます
 ([goda.vim](https://github.com/Shougo/goda.vim) のプラグインなど)。
@@ -91,7 +91,7 @@ for _, r := range snap.Results {
 ## 日本語の読み
 
 ローマ字やかなのクエリを日本語の本文に当てる方法は、次の3つを組み合わせます。
-辞書はどれも同梱していないので、使う側で用意してパスを渡します。
+辞書は同梱していないので、使う側で用意してパスを渡します。
 
 ### ローマ字 → かな(`Expander`)
 
@@ -99,12 +99,9 @@ for _, r := range snap.Results {
 | --- | --- | --- |
 | `RomanKana`(既定) | ローマ字をかなとしても読む(`kantan` → かんたん) | 不要 |
 | `Literal` | 書いたとおりの文字だけ | 不要 |
-| `Migemo` | ローマ字・かなを Migemo 辞書の語に広げる(`kantan` → 簡単) | `Dictionary` |
 
-`Migemo` の辞書は [rustmigemo](https://github.com/oguna/rustmigemo) 形式の
-compact 辞書(`migemo-compact-dict`)で、どれを使うかは利用者に任せます。
-`MinMigemoTermChars`(既定 3)より短い語は辞書を引きません。短いローマ字の
-前方一致など、1語が 4096 通りを超えて広がるクエリはエラーになります。
+エンジン本体 (Rust) の Migemo 辞書による展開は、このパッケージの静的ライブラリには
+含めていません。漢字には次の本文の読みを使います。
 
 ### 本文の読み(`ReadingDictionary`)
 
@@ -112,7 +109,7 @@ Lindera の IPADIC 辞書のディレクトリを渡すと、登録した項目�
 読みを付けます。クエリを広げるのではなく本文にある語だけを読むので、`ke`・
 `kens`・`kensa` のどの途中までの入力でも「検索」に届き、`atukai` は送り仮名を
 含む「扱い」全体を、`gnukeisiki` は「GNU形式」全体をハイライトします。
-Migemo 辞書なしでも漢字にマッチし、`Migemo` と併用もできます。
+クエリ側の辞書なしで漢字にマッチします。
 
 辞書は [lindera の Release](https://github.com/lindera/lindera/releases) の
 `lindera-ipadic-<版>.zip`(約 10MB、展開後 約 47MB)を展開して使います:
@@ -128,7 +125,7 @@ kasane.Options{ReadingDictionary: "/path/to/lindera-ipadic"}
 
 ### ローマ字表(`RomajiRules`)
 
-ローマ字をかなとして読む表(`RomanKana` と `Migemo` が使う)は標準の表から
+ローマ字をかなとして読む表(`RomanKana` が使う)は標準の表から
 始まり、`RomajiRules` で順に編集できます。`RomajiAdd` は読みを足し、
 `RomajiReplace` は置き換え、`RomajiRemove` はキーを消します。skkeleton などの
 入力メソッドの表は、規則ごとに `RomajiReplace` で渡すとその表どおりに読みます:
@@ -149,16 +146,13 @@ kasane.Options{RomajiRules: []kasane.RomajiRule{
 正規表現の g フラグのように、その値の中の重ならないすべての出現を
 ハイライトします(「検索と検索」に `kensa` で2か所)。結果と順位は変わらず、
 ハイライトの計算だけが増えます。候補の一覧を絞り込む用途では不要で、
-画面上の位置へジャンプする用途([goda-anymotion.vim](https://github.com/gw31415/goda-anymotion.vim)
-など)のように、出現ごとに何かをするときに使います。
+画面上の位置へジャンプするときのように、出現ごとに何かをするときに使います。
 
 ## Options
 
 | フィールド | 既定 | 説明 |
 | --- | --- | --- |
 | `Expander` | `RomanKana` | クエリの読み方(上記) |
-| `Dictionary` | | Migemo の compact 辞書のパス(`Migemo`) |
-| `MinMigemoTermChars` | 3 | これより短い語は Migemo 辞書を引かない |
 | `ReadingDictionary` | | 本文の読みに使う Lindera IPADIC のディレクトリ |
 | `RomajiRules` | | 標準のローマ字表への編集(上記) |
 | `WorkerCount` | CPU 数 | 検索スレッドの数 |

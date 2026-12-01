@@ -131,9 +131,6 @@ func TestManyItemsAndConcurrentQueries(t *testing.T) {
 }
 
 func TestErrors(t *testing.T) {
-	if _, err := New(Options{Expander: Migemo, Dictionary: "/nonexistent/dict"}); err == nil {
-		t.Fatal("missing dictionary accepted")
-	}
 	if _, err := New(Options{ReadingDictionary: "/nonexistent/ipadic"}); err == nil {
 		t.Fatal("missing reading dictionary accepted")
 	}
@@ -157,12 +154,12 @@ func TestErrors(t *testing.T) {
 	}
 }
 
-// With an IPADIC directory ($GODA_KASANE_IPADIC), every prefix of a word's
+// With an IPADIC directory ($KASANE_IPADIC), every prefix of a word's
 // romaji reaches the word, and the highlight covers it whole.
 func TestReadings(t *testing.T) {
-	dict := os.Getenv("GODA_KASANE_IPADIC")
+	dict := os.Getenv("KASANE_IPADIC")
 	if dict == "" {
-		t.Skip("GODA_KASANE_IPADIC is not set")
+		t.Skip("KASANE_IPADIC is not set")
 	}
 	e := newEngine(t, Options{ReadingDictionary: dict})
 	src, err := e.Source("lines")

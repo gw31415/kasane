@@ -10,7 +10,8 @@ name = "kasane_ffi"
 crate-type = ["staticlib", "rlib"]
 
 [features]
-default = ["migemo", "reading"]
+# Migemo is left out of the default build (the library of the Go bindings).
+default = ["reading"]
 migemo = ["kasane-engine/migemo"]
 # Kana readings of the items' kanji (Lindera with an IPADIC directory).
 reading = ["dep:kasane-reading"]

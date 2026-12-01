@@ -85,9 +85,6 @@ const (
 	RomanKana Expander = iota
 	// Literal matches the literal text only.
 	Literal
-	// Migemo expands romaji and kana to the words of a Migemo compact
-	// dictionary ([Options.Dictionary]).
-	Migemo
 )
 
 // RomajiOp says how a RomajiRule edits the table (RomajiTableBuilder of
@@ -136,18 +133,14 @@ func (r RomajiRule) apply(p *C.KasaneOptions, step func(C.int32_t) error, cerr *
 // Options configure a new Engine. The zero value is a usable default.
 type Options struct {
 	Expander Expander
-	// Dictionary is the path of the Migemo compact dictionary (Migemo).
-	Dictionary string
-	// MinMigemoTermChars: shorter terms skip the dictionary (0: 3).
-	MinMigemoTermChars int
 	// ReadingDictionary turns on kana readings of the items' kanji: the
 	// directory of an unpacked lindera-ipadic-*.zip release of Lindera
 	// (https://github.com/lindera/lindera/releases). A kana or romaji query
 	// then reaches a word by any prefix of its reading ("kensa" reaches 検索)
-	// and highlights it whole (扱い for "atukai"), with or without Migemo.
+	// and highlights it whole (扱い for "atukai").
 	ReadingDictionary string
 	// RomajiRules edit, in order, the table that reads romaji as kana
-	// (RomanKana and Migemo), which starts as the standard one. An input
+	// (RomanKana), which starts as the standard one. An input
 	// method's own table, as skkeleton's, is a RomajiReplace for each rule:
 	// {Op: RomajiReplace, Key: "ca", Kana: []string{"か"}}.
 	RomajiRules []RomajiRule
@@ -178,11 +171,6 @@ func (o *Options) apply(p *C.KasaneOptions) error {
 	case RomanKana:
 	case Literal:
 		if err := step(C.kasane_options_use_literal(p, &cerr)); err != nil {
-			return err
-		}
-	case Migemo:
-		d, dn := cstr(o.Dictionary)
-		if err := step(C.kasane_options_use_migemo(p, d, dn, C.uint32_t(o.MinMigemoTermChars), &cerr)); err != nil {
 			return err
 		}
 	default:
@@ -248,7 +236,7 @@ type Engine struct {
 	ptr *C.KasaneEngine
 }
 
-// New starts an engine (and loads the Migemo dictionary, if any).
+// New starts an engine (and loads the reading dictionary, if any).
 func New(opts Options) (*Engine, error) {
 	p := C.kasane_options_new()
 	defer C.kasane_options_free(p)
