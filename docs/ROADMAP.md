@@ -67,6 +67,11 @@ Spotlight 風 GUI。GUI は C ABI(`crates/ffi`)の利用側に任せる。
 - **`frizbee`**(SIMD の Smith-Waterman): 解釈 DAG とは照合できないので Aligner は置き換えない。
   ASCII やローマ字だけの事前フィルタ、または行計算の SIMD 化の参考として比べる価値がある。
 - **`gungraun`**(`iai-callgrind` の後継): 命令数で測るベンチ。CI を置くときに候補になる。
+- **`rustyline` 19**: 17.0.2 に据え置く。19 では `ExternalPrinter` の印字のあとに Hinter を
+  呼び直さなくなり(`external_print` が `refresh_line` から `repaint(RefreshKind::Min)` に変わった)、
+  CLI が検索結果を描き直す仕組みが効かず「searching…」のまま止まる(2026-12-01 に PTY で確認)。
+  上げるには結果の描画を Hinter 以外へ移すか、rustyline 側の対応を待つ。19 は連続入力を
+  まとめて読むので、その点は 17 より良い。
 
 ## 検討して見送った案
 
