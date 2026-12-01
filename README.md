@@ -334,8 +334,9 @@ Snapshot と Item revision は後続更新で変更されません。Compiler �
 
 - `crates/engine`: 正規化、Compiler、DAG、Aligner、Store、Runtime
 - `crates/engine-cli`: rustyline を使う対話型ファイル検索サンプル
+- `crates/ffi`: C ABI の staticlib(`kasane_ffi`)
 - `fixtures`: 順位と辞書の固定例
 
 実測条件と再実行方法は [BENCHMARKS.md](BENCHMARKS.md) に記録しています。
-設計上の契約と段階的な完了条件は [plan.md](plan.md) にあります。今回の混在検索改善と
-A/B/C 比較の実行状況は [search-quality-plan.md](search-quality-plan.md) にあります。
+検索の設計上の約束は [docs/DESIGN.md](docs/DESIGN.md)、未実装の項目と見送った案は
+[ROADMAP.md](ROADMAP.md) にあります。
