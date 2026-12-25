@@ -4159,31 +4159,24 @@ mod tests {
         let prefix_complete = wait_complete(&engine, prefix);
         assert_eq!(prefix_complete.results().len(), 1);
 
-        let subscription = engine.subscribe().expect("subscription");
+        // The scan can finish before a poller wakes, so the early Snapshot is
+        // read from the recorded timing instead of being caught in flight.
+        let target = ItemId::new(source.id().clone(), "zz-target");
+        engine
+            .watch_candidate_timing(Some(&target))
+            .expect("watch target");
         let extension = engine.set_query("needlex").expect("extension query");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut saw_priority_snapshot = false;
-        let extension_complete = loop {
-            let snapshot = engine.latest_snapshot().expect("snapshot");
-            if snapshot.query_revision() == extension {
-                if matches!(snapshot.coverage(), Coverage::Partial { .. })
-                    && snapshot
-                        .results()
-                        .first()
-                        .is_some_and(|result| result.item_id().key_utf8() == Some("zz-target"))
-                {
-                    saw_priority_snapshot = true;
-                }
-                if snapshot.coverage() == Coverage::Complete {
-                    break snapshot;
-                }
-            }
-            assert!(Instant::now() < deadline, "extension search timed out");
-            subscription
-                .recv_timeout(Duration::from_millis(100))
-                .expect("notification");
-        };
-        assert!(saw_priority_snapshot);
+        let extension_complete = wait_complete(&engine, extension);
+        let first_snapshot = engine
+            .diagnose_candidate(&target, extension)
+            .expect("diagnostic")
+            .timing
+            .and_then(|timing| timing.first_snapshot)
+            .expect("target was displayed");
+        assert!(
+            first_snapshot < extension_complete.diagnostics().query_elapsed,
+            "the target was not displayed before the scan completed"
+        );
         assert_eq!(extension_complete.results().len(), 1);
         assert_eq!(
             extension_complete
