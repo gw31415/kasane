@@ -1466,3 +1466,43 @@ discover that original fields were unchanged loses the intended benefit, so
 this version was not adopted. A future split must carry an explicit
 original-versus-derived mutation kind from Store rather than infer it inside
 the index.
+
+## Scoring core and coordinator (2026-12-25)
+
+Profiling the full scan showed two costs of similar size: the fuzzy DP visited
+every active cell for every candidate character, and the single coordinator
+thread did several `BTreeMap` operations keyed by `ItemId` for each evaluated
+item, so four workers were scoring only about 64% of the time. The DP now skips
+characters that are on no query edge and keeps gap costs without the
+per-character extension; a character mask rejects texts that hold no complete
+query path; field values that cannot beat the current best are not aligned.
+Results are recorded by item revision in a hash table with a bounded ordered
+set of the best matches, and workers claim chunks from a shared cursor.
+
+`runtime`, `f7e1d6d` against this change, five samples, median, x86-64 Linux
+container with 4 cores:
+
+| Items | Mode | Complete before / after us | Replaced query before / after us |
+| ---: | --- | ---: | ---: |
+| 10,000 | full scan | 22,070 / 3,884 | 8,210 / 2,355 |
+| 10,000 | indexed | 26,385 / 5,674 | 9,241 / 2,571 |
+| 100,000 | full scan | 183,392 / 26,531 | 90,683 / 15,998 |
+| 100,000 | indexed | 217,711 / 33,531 | 90,560 / 16,442 |
+
+100,000 real file paths (name, stem and path fields, `RomanKanaExpander`,
+Top-200), nine queries, median of the summed completion times of five rounds on
+an Apple M3:
+
+| Workers | Before ms | After ms |
+| ---: | ---: | ---: |
+| 1 | 2,148 | 369 |
+| 8 | 1,119–1,132 | 96–100 |
+
+Both builds returned the same results there. Separately, complete rankings with
+scores, evidence, highlights and limitations were compared for 157 queries over
+generated Japanese and ASCII items under five profiles (typo correction, `Sum`
+aggregation with other alignment costs, a small DP limit, updates and deletions
+during a search) and five seeds, without a difference.
+
+One-line change to `align.rs`, rebuild of this benchmark on the same container:
+41.8 s with the release profile, 0.9 s with `fast`.
