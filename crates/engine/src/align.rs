@@ -97,15 +97,56 @@ impl<M: Copy + Default> Scratch<M> {
     }
 }
 
+/// Buffers of the score-only fuzzy matcher. A cell is valid only while its
+/// state's bit is set in the matching bitset.
+#[derive(Debug, Default)]
+struct FastScratch {
+    /// Gap cost less `gap_extend * position`, so a skipped character costs no
+    /// work, and the packed mark.
+    gap: Vec<(i64, u32)>,
+    gap_set: Vec<u64>,
+    /// Cost and packed mark of states matched at the previous position.
+    previous: Vec<(u32, u32)>,
+    previous_set: Vec<u64>,
+    next: Vec<(u32, u32)>,
+    next_set: Vec<u64>,
+}
+
+impl FastScratch {
+    fn retained_capacity_bytes(&self) -> usize {
+        self.gap.capacity() * std::mem::size_of::<(i64, u32)>()
+            + (self.previous.capacity() + self.next.capacity()) * std::mem::size_of::<(u32, u32)>()
+            + (self.gap_set.capacity() + self.previous_set.capacity() + self.next_set.capacity())
+                * std::mem::size_of::<u64>()
+    }
+
+    fn reset(&mut self, states: usize) {
+        self.gap.resize(states, (0, 0));
+        self.previous.resize(states, (0, 0));
+        self.next.resize(states, (0, 0));
+        for set in [
+            &mut self.gap_set,
+            &mut self.previous_set,
+            &mut self.next_set,
+        ] {
+            set.clear();
+            set.resize(states.div_ceil(64), 0);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ScoreScratch {
     inner: Scratch<MatchMark>,
+    fast: FastScratch,
     pub(crate) joint: JointScoreScratch,
 }
 
 impl ScoreScratch {
     pub(crate) fn retained_capacity_bytes(&self) -> usize {
-        self.inner.retained_capacity_bytes() + self.joint.retained_capacity_bytes()
+        self.inner.retained_capacity_bytes()
+            + self.fast.retained_capacity_bytes()
+            + self.joint.retained_capacity_bytes()
     }
 }
 
@@ -274,10 +315,10 @@ where
             {
                 return Ok(Some(exact));
             }
-            fuzzy_match_reference(scratch, graph, candidate, costs, max_cells, cancellation)
+            fast_match(scratch, graph, candidate, costs, max_cells, cancellation)
         }
-        TermMatch::Contiguous => contiguous_match(graph, candidate, costs, max_cells, cancellation)
-            .map(|best| best.map(|value| value.summary)),
+        TermMatch::Contiguous => contiguous_best(graph, candidate, costs, max_cells, cancellation)
+            .map(|best| best.map(|(_, summary)| summary)),
     }
 }
 
@@ -376,6 +417,212 @@ where
     })
 }
 
+fn boundary_bonus(boundary: Boundary, costs: AlignmentCosts) -> u32 {
+    match boundary {
+        Boundary::None => 0,
+        Boundary::Word => costs.boundary_bonus,
+        Boundary::Uppercase => costs
+            .boundary_bonus
+            .saturating_add(costs.uppercase_boundary_bonus),
+    }
+}
+
+/// No alignment against `length` characters can cost more than this.
+fn cost_upper_bound(graph: &QueryGraph, length: usize, costs: AlignmentCosts) -> u128 {
+    let per_position = u128::from(costs.leading)
+        + u128::from(costs.gap_open)
+        + u128::from(costs.gap_extend)
+        + u128::from(costs.trailing);
+    per_position * (length as u128 + 1) + u128::from(graph.max_interpretation_cost())
+}
+
+/// Whether matching `length` characters can neither report a resource limit nor
+/// yield a cost that overflows once `added_cost` is added to it.
+pub(crate) fn match_cannot_fail(
+    graph: &QueryGraph,
+    length: usize,
+    costs: AlignmentCosts,
+    max_cells: usize,
+    match_kind: TermMatch,
+    added_cost: u32,
+) -> bool {
+    let within_limit = match match_kind {
+        TermMatch::Fuzzy => {
+            graph
+                .states
+                .len()
+                .saturating_mul(length)
+                .saturating_mul(MODE_COUNT)
+                <= max_cells
+        }
+        TermMatch::Contiguous => graph
+            .single_path()
+            .is_none_or(|path| path.len().saturating_mul(length) <= max_cells),
+    };
+    within_limit
+        && cost_upper_bound(graph, length, costs) + u128::from(added_cost) <= u128::from(u32::MAX)
+}
+
+/// Score-only equivalent of [`fuzzy_match_reference`].
+///
+/// Cells are visited in the reference's order (state, then contiguous before
+/// gap, then edge), so equal costs resolve to the same interpretation and
+/// quality. Only the root can precede the first match. A mark packs the first
+/// matched position and, in the low bit, whether the match is contiguous.
+fn fast_match<C>(
+    scratch: &mut ScoreScratch,
+    graph: &QueryGraph,
+    candidate: &PreparedText,
+    costs: AlignmentCosts,
+    max_cells: usize,
+    cancellation: &C,
+) -> Result<Option<AlignmentSummary>, AlignError>
+where
+    C: Cancellation,
+{
+    let characters = candidate.chars();
+    let length = characters.len();
+    // Below these bounds the reference never saturates and a mark fits.
+    let alphabet = graph
+        .alphabet()
+        .filter(|_| length < 1 << 31 && cost_upper_bound(graph, length, costs) < 1 << 31);
+    let Some(alphabet) = alphabet else {
+        return fuzzy_match_reference(scratch, graph, candidate, costs, max_cells, cancellation);
+    };
+    let required = graph
+        .states
+        .len()
+        .saturating_mul(length)
+        .saturating_mul(MODE_COUNT);
+    if required > max_cells {
+        return Err(AlignError::ResourceLimit {
+            actual: required,
+            limit: max_cells,
+        });
+    }
+    if !graph.may_match(candidate.char_mask) {
+        return Ok(None);
+    }
+    if cancellation.is_cancelled() {
+        return Err(AlignError::Cancelled);
+    }
+
+    let scratch = &mut scratch.fast;
+    scratch.reset(graph.states.len());
+    let gap_extend = i64::from(costs.gap_extend);
+    let mut any_previous = false;
+    let mut best: Option<(u32, Interpretation, u32, usize)> = None;
+    for (position, candidate_char) in characters.iter().enumerate() {
+        if position != 0 && position & 4_095 == 0 && cancellation.is_cancelled() {
+            return Err(AlignError::Cancelled);
+        }
+        let sources = alphabet.sources(candidate_char.ch);
+        if sources.is_none() && !any_previous {
+            continue;
+        }
+        let gap_offset = gap_extend * position as i64;
+        let mut any_next = false;
+        if let Some(sources) = sources {
+            let bonus = boundary_bonus(candidate_char.boundary, costs);
+            let trailing = costs
+                .trailing
+                .saturating_mul(saturating_u32(length - position - 1));
+            let mut step = |state: usize, cost: u32, mark: u32| {
+                let edges = graph.outgoing(state);
+                let first = edges.partition_point(|edge| edge.ch < candidate_char.ch);
+                for edge in edges[first..]
+                    .iter()
+                    .take_while(|edge| edge.ch == candidate_char.ch)
+                {
+                    let (word, bit) = (edge.to / 64, 1u64 << (edge.to % 64));
+                    if scratch.next_set[word] & bit != 0 && cost >= scratch.next[edge.to].0 {
+                        continue;
+                    }
+                    scratch.next_set[word] |= bit;
+                    scratch.next[edge.to] = (cost, mark);
+                    any_next = true;
+                    if let Some(interpretation) = graph.states[edge.to].accepting {
+                        let total = add(add(cost, trailing), interpretation.cost);
+                        if best.is_none_or(|(current, known, ..)| {
+                            (total, interpretation.order_key()) < (current, known.order_key())
+                        }) {
+                            best = Some((total, interpretation, mark, position));
+                        }
+                    }
+                }
+            };
+            if sources[0] & 1 != 0 {
+                // `position` fits in 31 bits and `leading * position` in the
+                // cost bound checked above.
+                let start = position as u32;
+                step(
+                    0,
+                    (costs.leading * start).saturating_sub(bonus),
+                    start << 1 | 1,
+                );
+            }
+            for (word, &source_word) in sources.iter().enumerate() {
+                let mut pending =
+                    (scratch.previous_set[word] | scratch.gap_set[word]) & source_word;
+                while pending != 0 {
+                    let low = pending.trailing_zeros();
+                    let state = word * 64 + low as usize;
+                    let bit = 1u64 << low;
+                    pending ^= bit;
+                    if scratch.previous_set[word] & bit != 0 {
+                        let (cost, mark) = scratch.previous[state];
+                        step(state, cost, mark);
+                    }
+                    if scratch.gap_set[word] & bit != 0 {
+                        let (normalized, mark) = scratch.gap[state];
+                        // Reachable gap costs are below the cost bound.
+                        let cost = (normalized + gap_offset) as u32;
+                        step(state, cost.saturating_sub(bonus), mark & !1);
+                    }
+                }
+            }
+        }
+        if any_previous {
+            for word in 0..scratch.previous_set.len() {
+                let mut pending = std::mem::take(&mut scratch.previous_set[word]);
+                while pending != 0 {
+                    let low = pending.trailing_zeros();
+                    let state = word * 64 + low as usize;
+                    let bit = 1u64 << low;
+                    pending ^= bit;
+                    let (cost, mark) = scratch.previous[state];
+                    let normalized = i64::from(cost) + i64::from(costs.gap_open) - gap_offset;
+                    if scratch.gap_set[word] & bit == 0 || normalized <= scratch.gap[state].0 {
+                        scratch.gap_set[word] |= bit;
+                        scratch.gap[state] = (normalized, mark);
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut scratch.previous, &mut scratch.next);
+        std::mem::swap(&mut scratch.previous_set, &mut scratch.next_set);
+        any_previous = any_next;
+    }
+    Ok(best.map(|(cost, interpretation, mark, end)| {
+        let first = (mark >> 1) as usize;
+        let contiguous = mark & 1 != 0;
+        AlignmentSummary {
+            cost,
+            interpretation: interpretation.kind,
+            reason: interpretation.reason,
+            quality: mark_quality(
+                candidate,
+                MatchMark {
+                    first,
+                    last: end,
+                    length: if contiguous { end - first + 1 } else { 0 },
+                    contiguous,
+                },
+            ),
+        }
+    }))
+}
+
 fn exact_single_path_summary<C>(
     graph: &QueryGraph,
     candidate: &PreparedText,
@@ -445,7 +692,7 @@ where
             limit: max_cells,
         });
     }
-    if graph.single_path_ascii_mask() & !candidate.ascii_mask != 0 {
+    if !graph.may_match(candidate.char_mask) {
         return Ok(None);
     }
     if let Some(path) = graph.single_path()
@@ -506,13 +753,7 @@ where
                 let boundary_bonus = if mode == CONTIGUOUS {
                     0
                 } else {
-                    match candidate_char.boundary {
-                        Boundary::None => 0,
-                        Boundary::Word => costs.boundary_bonus,
-                        Boundary::Uppercase => costs
-                            .boundary_bonus
-                            .saturating_add(costs.uppercase_boundary_bonus),
-                    }
+                    boundary_bonus(candidate_char.boundary, costs)
                 };
                 let matched_cost = from.cost.saturating_sub(boundary_bonus);
                 let target_index = edge.to * MODE_COUNT + CONTIGUOUS;
@@ -611,6 +852,27 @@ fn contiguous_match<C>(
 where
     C: Cancellation,
 {
+    let best = contiguous_best(graph, candidate, costs, max_cells, cancellation)?;
+    Ok(best.map(|(start, summary)| {
+        let length = graph.single_path().map_or(0, <[char]>::len);
+        AlignmentTrace {
+            summary,
+            positions: (start..start + length).collect(),
+        }
+    }))
+}
+
+/// The cheapest, then earliest, occurrence of a single-path term and its start.
+fn contiguous_best<C>(
+    graph: &QueryGraph,
+    candidate: &PreparedText,
+    costs: AlignmentCosts,
+    max_cells: usize,
+    cancellation: &C,
+) -> Result<Option<(usize, AlignmentSummary)>, AlignError>
+where
+    C: Cancellation,
+{
     let Some(path) = graph.single_path() else {
         return Ok(None);
     };
@@ -624,13 +886,13 @@ where
             limit: max_cells,
         });
     }
-    if graph.single_path_ascii_mask() & !candidate.ascii_mask != 0 {
+    if !graph.may_match(candidate.char_mask) {
         return Ok(None);
     }
     let Some(interpretation) = graph.single_path_interpretation() else {
         return Ok(None);
     };
-    let mut best: Option<AlignmentTrace> = None;
+    let mut best: Option<(u32, usize)> = None;
     for start in 0..=candidate.chars().len() - path.len() {
         if start & 4_095 == 0 && cancellation.is_cancelled() {
             return Err(AlignError::Cancelled);
@@ -642,20 +904,18 @@ where
         {
             continue;
         }
-        let boundary_bonus = match candidate.chars()[start].boundary {
-            Boundary::None => 0,
-            Boundary::Word => costs.boundary_bonus,
-            Boundary::Uppercase => costs
-                .boundary_bonus
-                .saturating_add(costs.uppercase_boundary_bonus),
-        };
         let trailing = candidate.chars().len() - start - path.len();
         let cost = costs
             .leading
             .saturating_mul(saturating_u32(start))
-            .saturating_sub(boundary_bonus)
+            .saturating_sub(boundary_bonus(candidate.chars()[start].boundary, costs))
             .saturating_add(costs.trailing.saturating_mul(saturating_u32(trailing)))
             .saturating_add(interpretation.cost);
+        if best.is_none_or(|current| (cost, start) < current) {
+            best = Some((cost, start));
+        }
+    }
+    Ok(best.map(|(cost, start)| {
         let quality = if start == 0 && path.len() == candidate.chars().len() {
             AlignmentQuality::Exact
         } else if start == 0 {
@@ -665,26 +925,14 @@ where
         } else {
             AlignmentQuality::Contiguous
         };
-        let trace = AlignmentTrace {
-            summary: AlignmentSummary {
-                cost,
-                interpretation: interpretation.kind,
-                reason: interpretation.reason,
-                quality,
-            },
-            positions: (start..start + path.len()).collect(),
+        let summary = AlignmentSummary {
+            cost,
+            interpretation: interpretation.kind,
+            reason: interpretation.reason,
+            quality,
         };
-        if best.as_ref().is_none_or(|current| {
-            (trace.summary.cost, start)
-                < (
-                    current.summary.cost,
-                    current.positions.first().copied().unwrap_or(usize::MAX),
-                )
-        }) {
-            best = Some(trace);
-        }
-    }
-    Ok(best)
+        (start, summary)
+    }))
 }
 
 fn contains_subsequence<C>(
@@ -736,10 +984,11 @@ fn saturating_u32(value: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use crate::japanese::StaticExpander;
+    use crate::japanese::{RomanKanaExpander, StaticExpander};
     use crate::model::{InterpretationKind, Normalization};
     use crate::normalize::prepare;
     use crate::query::QueryCompiler;
+    use crate::romaji::RomajiTableBuilder;
 
     use super::*;
 
@@ -969,6 +1218,138 @@ mod tests {
     }
 
     #[test]
+    fn fast_matcher_agrees_with_the_reference() {
+        let table = RomajiTableBuilder::empty()
+            .add("x", ["あ", "い"])
+            .add("ka", ["か"])
+            .add("ko", ["こ"])
+            .build()
+            .expect("table");
+        let mut wide = StaticExpander::new();
+        for reading in [
+            "abababababab東京",
+            "babababababa京都",
+            "kokokokokokoかこ",
+            "akakakakakakあい",
+            "oboboboboboboいか",
+            "bkbkbkbkbkbkこあ",
+        ] {
+            wide = wide.with("ab", reading, InterpretationKind::DictionaryExact);
+        }
+        let programs = [
+            QueryCompiler::literal_only().compile("abka"),
+            QueryCompiler::literal_only().compile("東京a"),
+            QueryCompiler::new(RomanKanaExpander::default()).compile("kako"),
+            QueryCompiler::new(
+                StaticExpander::new()
+                    .with("ab", "東京", InterpretationKind::DictionaryExact)
+                    .with_cost("ab", "京", InterpretationKind::DictionaryPrefix, 3)
+                    .with("ab", "a_b", InterpretationKind::Kana)
+                    .with("ab", "ba", InterpretationKind::DictionaryExact)
+                    .with("ab", "aab", InterpretationKind::DictionaryExact)
+                    .with("ab", "かこ", InterpretationKind::Kana),
+            )
+            .compile("ab"),
+            QueryCompiler::new(RomanKanaExpander::with_table(table)).compile("xkaxko"),
+            QueryCompiler::new(wide).compile("ab"),
+        ]
+        .map(|program| program.expect("compile"));
+        assert!(
+            programs
+                .iter()
+                .any(|program| program.terms()[0].graph.states.len() > 64)
+        );
+        let cost_sets = [
+            AlignmentCosts::default(),
+            AlignmentCosts {
+                gap_extend: 0,
+                ..AlignmentCosts::default()
+            },
+            AlignmentCosts {
+                leading: 0,
+                trailing: 3,
+                ..AlignmentCosts::default()
+            },
+            AlignmentCosts {
+                boundary_bonus: 40,
+                uppercase_boundary_bonus: 90,
+                ..AlignmentCosts::default()
+            },
+            // Fails the overflow guard.
+            AlignmentCosts {
+                leading: u32::MAX / 2,
+                gap_open: u32::MAX / 2,
+                ..AlignmentCosts::default()
+            },
+        ];
+        let alphabet = [
+            'a', 'a', 'b', 'b', 'k', 'o', 'x', 'A', 'B', 'K', '_', ' ', '/', 'あ', 'い', 'か',
+            'こ', '東', '京',
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let mut scratch = ScoreScratch::default();
+        let mut reference_scratch = ScoreScratch::default();
+        let (mut cases, mut matches) = (0, 0);
+        for program in &programs {
+            let graph = &program.terms()[0].graph;
+            for round in 0..300 {
+                let mut text = String::new();
+                if round % 2 == 0 {
+                    for _ in 0..random(20) {
+                        text.push(alphabet[random(alphabet.len())]);
+                    }
+                } else {
+                    // Scatter noise through an accepted path.
+                    let mut node = 0;
+                    while !graph.outgoing(node).is_empty()
+                        && (graph.states[node].accepting.is_none() || random(3) != 0)
+                    {
+                        while random(4) == 0 {
+                            text.push(alphabet[random(alphabet.len())]);
+                        }
+                        let edges = graph.outgoing(node);
+                        let edge = edges[random(edges.len())];
+                        text.push(edge.ch);
+                        node = edge.to;
+                    }
+                    if random(2) == 0 {
+                        text.push(alphabet[random(alphabet.len())]);
+                    }
+                }
+                let candidate = prepare(text.clone(), Normalization::default());
+                for costs in cost_sets {
+                    let fast = fast_match(
+                        &mut scratch,
+                        graph,
+                        &candidate,
+                        costs,
+                        usize::MAX,
+                        &NeverCancelled,
+                    );
+                    let reference = fuzzy_match_reference(
+                        &mut reference_scratch,
+                        graph,
+                        &candidate,
+                        costs,
+                        usize::MAX,
+                        &NeverCancelled,
+                    );
+                    assert_eq!(fast, reference, "text={text:?} costs={costs:?}");
+                    cases += 1;
+                    matches += usize::from(matches!(fast, Ok(Some(_))));
+                }
+            }
+        }
+        assert!(matches * 3 > cases, "{matches} of {cases} matched");
+    }
+
+    #[test]
     #[ignore = "manual release-only exact single-path scorer comparison"]
     fn exact_single_path_release_probe() {
         let iterations = std::env::var("KASANE_EXACT_FAST_PATH_ITERATIONS")
@@ -1040,13 +1421,13 @@ mod tests {
             if query_position == query.len() {
                 let first = positions[0];
                 let mut cost = costs.leading * saturating_u32(first);
-                cost = cost.saturating_sub(boundary_bonus(candidate, first, costs));
+                cost = cost.saturating_sub(bonus_at(candidate, first, costs));
                 for pair in positions.windows(2) {
                     let skipped = pair[1] - pair[0] - 1;
                     if skipped > 0 {
                         cost = add(cost, costs.gap_open);
                         cost = add(cost, costs.gap_extend * saturating_u32(skipped));
-                        cost = cost.saturating_sub(boundary_bonus(candidate, pair[1], costs));
+                        cost = cost.saturating_sub(bonus_at(candidate, pair[1], costs));
                     }
                 }
                 cost = add(
@@ -1093,7 +1474,7 @@ mod tests {
         best
     }
 
-    fn boundary_bonus(candidate: &PreparedText, position: usize, costs: AlignmentCosts) -> u32 {
+    fn bonus_at(candidate: &PreparedText, position: usize, costs: AlignmentCosts) -> u32 {
         match candidate.chars()[position].boundary {
             Boundary::None => 0,
             Boundary::Word => costs.boundary_bonus,

@@ -7,7 +7,7 @@ use thiserror::Error;
 use crate::align::NeverCancelled;
 use crate::align::{
     AlignError, AlignmentQuality, AlignmentSummary, Cancellation, ScoreScratch, match_cancellable,
-    trace_cancellable,
+    match_cannot_fail, trace_cancellable,
 };
 use crate::japanese::is_han;
 use crate::japanese::{ReadingVariants, omitted_long_vowel_extensions};
@@ -359,15 +359,35 @@ where
     for (field_index, field) in item.fields.iter().enumerate() {
         let field_cost = profile.cost_for(&field.id);
         for (value_index, value) in field.values.iter().enumerate() {
-            let alignment = match_cancellable(
-                scratch,
-                &term.graph,
-                value,
-                profile.costs(),
-                program.limits().max_dp_cells,
-                term.match_kind,
-                cancellation,
-            )?;
+            // A value longer than every accepted path is neither an exact
+            // alignment nor, unless equal to the query, a protected original:
+            // its choice is at best (WORD, field_cost).
+            let cannot_win = value.chars().len() > term.graph.longest_path_chars()
+                && best.as_ref().is_some_and(|(cost, choice, ..)| {
+                    (choice.tier, *cost) < (RankTier::WORD, field_cost)
+                })
+                && term.original != value.original()
+                && match_cannot_fail(
+                    &term.graph,
+                    value.chars().len(),
+                    profile.costs(),
+                    program.limits().max_dp_cells,
+                    term.match_kind,
+                    field_cost,
+                );
+            let alignment = if cannot_win {
+                None
+            } else {
+                match_cancellable(
+                    scratch,
+                    &term.graph,
+                    value,
+                    profile.costs(),
+                    program.limits().max_dp_cells,
+                    term.match_kind,
+                    cancellation,
+                )?
+            };
             if let Some(alignment) = alignment {
                 let combined = alignment
                     .cost

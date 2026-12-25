@@ -10,7 +10,7 @@ use crate::japanese::{ExpansionError, JapaneseExpander, LiteralOnly, SharedExpan
 use crate::model::{
     AlignmentCosts, InterpretationKind, Limitation, Normalization, TransformationReason,
 };
-use crate::normalize::{normalize_query, normalize_query_into};
+use crate::normalize::{char_bit, normalize_query, normalize_query_into};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryLimits {
@@ -929,7 +929,47 @@ pub(crate) struct QueryGraph {
     pub states: Vec<State>,
     pub edges: Vec<Edge>,
     single_path: Option<Box<[char]>>,
-    single_path_ascii_mask: u128,
+    /// Every accepted path contains all characters of at least one mask.
+    required_masks: Box<[u128]>,
+    longest_path_chars: usize,
+    max_interpretation_cost: u32,
+    alphabet: Option<Box<Alphabet>>,
+}
+
+/// Larger graphs get no mask filter and no compact alignment tables.
+const COMPACT_STATE_LIMIT: usize = 512;
+const REQUIRED_MASK_LIMIT: usize = 8;
+/// Marks an ASCII character without an outgoing edge.
+const NO_CHARACTER: u8 = u8::MAX;
+
+/// For each character of a graph, the bitset of states it can be matched from.
+#[derive(Debug)]
+pub(crate) struct Alphabet {
+    ascii: [u8; 128],
+    other: Box<[(char, u8)]>,
+    sources: Box<[u64]>,
+    words: usize,
+}
+
+impl Alphabet {
+    pub(crate) fn sources(&self, ch: char) -> Option<&[u64]> {
+        let index = if ch.is_ascii() {
+            Some(self.ascii[ch as usize]).filter(|&index| index != NO_CHARACTER)?
+        } else {
+            let found = self.other.binary_search_by_key(&ch, |&(known, _)| known);
+            self.other[found.ok()?].1
+        };
+        let start = usize::from(index) * self.words;
+        Some(&self.sources[start..start + self.words])
+    }
+}
+
+fn insert_minimal_mask(masks: &mut Vec<u128>, mask: u128) {
+    if masks.iter().any(|&known| known & !mask == 0) {
+        return;
+    }
+    masks.retain(|&known| mask & !known != 0);
+    masks.push(mask);
 }
 
 #[derive(Debug)]
@@ -1060,15 +1100,6 @@ impl QueryGraphBuilder {
 
     fn finish(self) -> QueryGraph {
         let single_path = self.single_path;
-        let single_path_ascii_mask = single_path.as_deref().map_or(0, |path| {
-            path.iter().fold(0u128, |mask, &ch| {
-                if ch.is_ascii() {
-                    mask | (1u128 << (ch as u32))
-                } else {
-                    mask
-                }
-            })
-        });
         let edge_count = self.building.iter().map(|state| state.edges.len()).sum();
         let mut edges = Vec::with_capacity(edge_count);
         let mut states = Vec::with_capacity(self.building.len());
@@ -1081,12 +1112,17 @@ impl QueryGraphBuilder {
                 accepting: state.accepting,
             });
         }
-        QueryGraph {
+        let mut graph = QueryGraph {
             states,
             edges,
             single_path,
-            single_path_ascii_mask,
-        }
+            required_masks: Box::default(),
+            longest_path_chars: 0,
+            max_interpretation_cost: 0,
+            alphabet: None,
+        };
+        graph.index();
+        graph
     }
 }
 
@@ -1183,8 +1219,8 @@ impl QueryGraph {
         self.states = states;
         self.edges = edges;
         self.single_path = None;
-        self.single_path_ascii_mask = 0;
         debug_assert!(self.is_acyclic_and_reachable());
+        self.index();
         Ok(())
     }
 
@@ -1344,8 +1380,8 @@ impl QueryGraph {
         self.states = states;
         self.edges = edges;
         self.single_path = None;
-        self.single_path_ascii_mask = 0;
         debug_assert!(self.is_acyclic_and_reachable());
+        self.index();
         Ok(())
     }
 
@@ -1417,8 +1453,116 @@ impl QueryGraph {
         self.states.get(state)?.accepting
     }
 
-    pub(crate) fn single_path_ascii_mask(&self) -> u128 {
-        self.single_path_ascii_mask
+    /// False only when no accepted path can be found in a text with this
+    /// character mask.
+    pub(crate) fn may_match(&self, candidate_mask: u128) -> bool {
+        self.required_masks
+            .iter()
+            .any(|&required| required & !candidate_mask == 0)
+    }
+
+    pub(crate) fn longest_path_chars(&self) -> usize {
+        self.longest_path_chars
+    }
+
+    pub(crate) fn max_interpretation_cost(&self) -> u32 {
+        self.max_interpretation_cost
+    }
+
+    pub(crate) fn alphabet(&self) -> Option<&Alphabet> {
+        self.alphabet.as_deref()
+    }
+
+    /// Rebuilds everything derived from states and edges. Edges must lead to
+    /// higher state indices.
+    fn index(&mut self) {
+        let mut longest = vec![None::<usize>; self.states.len()];
+        for state in (0..self.states.len()).rev() {
+            let onward = self
+                .outgoing(state)
+                .iter()
+                .filter_map(|edge| longest[edge.to].map(|length| length + 1))
+                .max();
+            longest[state] = onward.max(self.states[state].accepting.map(|_| 0));
+        }
+        self.longest_path_chars = longest.first().copied().flatten().unwrap_or(0);
+        self.max_interpretation_cost = self
+            .states
+            .iter()
+            .filter_map(|state| state.accepting.map(|accepted| accepted.cost))
+            .max()
+            .unwrap_or(0);
+        self.required_masks = self.build_required_masks();
+        self.alphabet = self.build_alphabet();
+    }
+
+    fn build_required_masks(&self) -> Box<[u128]> {
+        if self.states.len() > COMPACT_STATE_LIMIT {
+            return Box::new([0]);
+        }
+        let mut masks = vec![Vec::<u128>::new(); self.states.len()];
+        for state in (0..self.states.len()).rev() {
+            let mut own = Vec::new();
+            if self.states[state].accepting.is_some() {
+                own.push(0);
+            }
+            for edge in self.outgoing(state) {
+                for &mask in &masks[edge.to] {
+                    insert_minimal_mask(&mut own, char_bit(edge.ch) | mask);
+                }
+            }
+            // Intersecting two masks keeps the condition necessary.
+            while own.len() > REQUIRED_MASK_LIMIT {
+                let Some(last) = own.pop() else { break };
+                let Some(closest) =
+                    (0..own.len()).max_by_key(|&index| (own[index] & last).count_ones())
+                else {
+                    break;
+                };
+                let merged = own.swap_remove(closest) & last;
+                insert_minimal_mask(&mut own, merged);
+            }
+            masks[state] = own;
+        }
+        masks.into_iter().next().unwrap_or_default().into()
+    }
+
+    fn build_alphabet(&self) -> Option<Box<Alphabet>> {
+        if self.states.len() > COMPACT_STATE_LIMIT {
+            return None;
+        }
+        let characters = self
+            .edges
+            .iter()
+            .map(|edge| edge.ch)
+            .collect::<BTreeSet<_>>();
+        if characters.len() > usize::from(NO_CHARACTER) - 1 {
+            return None;
+        }
+        let words = self.states.len().div_ceil(64);
+        let mut ascii = [NO_CHARACTER; 128];
+        let mut other = Vec::new();
+        for (index, &ch) in (0u8..).zip(&characters) {
+            if ch.is_ascii() {
+                ascii[ch as usize] = index;
+            } else {
+                other.push((ch, index));
+            }
+        }
+        let mut alphabet = Alphabet {
+            ascii,
+            other: other.into(),
+            sources: vec![0; characters.len() * words].into(),
+            words,
+        };
+        for (index, &ch) in characters.iter().enumerate() {
+            for state in 0..self.states.len() {
+                if self.outgoing(state).iter().any(|edge| edge.ch == ch) {
+                    alphabet.sources[index * words + state / 64] |= 1 << (state % 64);
+                }
+            }
+        }
+        Some(Box::new(alphabet))
     }
 
     fn is_acyclic_and_reachable(&self) -> bool {
@@ -1796,6 +1940,32 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn mask_filter_admits_every_accepted_path_and_rejects_foreign_text() {
+        let mut expander = StaticExpander::new();
+        for reading in [
+            "かな", "漢字", "abc", "def", "ghi", "jkl", "mno", "pqr", "stu", "vwx", "東京", "大阪",
+        ] {
+            expander = expander.with("zz", reading, InterpretationKind::DictionaryExact);
+        }
+        let program = QueryCompiler::new(expander).compile("zz").expect("compile");
+        let graph = &program.terms()[0].graph;
+        let mask = |text: &str| prepare(text.to_owned(), Normalization::default()).char_mask;
+        for path in [
+            "zz", "かな", "漢字", "abc", "def", "ghi", "jkl", "mno", "pqr", "stu", "vwx", "東京",
+            "大阪",
+        ] {
+            assert!(graph.may_match(mask(path)), "{path}");
+        }
+
+        let literal = QueryCompiler::literal_only()
+            .compile("東京")
+            .expect("compile");
+        let graph = &literal.terms()[0].graph;
+        assert!(graph.may_match(mask("京と東")));
+        assert!(!graph.may_match(mask("abc")));
     }
 
     #[test]

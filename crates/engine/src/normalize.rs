@@ -17,8 +17,48 @@ const RELATED_VIEW_MATCH_LIMIT: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreparedChar {
     pub(crate) ch: char,
-    pub(crate) source: Range<usize>,
+    pub(crate) source: SourceRange,
     pub(crate) boundary: Boundary,
+}
+
+/// A UTF-8 byte range stored compactly, so that a `PreparedChar` is 16 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SourceRange {
+    start: u32,
+    end: u32,
+}
+
+impl SourceRange {
+    pub(crate) fn new(start: usize, end: usize) -> Self {
+        let compact = |offset: usize| {
+            u32::try_from(offset).expect("prepared text exceeds the 4 GiB compact offset limit")
+        };
+        Self {
+            start: compact(start),
+            end: compact(end),
+        }
+    }
+
+    pub(crate) const fn start(self) -> usize {
+        self.start as usize
+    }
+
+    pub(crate) const fn end(self) -> usize {
+        self.end as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn as_range(self) -> Range<usize> {
+        self.start()..self.end()
+    }
+}
+
+/// The bit a character contributes to the necessary-condition masks of
+/// prepared text and query graphs, which must agree. Non-ASCII characters are
+/// folded onto the ASCII control range; a collision only weakens the filter.
+pub(crate) fn char_bit(ch: char) -> u128 {
+    let code = ch as u32;
+    1u128 << if ch.is_ascii() { code } else { code & 31 }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +74,7 @@ pub(crate) struct PreparedText {
     storage: Arc<PreparedTextStorage>,
     original_range: Range<usize>,
     char_range: Range<usize>,
-    pub(crate) ascii_mask: u128,
+    pub(crate) char_mask: u128,
 }
 
 #[derive(Debug)]
@@ -46,7 +86,7 @@ struct PreparedTextStorage {
 impl PartialEq for PreparedText {
     fn eq(&self, other: &Self) -> bool {
         self.original() == other.original()
-            && self.ascii_mask == other.ascii_mask
+            && self.char_mask == other.char_mask
             && self.chars().len() == other.chars().len()
             && self.chars().iter().zip(other.chars()).all(|(left, right)| {
                 left.ch == right.ch
@@ -68,7 +108,7 @@ impl PreparedText {
     }
 
     pub(crate) fn local_source(&self, ch: &PreparedChar) -> Range<usize> {
-        ch.source.start - self.original_range.start..ch.source.end - self.original_range.start
+        ch.source.start() - self.original_range.start..ch.source.end() - self.original_range.start
     }
 
     pub(crate) fn absolute_source(&self, local: &Range<usize>) -> Range<usize> {
@@ -104,28 +144,27 @@ impl PreparedText {
         let start = self
             .storage
             .chars
-            .partition_point(|ch| ch.source.end <= absolute.start);
+            .partition_point(|ch| ch.source.end() <= absolute.start);
         let end = self
             .storage
             .chars
-            .partition_point(|ch| ch.source.start < absolute.end);
+            .partition_point(|ch| ch.source.start() < absolute.end);
         if start < self.char_range.start
             || end > self.char_range.end
             || self.storage.chars[start..end]
                 .iter()
-                .any(|ch| ch.source.start < absolute.start || ch.source.end > absolute.end)
+                .any(|ch| ch.source.start() < absolute.start || ch.source.end() > absolute.end)
         {
             return None;
         }
-        let ascii_mask = self.storage.chars[start..end]
+        let char_mask = self.storage.chars[start..end]
             .iter()
-            .filter(|ch| ch.ch.is_ascii())
-            .fold(0u128, |mask, ch| mask | (1u128 << (ch.ch as u32)));
+            .fold(0u128, |mask, ch| mask | char_bit(ch.ch));
         Some(Self {
             storage: Arc::clone(&self.storage),
             original_range: absolute,
             char_range: start..end,
-            ascii_mask,
+            char_mask,
         })
     }
 }
@@ -134,7 +173,7 @@ impl PreparedText {
 /// normalized character.
 pub(crate) fn prepare(original: String, config: Normalization) -> PreparedText {
     let mut chars = Vec::with_capacity(original.chars().count());
-    let mut ascii_mask = 0u128;
+    let mut char_mask = 0u128;
     let mut previous_cluster = None;
     let mut clusters = original.grapheme_indices(true).peekable();
 
@@ -145,12 +184,10 @@ pub(crate) fn prepare(original: String, config: Normalization) -> PreparedText {
         let mut first = true;
 
         append_normalized_cluster(cluster, config, |ch| {
-            if ch.is_ascii() {
-                ascii_mask |= 1u128 << (ch as u32);
-            }
+            char_mask |= char_bit(ch);
             chars.push(PreparedChar {
                 ch,
-                source: start..end,
+                source: SourceRange::new(start, end),
                 // A boundary is before the source grapheme, not before every
                 // character produced by compatibility/case normalization.
                 boundary: if std::mem::replace(&mut first, false) {
@@ -170,7 +207,7 @@ pub(crate) fn prepare(original: String, config: Normalization) -> PreparedText {
         storage: Arc::new(PreparedTextStorage { original, chars }),
         original_range: 0..original_len,
         char_range: 0..char_len,
-        ascii_mask,
+        char_mask,
     }
 }
 
@@ -380,6 +417,19 @@ mod tests {
     }
 
     #[test]
+    fn prepared_characters_stay_compact() {
+        assert_eq!(std::mem::size_of::<PreparedChar>(), 16);
+        assert_eq!(std::mem::size_of::<SourceRange>(), 8);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    #[should_panic(expected = "4 GiB compact offset limit")]
+    fn offsets_past_the_compact_limit_panic() {
+        let _ = SourceRange::new(0, u32::MAX as usize + 1);
+    }
+
+    #[test]
     fn normalizes_nfc_case_and_kana() {
         assert_eq!(normalize_query("E\u{301} カタカナ", config()), "é かたかな");
     }
@@ -404,15 +454,16 @@ mod tests {
                 .collect::<String>(),
             "é 👩‍💻 ﬃ"
         );
-        assert_eq!(prepared.chars()[0].source, 0..3);
-        assert_eq!(prepared.chars()[2].source, 4..15);
+        assert_eq!(prepared.chars()[0].source.as_range(), 0..3);
+        assert_eq!(prepared.chars()[2].source.as_range(), 4..15);
         assert_eq!(
             prepared
                 .chars()
                 .iter()
                 .find(|item| item.ch == 'ﬃ')
                 .expect("ligature")
-                .source,
+                .source
+                .as_range(),
             16..19
         );
         assert_eq!(prepared.chars()[0].boundary, Boundary::Word);

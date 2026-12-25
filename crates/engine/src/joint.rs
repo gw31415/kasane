@@ -135,12 +135,12 @@ impl JointCandidate {
 }
 
 fn char_range(chars: &[PreparedChar], bytes: &Range<usize>) -> Option<Range<usize>> {
-    let start = chars.partition_point(|ch| ch.source.end <= bytes.start);
-    let end = chars.partition_point(|ch| ch.source.start < bytes.end);
+    let start = chars.partition_point(|ch| ch.source.end() <= bytes.start);
+    let end = chars.partition_point(|ch| ch.source.start() < bytes.end);
     if start >= end
         || chars[start..end]
             .iter()
-            .any(|ch| ch.source.start < bytes.start || ch.source.end > bytes.end)
+            .any(|ch| ch.source.start() < bytes.start || ch.source.end() > bytes.end)
     {
         None
     } else {
