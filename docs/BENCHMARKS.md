@@ -8,6 +8,15 @@ still enter the full scan. Current NDJSON records use schema
 `kasane.runtime-benchmark.v3` and a `mode` (`full_scan` or `indexed`).
 The historical measurements below were recorded with v2.
 
+For quick comparisons while editing, use the `fast` profile, which rebuilds
+sooner than the release profile:
+
+```sh
+cargo bench -p kasane-engine --bench runtime --profile fast
+```
+
+Numbers to record must use the normal profile.
+
 Run the 10,000- and 100,000-item workloads, each with three samples:
 
 ```sh
