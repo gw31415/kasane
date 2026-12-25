@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::hash::{BuildHasher, RandomState};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use thiserror::Error;
@@ -23,6 +24,19 @@ pub(crate) struct PreparedItem {
     pub fields: Vec<PreparedField>,
     pub representations: Vec<Arc<PreparedRepresentation>>,
     pub rank_hint: i64,
+    retired: RetiredFlag,
+}
+
+/// Set once the Store stops returning this version. Only the coordinator
+/// thread writes and reads it, so Relaxed is enough.
+#[derive(Debug, Default)]
+struct RetiredFlag(AtomicBool);
+
+impl Clone for RetiredFlag {
+    // A clone is a new version that has not been replaced yet.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -233,8 +247,18 @@ impl PreparedItem {
             fields,
             representations,
             rank_hint,
+            retired: RetiredFlag::default(),
         }
     }
+
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.0.load(Ordering::Relaxed)
+    }
+}
+
+fn retire(retired: &mut Vec<Arc<PreparedItem>>, item: Arc<PreparedItem>) {
+    item.retired.0.store(true, Ordering::Relaxed);
+    retired.push(item);
 }
 
 impl PreparedRepresentation {
@@ -625,6 +649,8 @@ pub(crate) struct StoreChange {
     pub revision: StoreRevision,
     pub changed: Vec<Arc<PreparedItem>>,
     pub removed: Vec<ItemId>,
+    /// Previously visible versions that this change replaced or removed.
+    pub retired: Vec<Arc<PreparedItem>>,
 }
 
 impl Store {
@@ -750,8 +776,7 @@ impl Store {
             }
             Ok(StoreChange {
                 revision: StoreRevision::new(self.store_revision),
-                changed: Vec::new(),
-                removed: Vec::new(),
+                ..StoreChange::default()
             })
         } else {
             Ok(self.apply_visible(prepared))
@@ -802,7 +827,9 @@ impl Store {
                 .cloned()
                 .collect::<Vec<_>>();
             for item in ids {
-                self.items.remove(&item);
+                if let Some(old) = self.items.remove(&item) {
+                    retire(&mut change.retired, old);
+                }
                 change.removed.push(item);
             }
             if !change.removed.is_empty() {
@@ -823,6 +850,7 @@ impl Store {
             // the previous provider must not outlive its disabled identity.
             let stripped = self.clear_source_representations(source);
             change.changed.extend(stripped.changed);
+            change.retired.extend(stripped.retired);
         } else {
             self.refresh_item_chunks(&change);
         }
@@ -846,10 +874,12 @@ impl Store {
         }
 
         let mut removed = Vec::new();
-        self.items.retain(|id, _| {
+        let mut retired = Vec::new();
+        self.items.retain(|id, item| {
             let retain = id.source() != source || replacement.staging.contains_key(id);
             if !retain {
                 removed.push(id.clone());
+                retire(&mut retired, Arc::clone(item));
             }
             retain
         });
@@ -883,7 +913,9 @@ impl Store {
             })
             .collect::<Vec<_>>();
         for item in &changed {
-            self.items.insert(item.id.clone(), Arc::clone(item));
+            if let Some(old) = self.items.insert(item.id.clone(), Arc::clone(item)) {
+                retire(&mut retired, old);
+            }
         }
         let revision = if changed.is_empty() && removed.is_empty() {
             StoreRevision::new(self.store_revision)
@@ -894,6 +926,7 @@ impl Store {
             revision,
             changed,
             removed,
+            retired,
         };
         self.refresh_item_chunks(&change);
         Ok(change)
@@ -1011,6 +1044,7 @@ impl Store {
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         let mut changed = Vec::with_capacity(ids.len());
+        let mut retired = Vec::with_capacity(ids.len());
         for id in ids {
             let revision = ItemRevision::new(self.next_item_revision());
             let current = self.items.get(&id).expect("IDs retained by single writer");
@@ -1018,7 +1052,9 @@ impl Store {
             stripped.revision = revision;
             stripped.representations.clear();
             let stripped = Arc::new(stripped);
-            self.items.insert(id, Arc::clone(&stripped));
+            if let Some(old) = self.items.insert(id, Arc::clone(&stripped)) {
+                retire(&mut retired, old);
+            }
             changed.push(stripped);
         }
         let staged_ids = self
@@ -1059,6 +1095,7 @@ impl Store {
             revision,
             changed,
             removed: Vec::new(),
+            retired,
         };
         self.refresh_item_chunks(&change);
         change
@@ -1137,6 +1174,10 @@ impl Store {
         self.sources
             .get(source)
             .map(|record| (&record.state, &record.representation_state))
+    }
+
+    pub(crate) fn items(&self) -> impl Iterator<Item = &Arc<PreparedItem>> {
+        self.items.values()
     }
 
     /// Rebuilds an original candidate for enrichment without copying normalized data.
@@ -1279,14 +1320,18 @@ impl Store {
     fn apply_visible(&mut self, mutations: Vec<PreparedMutation>) -> StoreChange {
         let mut changed = Vec::new();
         let mut removed = Vec::new();
+        let mut retired = Vec::new();
         for mutation in mutations {
             match mutation {
                 PreparedMutation::Upsert(item) => {
-                    self.items.insert(item.id.clone(), Arc::clone(&item));
+                    if let Some(old) = self.items.insert(item.id.clone(), Arc::clone(&item)) {
+                        retire(&mut retired, old);
+                    }
                     changed.push(item);
                 }
                 PreparedMutation::Remove(id) => {
-                    if self.items.remove(&id).is_some() {
+                    if let Some(old) = self.items.remove(&id) {
+                        retire(&mut retired, old);
                         removed.push(id);
                     }
                 }
@@ -1301,6 +1346,7 @@ impl Store {
             revision,
             changed,
             removed,
+            retired,
         };
         self.refresh_item_chunks(&change);
         change
@@ -1832,6 +1878,107 @@ mod tests {
         assert_eq!(store.items_snapshot().len, 1);
         assert_eq!(current.len, 3200);
         assert_eq!(old.len, 3200);
+    }
+
+    #[test]
+    fn item_versions_are_retired_exactly_when_they_stop_being_visible() {
+        fn check(store: &Store, seen: &mut Vec<Arc<PreparedItem>>) {
+            for item in store.items() {
+                if !seen.iter().any(|known| known.revision == item.revision) {
+                    seen.push(Arc::clone(item));
+                }
+            }
+            for item in seen.iter() {
+                let visible = store
+                    .get(&item.id)
+                    .is_some_and(|current| current.revision == item.revision);
+                assert_eq!(item.is_retired(), !visible, "{}", item.id);
+            }
+        }
+        fn apply(
+            store: &mut Store,
+            source: &SourceId,
+            epoch: ProducerEpoch,
+            replacement: Option<u64>,
+            batch: Batch,
+        ) -> StoreChange {
+            store
+                .apply_batch(source, epoch, replacement, batch, Normalization::default())
+                .expect("batch")
+        }
+
+        let mut store = Store::default();
+        let mut seen = Vec::new();
+        let source = SourceId::new("files");
+        let other = SourceId::new("other");
+        let epoch = store.create_source(source.clone()).expect("source");
+        let other_epoch = store.create_source(other.clone()).expect("other source");
+        let provider = ProviderIdentity::new("fixture", "1", 1).expect("provider");
+        let next_provider = ProviderIdentity::new("fixture", "1", 2).expect("next provider");
+        let batch = Batch::new().upsert(item("kept", "kept"));
+        apply(&mut store, &other, other_epoch, None, batch);
+        let batch = Batch::new()
+            .upsert(item_with_reading("a", "消化器内科", &provider))
+            .upsert(item("b", "b"))
+            .upsert(item("c", "c"));
+        apply(&mut store, &source, epoch, None, batch);
+        check(&store, &mut seen);
+
+        let batch = Batch::new().upsert(item("b", "b2")).remove("c");
+        assert_eq!(
+            apply(&mut store, &source, epoch, None, batch).retired.len(),
+            2
+        );
+        check(&store, &mut seen);
+
+        store
+            .set_representation_provider(
+                &source,
+                epoch,
+                next_provider,
+                RepresentationState::Ready { generation: 2 },
+            )
+            .expect("switch provider");
+        assert_eq!(store.clear_source_representations(&source).retired.len(), 1);
+        check(&store, &mut seen);
+
+        let (live, epoch, change) = store
+            .begin_replace(&source, epoch, ReplaceMode::Live)
+            .expect("live replacement");
+        assert_eq!(change.retired.len(), 2);
+        check(&store, &mut seen);
+        let batch = Batch::new().upsert(item("a", "a3")).upsert(item("d", "d"));
+        apply(&mut store, &source, epoch, Some(live), batch);
+        check(&store, &mut seen);
+        store
+            .commit_replace(&source, epoch, live)
+            .expect("commit live");
+        check(&store, &mut seen);
+
+        store
+            .set_representation_provider(
+                &source,
+                epoch,
+                provider.clone(),
+                RepresentationState::Ready { generation: 1 },
+            )
+            .expect("provider");
+        let batch = Batch::new().upsert(item_with_reading("e", "消化器内科", &provider));
+        apply(&mut store, &source, epoch, None, batch);
+        check(&store, &mut seen);
+        let (atomic, epoch, change) = store
+            .begin_replace(&source, epoch, ReplaceMode::Atomic)
+            .expect("atomic replacement");
+        assert_eq!(change.retired.len(), 1);
+        check(&store, &mut seen);
+        let batch = Batch::new().upsert(item("a", "a4")).upsert(item("f", "f"));
+        apply(&mut store, &source, epoch, Some(atomic), batch);
+        check(&store, &mut seen);
+        let change = store
+            .commit_replace(&source, epoch, atomic)
+            .expect("commit atomic");
+        assert_eq!(change.retired.len(), 3);
+        check(&store, &mut seen);
     }
 
     #[test]

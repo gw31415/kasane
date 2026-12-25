@@ -2,6 +2,7 @@
 
 mod align;
 mod enrich;
+mod evaluations;
 mod index;
 mod input_typo;
 mod japanese;

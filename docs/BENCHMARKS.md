@@ -35,10 +35,12 @@ live-update jobs still use small flat groups. Compare `ingest_us` and whole
 search time alongside the snapshot time because maintaining chunks has an
 update cost.
 Since P10, `cache_scan_last_us` measures collection of cached limitations;
-evaluation and match counts are maintained incrementally, and Top-K selection
-reads the ordered match set. It no longer represents a scan of every evaluated
-candidate. The match set's structural payload is included in the reported
-cache memory lower bound.
+evaluation and match counts are maintained incrementally. It no longer
+represents a scan of every evaluated candidate. Top-K selection reads a bounded
+ordered set of the best matches; when deletions leave it too short,
+`top_k_selection_last_us` includes rebuilding it from the evaluated candidates.
+The evaluation table and that set are included in the reported cache memory
+lower bound. Workers time scoring per result batch, not per candidate.
 Since P11, search samples also report `trace_cache_hits_last` and
 `trace_cache_misses_last`. `top_k_trace_last_us` includes both reuse checks and
 new trace work. The trace cache retains only displayed candidates and shares

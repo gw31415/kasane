@@ -13,6 +13,7 @@ use crossbeam_channel::{
 use thiserror::Error;
 
 use crate::align::{Cancellation, ScoreScratch};
+use crate::evaluations::{EvaluationCache, Outcome, compare_candidates};
 use crate::index::CandidateIndex;
 use crate::japanese::JapaneseExpander;
 use crate::model::{
@@ -1262,7 +1263,8 @@ enum WorkerJob {
         query_revision: QueryRevision,
         program: QueryProgram,
         chunks: Arc<ItemChunks>,
-        range: std::ops::Range<usize>,
+        /// Next unclaimed chunk, shared by all jobs of one scan.
+        cursor: Arc<AtomicUsize>,
         token: Arc<SearchToken>,
         profile: Arc<SearchProfile>,
         result_batch: NonZeroUsize,
@@ -1319,58 +1321,12 @@ struct ActiveSearch {
     target_timing: Option<CandidateTiming>,
 }
 
-enum CacheOutcome {
-    Unmatched,
-    Matched(Score),
-    Error(Limitation),
-}
-
-struct CachedEvaluation {
-    item_revision: ItemRevision,
-    rank_hint: i64,
-    outcome: CacheOutcome,
-}
-
 struct CachedTrace {
     query_revision: QueryRevision,
     dictionary_generation: u64,
     item_revision: ItemRevision,
     score: Score,
     result: SearchResult,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct RankedCandidateKey {
-    score: Score,
-    rank_hint: i64,
-    id: ItemId,
-}
-
-impl Ord for RankedCandidateKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.score
-            .cmp(&other.score)
-            .then_with(|| other.rank_hint.cmp(&self.rank_hint))
-            .then_with(|| self.id.cmp(&other.id))
-    }
-}
-
-impl PartialOrd for RankedCandidateKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn compare_candidates(
-    left: &PreparedItem,
-    left_score: Score,
-    right: &PreparedItem,
-    right_score: Score,
-) -> std::cmp::Ordering {
-    left_score
-        .cmp(&right_score)
-        .then_with(|| right.rank_hint.cmp(&left.rank_hint))
-        .then_with(|| left.id.cmp(&right.id))
 }
 
 fn is_append_only_query_extension(previous: &QueryProgram, next: &QueryProgram) -> bool {
@@ -1439,9 +1395,7 @@ struct Coordinator {
     snapshot_sequence: u64,
     active: Option<ActiveSearch>,
     watched_candidate: Option<ItemId>,
-    cache: BTreeMap<ItemId, CachedEvaluation>,
-    ranked_cache: BTreeSet<RankedCandidateKey>,
-    cache_errors: BTreeMap<ItemId, Limitation>,
+    evaluations: EvaluationCache,
     trace_cache: BTreeMap<ItemId, CachedTrace>,
     subscribers: Vec<Sender<()>>,
     jobs: Sender<WorkerJob>,
@@ -1456,6 +1410,15 @@ struct Coordinator {
 #[derive(Debug, Default)]
 struct WorkerMemoryGauge {
     scratch_capacity_bytes: AtomicUsize,
+}
+
+fn leader_capacity(config: &EngineConfig) -> usize {
+    config
+        .result_limit
+        .get()
+        .max(config.query_extension_priority_limit)
+        .saturating_mul(2)
+        .saturating_add(64)
 }
 
 impl Coordinator {
@@ -1492,6 +1455,7 @@ impl Coordinator {
             .collect();
         drop(events_tx);
         let profile = Arc::new(std::mem::take(&mut config.profile));
+        let evaluations = EvaluationCache::new(leader_capacity(&config));
         Self {
             commands,
             controls,
@@ -1509,9 +1473,7 @@ impl Coordinator {
             snapshot_sequence: 0,
             active: None,
             watched_candidate: None,
-            cache: BTreeMap::new(),
-            ranked_cache: BTreeSet::new(),
-            cache_errors: BTreeMap::new(),
+            evaluations,
             trace_cache: BTreeMap::new(),
             subscribers: Vec::new(),
             jobs: jobs_tx,
@@ -1578,6 +1540,7 @@ impl Coordinator {
             Command::SetResultLimit { limit, reply } => {
                 if self.config.result_limit != limit {
                     self.config.result_limit = limit;
+                    self.evaluations.set_capacity(leader_capacity(&self.config));
                     self.publish();
                 }
                 let _ = reply.send(Ok(()));
@@ -1983,15 +1946,9 @@ impl Coordinator {
         if let Some(index) = &self.index {
             index.add_memory_diagnostics(&mut memory);
         }
-        memory.cache_entry_payload_bytes =
-            std::mem::size_of::<BTreeMap<ItemId, CachedEvaluation>>()
-                + self.cache.len() * std::mem::size_of::<(ItemId, CachedEvaluation)>()
-                + std::mem::size_of::<BTreeSet<RankedCandidateKey>>()
-                + self.ranked_cache.len() * std::mem::size_of::<RankedCandidateKey>()
-                + std::mem::size_of::<BTreeMap<ItemId, Limitation>>()
-                + self.cache_errors.len() * std::mem::size_of::<(ItemId, Limitation)>()
-                + std::mem::size_of::<BTreeMap<ItemId, CachedTrace>>()
-                + self.trace_cache.len() * std::mem::size_of::<(ItemId, CachedTrace)>();
+        memory.cache_entry_payload_bytes = self.evaluations.payload_bytes()
+            + std::mem::size_of::<BTreeMap<ItemId, CachedTrace>>()
+            + self.trace_cache.len() * std::mem::size_of::<(ItemId, CachedTrace)>();
         memory.queued_job_header_capacity_bytes = std::mem::size_of::<VecDeque<WorkerJob>>()
             + self.job_backlog.capacity() * std::mem::size_of::<WorkerJob>();
         memory.worker_channel_slot_payload_bytes = self.job_capacity
@@ -2047,52 +2004,38 @@ impl Coordinator {
         });
         let evaluation = match item {
             None => CandidateEvaluation::NotRegistered,
-            Some(item) => match self
-                .cache
-                .get(id)
-                .filter(|cached| cached.item_revision == item.revision)
-            {
+            Some(item) => match self.evaluations.outcome(item) {
                 None => CandidateEvaluation::Pending,
-                Some(CachedEvaluation {
-                    outcome: CacheOutcome::Unmatched,
-                    ..
-                }) => CandidateEvaluation::Unmatched,
-                Some(CachedEvaluation {
-                    outcome: CacheOutcome::Error(error),
-                    ..
-                }) => CandidateEvaluation::Error(error.clone()),
-                Some(CachedEvaluation {
-                    outcome: CacheOutcome::Matched(score),
-                    ..
-                }) => {
+                Some(Outcome::Unmatched) => CandidateEvaluation::Unmatched,
+                Some(Outcome::Error) => CandidateEvaluation::Error(
+                    self.evaluations
+                        .error(id)
+                        .expect("an error outcome keeps its limitation")
+                        .clone(),
+                ),
+                Some(Outcome::Matched(score)) => {
                     let mut evaluated = 0usize;
                     let mut errors = 0usize;
                     let mut better = 0usize;
-                    for (other_id, cached) in &self.cache {
-                        let Some(other) = self.store.get(other_id) else {
+                    for other in self.store.items() {
+                        let Some(outcome) = self.evaluations.outcome(other) else {
                             continue;
                         };
-                        if other.revision != cached.item_revision {
-                            continue;
-                        }
                         evaluated += 1;
-                        match &cached.outcome {
-                            CacheOutcome::Matched(other_score) => {
-                                if compare_candidates(other, *other_score, item, *score).is_lt() {
+                        match outcome {
+                            Outcome::Matched(other_score) => {
+                                if compare_candidates(other, other_score, item, score).is_lt() {
                                     better += 1;
                                 }
                             }
-                            CacheOutcome::Error(_) => errors += 1,
-                            CacheOutcome::Unmatched => {}
+                            Outcome::Error => errors += 1,
+                            Outcome::Unmatched => {}
                         }
                     }
                     let rank =
                         (evaluated == self.store.len() && errors == 0 && active.pending_jobs == 0)
                             .then_some(better);
-                    CandidateEvaluation::Matched {
-                        score: *score,
-                        rank,
-                    }
+                    CandidateEvaluation::Matched { score, rank }
                 }
             },
         };
@@ -2211,11 +2154,7 @@ impl Coordinator {
             .store
             .get(id)
             .ok_or(EngineError::CounterfactualCandidateMissing)?;
-        if self
-            .cache
-            .get(id)
-            .is_none_or(|cached| cached.item_revision != item.revision)
-        {
+        if self.evaluations.outcome(item).is_none() {
             return Err(EngineError::CounterfactualEvaluationPending);
         }
         let cancellation = PublicationCancellation {
@@ -2357,21 +2296,21 @@ impl Coordinator {
 
     fn start_query_requested(&mut self, program: QueryProgram, request: u64) -> QueryRevision {
         let started_at = Instant::now();
-        let query_extension_priority = self
-            .active
-            .as_ref()
-            .filter(|active| {
-                self.config.query_extension_priority_limit > 0
-                    && is_append_only_query_extension(&active.program, &program)
-            })
-            .map(|_| {
-                self.ranked_cache
-                    .iter()
-                    .take(self.config.query_extension_priority_limit)
-                    .map(|entry| entry.id.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let limit = self.config.query_extension_priority_limit;
+        let extends = limit > 0
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|active| is_append_only_query_extension(&active.program, &program));
+        let query_extension_priority = if extends {
+            self.evaluations
+                .leaders(limit, &self.store)
+                .take(limit)
+                .map(|(item, _)| item.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         if let Some(active) = &self.active {
             active.token.cancelled.store(true, Ordering::Release);
         }
@@ -2404,9 +2343,7 @@ impl Coordinator {
             diagnostics: SearchDiagnostics::default(),
             target_timing,
         });
-        self.cache.clear();
-        self.ranked_cache.clear();
-        self.cache_errors.clear();
+        self.evaluations.reset(self.store.len());
         self.trace_cache.clear();
         let snapshot_started = Instant::now();
         let items = self.store.items_snapshot();
@@ -2549,58 +2486,6 @@ impl Coordinator {
         Ok(accepted)
     }
 
-    fn remove_cached_evaluation(&mut self, id: &ItemId) {
-        let Some(previous) = self.cache.remove(id) else {
-            return;
-        };
-        match previous.outcome {
-            CacheOutcome::Matched(score) => {
-                self.ranked_cache.remove(&RankedCandidateKey {
-                    score,
-                    rank_hint: previous.rank_hint,
-                    id: id.clone(),
-                });
-            }
-            CacheOutcome::Error(_) => {
-                self.cache_errors.remove(id);
-            }
-            CacheOutcome::Unmatched => {}
-        }
-    }
-
-    fn insert_cached_evaluation(&mut self, item: &PreparedItem, outcome: CacheOutcome) {
-        let trace_is_current = self.trace_cache.get(&item.id).is_some_and(|trace| {
-            trace.item_revision == item.revision
-                && matches!(&outcome, CacheOutcome::Matched(score) if *score == trace.score)
-        });
-        if !trace_is_current {
-            self.trace_cache.remove(&item.id);
-        }
-        self.remove_cached_evaluation(&item.id);
-        match &outcome {
-            CacheOutcome::Matched(score) => {
-                self.ranked_cache.insert(RankedCandidateKey {
-                    score: *score,
-                    rank_hint: item.rank_hint,
-                    id: item.id.clone(),
-                });
-            }
-            CacheOutcome::Error(limitation) => {
-                self.cache_errors
-                    .insert(item.id.clone(), limitation.clone());
-            }
-            CacheOutcome::Unmatched => {}
-        }
-        self.cache.insert(
-            item.id.clone(),
-            CachedEvaluation {
-                item_revision: item.revision,
-                rank_hint: item.rank_hint,
-                outcome,
-            },
-        );
-    }
-
     fn apply_change(&mut self, change: StoreChange) {
         if change.changed.is_empty() && change.removed.is_empty() {
             return;
@@ -2619,12 +2504,13 @@ impl Coordinator {
         if let Some(index) = &mut self.index {
             index.apply_change(&change);
         }
-        for id in change.removed {
-            self.remove_cached_evaluation(&id);
-            self.trace_cache.remove(&id);
+        for item in &change.retired {
+            self.evaluations.remove(item);
+        }
+        for id in &change.removed {
+            self.trace_cache.remove(id);
         }
         for item in &change.changed {
-            self.remove_cached_evaluation(&item.id);
             self.trace_cache.remove(&item.id);
         }
         if !change.changed.is_empty() {
@@ -2760,13 +2646,13 @@ impl Coordinator {
             return;
         };
         let jobs = self.config.worker_count.get().min(total);
-        let group = total.div_ceil(jobs);
-        for start in (0..total).step_by(group) {
+        let cursor = Arc::new(AtomicUsize::new(0));
+        for _ in 0..jobs {
             let job = WorkerJob::SearchChunks {
                 query_revision: active.revision,
                 program: active.program.clone(),
                 chunks: Arc::clone(&chunks),
-                range: start..(start + group).min(total),
+                cursor: Arc::clone(&cursor),
                 token: Arc::clone(&active.token),
                 profile: Arc::clone(&self.profile),
                 result_batch: self.config.snapshot_batch,
@@ -2862,21 +2748,17 @@ impl Coordinator {
                 }
                 for evaluation in evaluations {
                     let item = &items[evaluation.item_index];
-                    let Some(current) = self.store.get(&item.id).cloned() else {
-                        continue;
-                    };
-                    if current.revision != item.revision {
+                    if item.is_retired() {
                         continue;
                     }
-                    let outcome = match evaluation.result {
-                        Ok(Some(score)) => CacheOutcome::Matched(score),
-                        Ok(None) => CacheOutcome::Unmatched,
-                        Err(error) => CacheOutcome::Error(Limitation::ResourceLimit {
+                    let result = evaluation
+                        .result
+                        .map_err(|error| Limitation::ResourceLimit {
                             detail: error.to_string(),
-                        }),
-                    };
-                    self.insert_cached_evaluation(&current, outcome);
-                    if self.watched_candidate.as_ref() == Some(&item.id)
+                        });
+                    self.evaluations.insert(item, result);
+                    if let Some(target) = &self.watched_candidate
+                        && *target == item.id
                         && let Some(active) = &mut self.active
                         && let Some(timing) = &mut active.target_timing
                         && timing.item_revision == Some(item.revision)
@@ -2885,7 +2767,7 @@ impl Coordinator {
                         timing.evaluation_received = Some(active.started_at.elapsed());
                     }
                 }
-                let evaluated = self.cache.len();
+                let evaluated = self.evaluations.len();
                 let batch_size = self.config.snapshot_batch.get();
                 let should_publish = self.active.as_mut().is_some_and(|active| {
                     if !active.published_progress
@@ -2974,7 +2856,7 @@ impl Coordinator {
             .as_ref()
             .map_or_else(Vec::new, |active| active.query_limitations.clone());
         let cache_scan_started = Instant::now();
-        for limitation in self.cache_errors.values() {
+        for limitation in self.evaluations.errors() {
             if cancellation
                 .as_ref()
                 .is_some_and(Cancellation::is_cancelled)
@@ -2985,19 +2867,14 @@ impl Coordinator {
                 limitations.push(limitation.clone());
             }
         }
-        let evaluated_items = self.cache.len();
-        let matched_items = self.ranked_cache.len();
+        let evaluated_items = self.evaluations.len();
+        let matched_items = self.evaluations.matched();
         let cache_scan = cache_scan_started.elapsed();
         let top_k_started = Instant::now();
         let result_limit = self.config.result_limit.get();
         let ranked = self
-            .ranked_cache
-            .iter()
-            .filter_map(|entry| {
-                let item = self.store.get(&entry.id)?;
-                let cached = self.cache.get(&entry.id)?;
-                (item.revision == cached.item_revision).then_some((item, entry.score))
-            })
+            .evaluations
+            .leaders(result_limit, &self.store)
             .take(result_limit)
             .collect::<Vec<_>>();
         let top_k_selection = top_k_started.elapsed();
@@ -3099,7 +2976,7 @@ impl Coordinator {
         diagnostics.cache_scan = cache_scan;
         diagnostics.top_k_selection = top_k_selection;
         diagnostics.top_k_trace = top_k_trace;
-        diagnostics.cache_entries = self.cache.len();
+        diagnostics.cache_entries = evaluated_items;
         diagnostics.traced_results = results.len();
         diagnostics.trace_cache_hits = trace_cache_hits;
         diagnostics.trace_cache_misses = trace_cache_misses;
@@ -3188,7 +3065,8 @@ fn evaluate_item_group(
 ) -> Result<bool, ()> {
     let dictionary_generation = search.program.dictionary_generation();
     let mut evaluations = Vec::with_capacity(search.result_batch.get());
-    let mut batch_score_elapsed = Duration::ZERO;
+    // Timed per batch, not per item, and never across a blocking send.
+    let mut batch_started = Instant::now();
     for index in range {
         if search.token.cancelled.load(Ordering::Acquire) {
             break;
@@ -3199,7 +3077,6 @@ fn evaluate_item_group(
         {
             continue;
         }
-        let score_started = Instant::now();
         let result = catch_unwind(AssertUnwindSafe(|| {
             score_item_cancellable(
                 scratch,
@@ -3209,7 +3086,6 @@ fn evaluate_item_group(
                 search.token,
             )
         }));
-        batch_score_elapsed += score_started.elapsed();
         let result = match result {
             Ok(result) => result,
             Err(_) => {
@@ -3230,15 +3106,17 @@ fn evaluate_item_group(
             gauge
                 .scratch_capacity_bytes
                 .store(scratch.retained_capacity_bytes(), Ordering::Release);
+            let score_elapsed = batch_started.elapsed();
             events
                 .send(WorkerEvent::Progress {
                     query_revision: search.query_revision,
                     dictionary_generation,
                     items: Arc::clone(&items),
                     evaluations: std::mem::take(&mut evaluations),
-                    score_elapsed: std::mem::take(&mut batch_score_elapsed),
+                    score_elapsed,
                 })
                 .map_err(|_| ())?;
+            batch_started = Instant::now();
         }
     }
     gauge
@@ -3251,7 +3129,7 @@ fn evaluate_item_group(
                 dictionary_generation,
                 items,
                 evaluations,
-                score_elapsed: batch_score_elapsed,
+                score_elapsed: batch_started.elapsed(),
             })
             .map_err(|_| ())?;
     }
@@ -3265,7 +3143,7 @@ fn worker_loop(
 ) {
     enum JobItems {
         Flat(Arc<[Arc<PreparedItem>]>, std::ops::Range<usize>),
-        Chunks(Arc<ItemChunks>, std::ops::Range<usize>),
+        Chunks(Arc<ItemChunks>, Arc<AtomicUsize>),
     }
 
     let mut scratch = ScoreScratch::default();
@@ -3296,7 +3174,7 @@ fn worker_loop(
                     query_revision,
                     program,
                     chunks,
-                    range,
+                    cursor,
                     token,
                     profile,
                     result_batch,
@@ -3305,7 +3183,7 @@ fn worker_loop(
                 } => (
                     query_revision,
                     program,
-                    JobItems::Chunks(chunks, range),
+                    JobItems::Chunks(chunks, cursor),
                     token,
                     profile,
                     result_batch,
@@ -3329,13 +3207,14 @@ fn worker_loop(
                     Err(()) => return,
                 }
             }
-            JobItems::Chunks(chunks, range) => {
+            JobItems::Chunks(chunks, cursor) => {
                 let mut failed = false;
-                for index in range {
-                    if token.cancelled.load(Ordering::Acquire) {
+                while !token.cancelled.load(Ordering::Acquire) {
+                    let Some(items) = chunks.chunks.get(cursor.fetch_add(1, Ordering::Relaxed))
+                    else {
                         break;
-                    }
-                    let items = Arc::clone(&chunks.chunks[index]);
+                    };
+                    let items = Arc::clone(items);
                     let len = items.len();
                     match evaluate_item_group(&search, items, 0..len, &mut scratch, events, gauge) {
                         Ok(panicked) => {
@@ -3687,7 +3566,9 @@ mod tests {
             .clone();
         coordinator.start_query(coordinator.compiler.compile("alpha").expect("query"));
 
-        coordinator.insert_cached_evaluation(&item, CacheOutcome::Matched(Score::new(u32::MAX)));
+        coordinator
+            .evaluations
+            .insert(&item, Ok(Some(Score::new(u32::MAX))));
         coordinator.publish();
         let failed = latest.read().expect("failed snapshot").clone();
         assert!(failed.results.is_empty());
@@ -3709,7 +3590,7 @@ mod tests {
         )
         .expect("score")
         .expect("match");
-        coordinator.insert_cached_evaluation(&item, CacheOutcome::Matched(score));
+        coordinator.evaluations.insert(&item, Ok(Some(score)));
         coordinator.publish();
         let recovered = latest.read().expect("recovered snapshot").clone();
         assert_eq!(recovered.results.len(), 1);
@@ -3968,7 +3849,7 @@ mod tests {
             score_elapsed: Duration::ZERO,
         });
         assert!(
-            coordinator.cache.is_empty(),
+            coordinator.evaluations.len() == 0,
             "old query result was accepted"
         );
 
@@ -3995,7 +3876,7 @@ mod tests {
             score_elapsed: Duration::ZERO,
         });
         assert!(
-            coordinator.cache.is_empty(),
+            coordinator.evaluations.len() == 0,
             "old item revision result was accepted"
         );
 
@@ -4009,13 +3890,7 @@ mod tests {
             }],
             score_elapsed: Duration::ZERO,
         });
-        assert_eq!(
-            coordinator
-                .cache
-                .get(&current_item.id)
-                .map(|entry| entry.item_revision),
-            Some(current_item.revision)
-        );
+        assert!(coordinator.evaluations.outcome(&current_item).is_some());
     }
 
     #[test]
@@ -4575,6 +4450,7 @@ mod tests {
         );
 
         let mut scheduled = std::collections::BTreeSet::new();
+        let mut scan_cursor = None::<Arc<AtomicUsize>>;
         for job in &coordinator.job_backlog {
             let mut check = |item: &Arc<PreparedItem>, skip_ids: &Option<Arc<BTreeSet<ItemId>>>| {
                 if !skip_ids.as_ref().is_some_and(|ids| ids.contains(&item.id)) {
@@ -4597,14 +4473,17 @@ mod tests {
                 }
                 WorkerJob::SearchChunks {
                     chunks,
-                    range,
+                    cursor,
                     skip_ids,
                     ..
                 } => {
-                    for chunk in &chunks.chunks[range.clone()] {
-                        for item in chunk.iter() {
-                            check(item, skip_ids);
-                        }
+                    if let Some(first) = &scan_cursor {
+                        assert!(Arc::ptr_eq(first, cursor), "one cursor per scan");
+                        continue;
+                    }
+                    scan_cursor = Some(Arc::clone(cursor));
+                    for item in chunks.chunks.iter().flat_map(|chunk| chunk.iter()) {
+                        check(item, skip_ids);
                     }
                 }
             }
