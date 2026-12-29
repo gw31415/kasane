@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use thiserror::Error;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use crate::model::{FieldId, ItemId};
 
@@ -418,8 +418,9 @@ pub fn validate_representation(
         });
     }
 
-    let source_boundaries = grapheme_boundaries(candidate.text);
-    let representation_boundaries = grapheme_boundaries(&representation.text);
+    let spans = representation.origins.len();
+    let source_boundaries = GraphemeBoundaries::new(candidate.text, spans);
+    let representation_boundaries = GraphemeBoundaries::new(&representation.text, spans);
     let mut represented = vec![false; representation.text.len()];
     for (index, origin) in representation.origins.iter().enumerate() {
         if origin.field_id != *candidate.field_id {
@@ -436,21 +437,13 @@ pub fn validate_representation(
                 expected: candidate.value_index,
             });
         }
-        if !valid_nonempty_range(
-            candidate.text,
-            &origin.source_byte_range,
-            &source_boundaries,
-        ) {
+        if !source_boundaries.valid_nonempty_range(&origin.source_byte_range) {
             return Err(RepresentationError::InvalidSourceRange {
                 index,
                 range: origin.source_byte_range.clone(),
             });
         }
-        if !valid_nonempty_range(
-            &representation.text,
-            &origin.representation_byte_range,
-            &representation_boundaries,
-        ) {
+        if !representation_boundaries.valid_nonempty_range(&origin.representation_byte_range) {
             return Err(RepresentationError::InvalidRepresentationRange {
                 index,
                 range: origin.representation_byte_range.clone(),
@@ -515,21 +508,48 @@ fn has_monotonic_generated_alignment(origins: &[OriginSpan], derived_len: usize)
     false
 }
 
-fn grapheme_boundaries(text: &str) -> Vec<usize> {
-    let mut boundaries = UnicodeSegmentation::grapheme_indices(text, true)
-        .map(|(byte, _)| byte)
-        .collect::<Vec<_>>();
-    boundaries.push(text.len());
-    boundaries
+// A token often refers to a single span in a much longer name. Probe its
+// endpoints directly. With many spans, scan once instead so overlapping ranges
+// cannot repeatedly walk the same regional-indicator or combining sequence.
+struct GraphemeBoundaries<'a> {
+    text: &'a str,
+    starts: Option<Vec<u64>>,
 }
 
-fn valid_nonempty_range(text: &str, range: &Range<usize>, boundaries: &[usize]) -> bool {
-    range.start < range.end
-        && range.end <= text.len()
-        && text.is_char_boundary(range.start)
-        && text.is_char_boundary(range.end)
-        && boundaries.binary_search(&range.start).is_ok()
-        && boundaries.binary_search(&range.end).is_ok()
+impl<'a> GraphemeBoundaries<'a> {
+    fn new(text: &'a str, spans: usize) -> Self {
+        let starts = (spans > 4).then(|| {
+            // One bit per byte, independent of the number of overlapping spans.
+            let mut starts = vec![0u64; text.len().div_ceil(64)];
+            for (offset, _) in text.grapheme_indices(true) {
+                starts[offset / 64] |= 1 << (offset % 64);
+            }
+            starts
+        });
+        Self { text, starts }
+    }
+
+    fn contains(&self, offset: usize) -> bool {
+        if offset == 0 || offset == self.text.len() {
+            return true;
+        }
+        if let Some(starts) = &self.starts {
+            return starts
+                .get(offset / 64)
+                .is_some_and(|word| word & (1 << (offset % 64)) != 0);
+        }
+        self.text.is_char_boundary(offset)
+            && GraphemeCursor::new(offset, self.text.len(), true)
+                .is_boundary(self.text, 0)
+                .expect("the complete string is available at a UTF-8 boundary")
+    }
+
+    fn valid_nonempty_range(&self, range: &Range<usize>) -> bool {
+        range.start < range.end
+            && range.end <= self.text.len()
+            && self.contains(range.start)
+            && self.contains(range.end)
+    }
 }
 
 /// Pluggable source of candidate-side readings and aliases.
@@ -884,6 +904,41 @@ mod tests {
             ),
             Err(RepresentationError::InvalidSourceRange { index: 0, .. })
         ));
+    }
+
+    #[test]
+    fn boundary_probes_and_index_agree_with_extended_graphemes() {
+        for text in [
+            "",
+            "name\r\nnext",
+            &format!("{}a\u{301}{}", "x".repeat(63), "男".repeat(26)),
+            "a\u{301}か\u{3099}字",
+            "👨🏽\u{200d}👩\u{200d}👧",
+            "🇯🇵🇫🇷🇬",
+            "क्\u{200d}ष",
+            "\u{1100}\u{1161}\u{11a8}",
+        ] {
+            let expected = text
+                .grapheme_indices(true)
+                .map(|(byte, _)| byte)
+                .chain([text.len()])
+                .collect::<Vec<_>>();
+            for spans in [1, 4, 5, 64] {
+                let boundaries = GraphemeBoundaries::new(text, spans);
+                for offset in 0..=text.len() + 1 {
+                    assert_eq!(
+                        boundaries.contains(offset),
+                        expected.contains(&offset),
+                        "{text:?} at {offset} with {spans} spans"
+                    );
+                }
+                for pair in expected.windows(2) {
+                    assert!(boundaries.valid_nonempty_range(&(pair[0]..pair[1])));
+                }
+                assert!(!boundaries.valid_nonempty_range(&(0..0)));
+                assert!(!boundaries.valid_nonempty_range(&(0..usize::MAX)));
+            }
+        }
     }
 
     #[test]
