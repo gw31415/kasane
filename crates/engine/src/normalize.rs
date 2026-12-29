@@ -329,7 +329,17 @@ fn append_normalized_cluster<F>(cluster: &str, config: Normalization, mut emit: 
 where
     F: FnMut(char),
 {
-    if config.width_equivalent && cluster.chars().all(is_width_character) {
+    // ASCII is invariant under all Unicode normalization forms. Check
+    // whole graphemes so a base with combining marks still reaches NFC.
+    if cluster.is_ascii() {
+        for byte in cluster.bytes() {
+            emit(char::from(if config.case_sensitive {
+                byte
+            } else {
+                byte.to_ascii_lowercase()
+            }));
+        }
+    } else if config.width_equivalent && cluster.chars().all(is_width_character) {
         append_normalized_chars(cluster.nfkc(), config, &mut emit);
     } else {
         append_normalized_chars(cluster.nfc(), config, &mut emit);
@@ -432,6 +442,29 @@ mod tests {
     #[test]
     fn normalizes_nfc_case_and_kana() {
         assert_eq!(normalize_query("E\u{301} カタカナ", config()), "é かたかな");
+    }
+
+    #[test]
+    fn ascii_folding_preserves_cluster_spans_and_case_options() {
+        for case_sensitive in [false, true] {
+            let options = Normalization {
+                case_sensitive,
+                width_equivalent: true,
+                ..config()
+            };
+            let input = "Z\r\nE\u{301}Ａか";
+            let expected = if case_sensitive {
+                "Z\r\nÉAか"
+            } else {
+                "z\r\néaか"
+            };
+            assert_eq!(normalize_query(input, options), expected);
+            let prepared = prepare(input.to_owned(), options);
+            assert!(prepared.chars().iter().map(|c| c.ch).eq(expected.chars()));
+            assert_eq!(prepared.chars()[1].source.as_range(), 1..3);
+            assert_eq!(prepared.chars()[2].source.as_range(), 1..3);
+            assert_eq!(prepared.chars()[3].source.as_range(), 3..6);
+        }
     }
 
     #[test]
