@@ -4,7 +4,7 @@
 //! miss therefore leaves literal matching intact rather than inventing a
 //! pronunciation for an unknown name.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -496,7 +496,7 @@ impl JapaneseReadingProvider {
 
         let mut result = Vec::new();
         let mut full_text = String::new();
-        let mut full_origins = Vec::new();
+        let mut full_origins = Vec::with_capacity(pieces.len().min(max_full_origins));
         let mut covered = 0;
         let mut all_covered = true;
         let mut all_readable = true;
@@ -563,10 +563,13 @@ impl JapaneseReadingProvider {
             && full_text != stem
             && let Some((kind, score)) = full_path
         {
+            if select {
+                full_text.shrink_to_fit();
+            }
             let full = RepresentationInput::new(
                 kind,
-                full_text.clone(),
-                full_origins.clone(),
+                full_text,
+                full_origins,
                 self.identity.clone(),
                 Confidence::from_percent(score.confidence_percent)?,
                 score.cost,
@@ -575,14 +578,15 @@ impl JapaneseReadingProvider {
                 .validate(candidate, RepresentationLimits::default())
                 .is_ok()
             {
+                let full_index = result.len();
                 result.push(full);
                 if all_readable {
-                    let spellings = romanize_standard_reading(&full_text);
+                    let spellings = romanize_standard_reading(result[full_index].text());
                     for spelling in &spellings {
                         let roman = RepresentationInput::new(
                             RepresentationKind::ReadingRomaji,
                             spelling.text(),
-                            roman_origins(&full_origins, spelling.spans()),
+                            roman_origins(result[full_index].origins(), spelling.spans()),
                             self.identity.clone(),
                             Confidence::from_percent(self.scores.full_romaji.confidence_percent)?,
                             self.scores.full_romaji.cost,
@@ -689,6 +693,15 @@ impl JapaneseReadingProvider {
         if !select {
             return Ok(result);
         }
+        // Short names have few paths. Keep the first occurrence without a hash table.
+        let mut unique = 0;
+        for i in 0..result.len() {
+            if !result[..unique].contains(&result[i]) {
+                result.swap(unique, i);
+                unique += 1;
+            }
+        }
+        result.truncate(unique);
         let (selected, omitted) = select_representations(result, limit, None);
         if omitted > 0 {
             self.selection
@@ -741,6 +754,9 @@ impl JapaneseReadingProvider {
             .selection
             .span_heavy_paths_skipped
             .load(Ordering::Relaxed);
+        // Overlapping windows often yield the same reading at the same source
+        // offsets. Validate each distinct input once, in encounter order.
+        let mut by_start: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut representations = Vec::new();
         for range in ranges {
             let segment = &stem[range.clone()];
@@ -769,10 +785,21 @@ impl JapaneseReadingProvider {
                     representation.confidence(),
                     representation.cost(),
                 );
-                rebased.validate(candidate, RepresentationLimits::default())?;
-                representations.push(rebased);
+                // Group indices only. Equal inputs must have the same first
+                // offset, but readings at that offset can still differ.
+                let start = rebased
+                    .origins()
+                    .first()
+                    .map_or(0, |origin| origin.source_byte_range().start);
+                let indices = by_start.entry(start).or_default();
+                if !indices.iter().any(|&i| representations[i] == rebased) {
+                    rebased.validate(candidate, RepresentationLimits::default())?;
+                    indices.push(representations.len());
+                    representations.push(rebased);
+                }
             }
         }
+        drop(by_start);
         let limit = if candidate.field_id().as_str() == STEM_FIELD {
             MAX_REPRESENTATIONS
         } else {
@@ -835,16 +862,14 @@ struct LongNameWindows {
 }
 
 fn long_name_windows(stem: &str) -> LongNameWindows {
-    let graphemes = stem.grapheme_indices(true).collect::<Vec<_>>();
-    let mut boundaries = graphemes.iter().map(|(byte, _)| *byte).collect::<Vec<_>>();
-    boundaries.push(stem.len());
-    let mut anchors = BTreeSet::new();
-    anchors.insert(0);
+    let mut boundaries = Vec::new();
+    let mut anchor_indices = vec![0];
     let mut omitted_han_graphemes = 0;
     let mut oversize_graphemes = 0;
     let mut prior_han = false;
     let mut last_han_anchor = 0;
-    for (index, (byte, grapheme)) in graphemes.iter().enumerate() {
+    for (index, (byte, grapheme)) in stem.grapheme_indices(true).enumerate() {
+        boundaries.push(byte);
         let han = contains_han(grapheme);
         if grapheme.len() > MAX_STEM_BYTES {
             oversize_graphemes += 1;
@@ -857,15 +882,15 @@ fn long_name_windows(stem: &str) -> LongNameWindows {
         if han
             && (!prior_han || byte.saturating_sub(last_han_anchor) >= LONG_NAME_WINDOW_STRIDE_BYTES)
         {
-            anchors.insert(index);
-            last_han_anchor = *byte;
+            if index != 0 {
+                anchor_indices.push(index);
+            }
+            last_han_anchor = byte;
         }
         prior_han = han;
     }
-    let mut anchor_indices = anchors.into_iter().collect::<Vec<_>>();
-    if anchor_indices.first() == Some(&0)
-        && window_range_at(&boundaries, 0).is_none_or(|range| !contains_han(&stem[range]))
-    {
+    boundaries.push(stem.len());
+    if window_range_at(&boundaries, 0).is_none_or(|range| !contains_han(&stem[range])) {
         anchor_indices.remove(0);
     }
     let omitted = anchor_indices
@@ -894,18 +919,14 @@ fn window_range_at(boundaries: &[usize], index: usize) -> Option<Range<usize>> {
     (end_index > index).then(|| start..boundaries[end_index])
 }
 
+// Callers pass distinct representations in first-seen order.
 fn select_representations(
-    representations: Vec<RepresentationInput>,
+    mut unique: Vec<RepresentationInput>,
     limit: usize,
     required_tail_start: Option<usize>,
 ) -> (Vec<RepresentationInput>, usize) {
-    let mut unique = Vec::with_capacity(representations.len());
-    for representation in representations {
-        if !unique.contains(&representation) {
-            unique.push(representation);
-        }
-    }
     if unique.len() <= limit {
+        unique.shrink_to_fit();
         return (unique, 0);
     }
     let ranges = unique
@@ -920,7 +941,8 @@ fn select_representations(
             )
         })
         .collect::<Vec<_>>();
-    let mut selected = BTreeSet::new();
+    let mut selected = vec![false; unique.len()];
+    let mut count = 0;
     let mut covered = Vec::new();
     if let Some(tail_start) = required_tail_start
         && let Some(tail_index) = (0..unique.len())
@@ -940,13 +962,14 @@ fn select_representations(
                 )
             })
     {
-        selected.insert(tail_index);
+        selected[tail_index] = true;
+        count += 1;
         covered.extend(ranges[tail_index].iter().cloned());
         covered = merged_source_ranges(covered);
     }
-    for _ in selected.len()..limit {
+    while count < limit {
         let next = (0..unique.len())
-            .filter(|index| !selected.contains(index))
+            .filter(|index| !selected[*index])
             .max_by_key(|index| {
                 let source = &ranges[*index];
                 let newly_covered = source
@@ -979,36 +1002,32 @@ fn select_representations(
         let Some(next) = next else {
             break;
         };
-        selected.insert(next);
+        selected[next] = true;
+        count += 1;
         covered.extend(ranges[next].iter().cloned());
         covered = merged_source_ranges(covered);
     }
-    let omitted = unique.len() - selected.len();
-    (
-        unique
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, representation)| {
-                selected.contains(&index).then_some(representation)
-            })
-            .collect(),
-        omitted,
-    )
+    let omitted = unique.len() - count;
+    // Keep the returned allocation proportional to the small result limit.
+    let mut result = Vec::with_capacity(count);
+    for (representation, keep) in unique.into_iter().zip(selected) {
+        if keep {
+            result.push(representation);
+        }
+    }
+    (result, omitted)
 }
 
 fn merged_source_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     ranges.sort_by_key(|range| range.start);
-    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        if let Some(last) = merged.last_mut()
-            && range.start <= last.end
-        {
-            last.end = last.end.max(range.end);
-            continue;
+    ranges.dedup_by(|next, previous| {
+        if next.start > previous.end {
+            return false;
         }
-        merged.push(range);
-    }
-    merged
+        previous.end = previous.end.max(next.end);
+        true
+    });
+    ranges
 }
 
 fn search_value(kind: RepresentationKind) -> u8 {
@@ -1225,6 +1244,38 @@ mod tests {
                 Err(error) => error,
             };
         assert!(error.contains("confidence"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn overlapping_windows_keep_the_first_seen_order_across_lookups() {
+        let provider = JapaneseReadingProvider::new().expect("IPADIC provider");
+        let field = FieldId::new(STEM_FIELD);
+        let text = "大学資料設計-2026-検索".repeat(19);
+        let item = CandidateText::new(&field, 7, &text);
+        let first = provider.representations(item).expect("long reading");
+        assert_eq!(first.len(), MAX_REPRESENTATIONS);
+        for (i, reading) in first.iter().enumerate() {
+            assert!(!first[..i].contains(reading));
+            reading
+                .validate(item, RepresentationLimits::default())
+                .expect("rebased spans");
+        }
+        let omitted = provider.selection_diagnostics().representations_omitted;
+        assert!(omitted > 0);
+        let again = provider.representations(item).expect("cached analysis");
+        assert_eq!(first, again);
+        assert_eq!(
+            provider.selection_diagnostics().representations_omitted,
+            omitted * 2
+        );
+    }
+
+    #[test]
+    fn source_coverage_merges_touching_and_nested_ranges() {
+        assert_eq!(
+            merged_source_ranges(vec![12..16, 4..7, 0..2, 2..5, 4..6, 17..19, 11..16]),
+            vec![0..7, 11..16, 17..19]
+        );
     }
 
     #[test]
